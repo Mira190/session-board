@@ -301,7 +301,8 @@ export function createHub({
   // Someone is "present" while a board page has reported itself visible lately.
   let lookedAt = 0;
   const present = () => now() - lookedAt < 75_000;
-  const push = notifier || createNotifier({ boardUrl, isPresent: present });
+  // Before anything is pushed it is checked against the session as stored now.
+  const push = notifier || createNotifier({ boardUrl, isPresent: present, current: (key) => store.get(key), clock: () => new Date(now()) });
   store.onChange((s) => push.consider(s));
   const snapshot = () => {
     refreshTasks();

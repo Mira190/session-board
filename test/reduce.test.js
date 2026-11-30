@@ -135,3 +135,26 @@ test('attention queue: permission, question, failure, review; oldest first', () 
   ]).map((s) => s.key);
   assert.deepEqual(q, ['perm-old', 'perm-new', 'question', 'fail', 'gone', 'review-old']);
 });
+
+test('acting in the session\'s own terminal is recorded; acting on the board is not', () => {
+  let s = run('claude', 'term', [['UserPromptSubmit', { prompt: 'typed in the terminal' }]]);
+  assert.equal(s.terminal_ts, clock, 'a prompt typed there');
+  const typed = s.terminal_ts;
+  s = reduce(s, { ts: clock + 1, agent: 'claude', session_id: 'term', type: 'reply.sent', data: { text: 'from the board', via: 'tmux' } });
+  s = run('claude', 'term', [['UserPromptSubmit', { prompt: 'from the board' }]], s);
+  assert.equal(s.terminal_ts, typed, 'a reply sent from the board is not the terminal');
+
+  // Answered in the terminal: the tool runs while the request is still open.
+  s = run('claude', 'term', [['PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'git push' } }], ['PostToolUse', { tool_name: 'Bash' }]], s);
+  assert.equal(s.terminal_ts, clock, 'a request answered there');
+  const answered = s.terminal_ts;
+
+  // Decided on the board: the request is resolved before the tool runs.
+  s = run('claude', 'term', [['PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'ls' } }]], s);
+  s = reduce(s, { ts: clock + 1, agent: 'claude', session_id: 'term', type: 'request.resolved', data: { id: s.waiting.id, kind: 'permission', tool: 'Bash', decision: 'allow', by: 'human' } });
+  s = run('claude', 'term', [['PostToolUse', { tool_name: 'Bash' }]], s);
+  assert.equal(s.terminal_ts, answered, 'a decision made on the board is not the terminal');
+
+  s = run('claude', 'term', [['Notification', { notification_type: 'agent_needs_input', message: 'which one?' }], ['Notification', { notification_type: 'elicitation_response' }]], s);
+  assert.equal(s.terminal_ts, clock, 'a question answered in the agent\'s own UI');
+});
