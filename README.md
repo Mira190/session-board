@@ -348,7 +348,7 @@ Codex hooks ───────┼─▶ hub: event log ─▶ state machine �
 /ingest/event ─────┘     (SQLite)            └─▶ decisions and messages back to the agent
 ```
 
-- **The event log is the single source of truth**; state is derived by `src/reduce.js`, a pure function, and replayed in full on restart. A sequenced report that arrives late is recorded but not used; events that carry their own ID (questions, tool calls) count only once if delivered repeatedly.
+- **The event log is the single source of truth**; state is derived by `src/reduce.js`, a pure function. The hub saves a snapshot of that state every 5,000 events and when it stops cleanly, and a restart replays only the events after it; a snapshot made by a different version of the reducer, or one that cannot be read, is ignored and the whole log is replayed. The log itself is never trimmed, so history views and a full rebuild still see every event. A sequenced report that arrives late is recorded but not used; events that carry their own ID (questions, tool calls) count only once if delivered repeatedly.
 - **Two layers of state**: the agent's own lifecycle (`working`, `review`, `idle`, `failed`, `unknown`, `ended`), plus the unresolved requests it has made to you; as long as a request is unresolved, the state is `needs_input`.
 - **The hub address is written in `~/.session-board/endpoint.json`**, which the command bridge reads on each call; Claude Code's HTTP hooks have the address hard-coded, and when the hub starts it fixes them automatically if they do not match.
 - Views are just different ways of drawing the same state: the Office view changed nothing in the hub or the state machine, and the characters' positions are determined entirely by state. The characters and furniture are pixel art drawn for this project, with no third-party assets.
@@ -359,7 +359,7 @@ T3 Code is good not because it has many features, but because of a few disciplin
 
 - The list is an inbox: groups that do not need you are folded by default, and only those that need you are expanded.
 - State and archiving are separate: read, snoozed and archived are records independent of state, kept by the hub.
-- Every pending request states how it can still be answered right now (answerable in the board, or only back in the terminal).
+- Every pending request states how it can still be answered right now (answerable in the board, or only back in the terminal). One that was waiting before the hub restarted says so: the old hub's hold on it is gone, so only its own terminal can answer it.
 - Sending, delivery and completion are three different moments.
 - List rows carry only the data the card needs (under 2.5 KB per row, with a test enforcing the cap); long text and file lists are fetched only when a session is opened.
 - State changes have a 0.4-second debounce, so cards do not jump back and forth between columns.
@@ -374,7 +374,6 @@ For the design rationale see the [research report](reports/session-management-su
 1. Verify the whole Codex column with real Codex.
 2. Verify PR status against the real GitHub.
 3. Attribute changes made through the command line to sessions as well (one worktree per task).
-5. Event-log snapshots: today a restart replays all events, which is fine up to a few hundred thousand, and more than that needs snapshots.
 6. Side-by-side comparison of tasks: today you click a row to switch and look, and cannot yet put the changes of two versions side by side.
 
 ## Sources and disclaimers

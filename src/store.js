@@ -1,11 +1,26 @@
-// Append-only event log + in-memory projection, persisted in SQLite.
+// Append-only event log + in-memory projection, persisted in SQLite, with a
+// snapshot of the projection so a start does not have to replay everything.
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { createHash } from 'node:crypto';
 import { reduce, sessionKey } from './reduce.js';
 
+// A snapshot is only as good as the code that folded it. Its version is the
+// hash of the reducer and of this file, so any change to how events are folded
+// makes older snapshots unusable and the next start replays the whole log.
+const SNAPSHOT_FORMAT = 1;
+export const SNAPSHOT_VERSION = (() => {
+  const h = createHash('sha256').update(String(SNAPSHOT_FORMAT));
+  for (const f of ['./reduce.js', './store.js']) h.update(readFileSync(new URL(f, import.meta.url)));
+  return h.digest('hex').slice(0, 16);
+})();
+// Write a snapshot after this many applied events, so a start (even after a
+// crash) replays at most about this many.
+export const SNAPSHOT_EVERY = 5000;
+
 export class Store {
-  constructor(path = ':memory:') {
+  constructor(path = ':memory:', { snapshotEvery = SNAPSHOT_EVERY, version = SNAPSHOT_VERSION } = {}) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     this.db.exec(`
@@ -25,32 +40,90 @@ export class Store {
         body TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS events_key ON events (key, id);
+      -- The event row is its own receipt: an event that names itself (eid) is
+      -- looked up here instead of being remembered in memory.
+      CREATE INDEX IF NOT EXISTS events_eid ON events (key, json_extract(body, '$.eid'))
+        WHERE json_extract(body, '$.eid') IS NOT NULL;
+      -- The folded state as of event last_id. Only ever a shortcut: the log
+      -- stays complete, and a snapshot that does not match is ignored.
+      CREATE TABLE IF NOT EXISTS snapshot (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version TEXT NOT NULL,
+        last_id INTEGER NOT NULL,
+        ts INTEGER NOT NULL,
+        body TEXT NOT NULL
+      );
     `);
     // Older databases have rules without a mode: those are exact rules.
     if (!this.db.prepare('PRAGMA table_info(rules)').all().some((c) => c.name === 'mode')) {
       this.db.exec("ALTER TABLE rules ADD COLUMN mode TEXT NOT NULL DEFAULT 'exact'");
     }
     this.insert = this.db.prepare('INSERT INTO events (ts, key, type, body) VALUES (?, ?, ?, ?)');
+    this.receipt = this.db.prepare("SELECT 1 FROM events WHERE key = ? AND json_extract(body, '$.eid') = ? AND json_extract(body, '$.eid') IS NOT NULL LIMIT 1");
+    this.durable = path !== ':memory:';
+    this.version = version;
+    this.snapshotEvery = snapshotEvery;
     this.sessions = new Map();
     this.seqs = new Map(); // `${session}|${source}` -> highest sequence accepted
-    this.receipts = new Set(); // `${session}|${event id}` already applied
+    this.lastId = 0; // newest event folded into `sessions`
+    this.unsaved = 0; // events folded since the last snapshot
     this.listeners = new Set();
-    this.rebuild();
+    this.load();
   }
 
-  // Replay the whole log. Cheap at personal scale and keeps the projection honest.
+  // Start from the snapshot when it was made by this same code, and replay
+  // only the events after it; otherwise replay the whole log.
+  load() {
+    let snap = null;
+    try {
+      const row = this.db.prepare('SELECT version, last_id, body FROM snapshot WHERE id = 1').get();
+      if (row && row.version === this.version) {
+        const body = JSON.parse(row.body);
+        if (Array.isArray(body.sessions) && Array.isArray(body.seqs)) snap = { lastId: row.last_id, ...body };
+      }
+    } catch {
+      snap = null; // unreadable: the log is still there
+    }
+    if (!snap) return this.rebuild();
+    this.sessions = new Map(snap.sessions.map((s) => [s.key, s]));
+    this.seqs = new Map(snap.seqs);
+    this.lastId = snap.lastId;
+    this.replay(snap.lastId);
+  }
+
+  // Replay the whole log, ignoring any snapshot. This is what a snapshot must
+  // always agree with.
   rebuild() {
-    this.sessions.clear();
-    this.seqs.clear();
-    this.receipts.clear();
-    for (const row of this.db.prepare('SELECT body FROM events ORDER BY id').iterate()) {
+    this.sessions = new Map();
+    this.seqs = new Map();
+    this.lastId = 0;
+    this.replay(0);
+  }
+
+  replay(after) {
+    let n = 0;
+    for (const row of this.db.prepare('SELECT id, body FROM events WHERE id > ? ORDER BY id').iterate(after)) {
+      this.lastId = row.id;
+      n++;
       const ev = JSON.parse(row.body);
       if (ev.late) continue;
       const key = sessionKey(ev);
-      if (ev.eid) this.receipts.add(`${key}|${ev.eid}`);
       this.inOrder(key, ev);
       this.sessions.set(key, reduce(this.sessions.get(key), ev));
     }
+    this.unsaved = n;
+    this.replayed = n; // events folded at start-up, after the snapshot if there was one
+    if (n >= this.snapshotEvery) this.saveSnapshot();
+    return n;
+  }
+
+  saveSnapshot() {
+    if (!this.lastId) return false;
+    const body = JSON.stringify({ sessions: [...this.sessions.values()], seqs: [...this.seqs] });
+    this.db.prepare('INSERT OR REPLACE INTO snapshot (id, version, last_id, ts, body) VALUES (1, ?, ?, ?, ?)')
+      .run(this.version, this.lastId, Date.now(), body);
+    this.unsaved = 0;
+    return true;
   }
 
   // Reporters that number their events (the hook bridge, remote senders) get
@@ -69,21 +142,23 @@ export class Store {
     const key = sessionKey(ev);
     // Idempotent ingestion: an event that names itself is applied once, however
     // many times it is delivered. The event row is its own receipt.
-    if (ev.eid) {
-      const receipt = `${key}|${ev.eid}`;
-      if (this.receipts.has(receipt)) return this.sessions.get(key);
-      this.receipts.add(receipt);
-    }
+    if (ev.eid && this.receipt.get(key, typeof ev.eid === 'number' ? ev.eid : String(ev.eid))) return this.sessions.get(key);
     if (!this.inOrder(key, ev)) {
-      this.insert.run(ev.ts, key, ev.type, JSON.stringify({ ...ev, late: true }));
+      this.record(ev.ts, key, ev.type, JSON.stringify({ ...ev, late: true }));
       return this.sessions.get(key);
     }
-    this.insert.run(ev.ts, key, ev.type, JSON.stringify(ev));
+    this.record(ev.ts, key, ev.type, JSON.stringify(ev));
     const prev = this.sessions.get(key);
     const next = reduce(prev, ev);
     this.sessions.set(key, next);
     for (const fn of this.listeners) fn(next, prev, ev);
+    if (this.unsaved >= this.snapshotEvery) this.saveSnapshot();
     return next;
+  }
+
+  record(ts, key, type, body) {
+    this.lastId = Number(this.insert.run(ts, key, type, body).lastInsertRowid);
+    this.unsaved++;
   }
 
   get(key) {
@@ -119,6 +194,9 @@ export class Store {
   }
 
   close() {
+    if (this.durable && this.unsaved) {
+      try { this.saveSnapshot(); } catch { /* the log is complete without it */ }
+    }
     this.db.close();
   }
 }

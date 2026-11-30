@@ -167,6 +167,12 @@ async function main() {
     }
     const hub = createHub({ dbPath: db, token, localHost: opt.host, boardUrl, ignoreCwds: [triageDir(home())], cloudGit, codexApp });
     await hub.listen(Number(opt.port), opt.bind);
+    // A clean stop hands held requests back and saves a snapshot of the state,
+    // so the next start replays only what came after it.
+    for (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, () => {
+      setTimeout(() => process.exit(0), 3000).unref();
+      hub.close().finally(() => process.exit(0));
+    });
     writeEndpoint({ url, token });
     console.log(`session-board on ${url}${token ? '/?token=…' : ''}  (db: ${db})`);
     // A write-only door for cloud sessions and other machines; the board itself stays where it is.
