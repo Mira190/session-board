@@ -9,9 +9,9 @@ import { basename, extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.js';
 import { fromHook } from './adapters/hooks.js';
-import { attentionQueue, prAlertKey } from './reduce.js';
+import { attentionQueue, prAlertKey, trustOf, SILENT_MS } from './reduce.js';
 import { liveAgents, orphanReason, livenessOf } from './reconcile.js';
-import { scanHistory, usageFor } from './transcripts.js';
+import { scanHistory, usageFor, transcriptTail } from './transcripts.js';
 import { createGitHub } from './github.js';
 import { ruleMatches, ruleProblem, stemOf } from './rules.js';
 import { createNotifier } from './notify.js';
@@ -121,6 +121,7 @@ export function createHub({
   ignoreCwds = [], // sessions running here are not shown (the triage runner's own)
   codexApp = null, // { poll: async () => ({ threads, limits }) | null } reads Codex's own local server
   cloudGit = null, // { cacheRoot, dirs: () => [...] } turns on finding cloud sessions through git
+  versions = null, // async () => installed agent CLI versions (versions.js detectVersions); off by default
   launch = (cmd, args, cwd) => {
     // An agent CLI that cannot be started (not on PATH; on Windows, an npm
     // .cmd shim) must not take the hub down with it.
@@ -179,7 +180,7 @@ export function createHub({
       // The kind of command this is, when a rule for the whole kind is possible.
       stem: s.waiting.kind === 'permission' ? stemOf(s.waiting.detail) : null,
     },
-    quiet: s.state === 'working' && now() - s.last_event_ts > QUIET_MS,
+    ...trustView(s),
     local: isLocal(s),
     reply: replyRoute(s),
     reply_blocked: isLocal(s) && !!s.tmux?.pane && promptOpen(s),
@@ -200,6 +201,17 @@ export function createHub({
     // A triage note counts only for the item it was written about.
     triage: s.triage && s.triage.for === itemId(s) ? s.triage : null,
   });
+  // How far its state can be trusted (reduce.js trustOf), with the evidence the
+  // hub has gathered since its hooks went silent. `quiet` is kept for readers
+  // of the API: it is the "unconfirmed" case.
+  const tails = new Map(); // key -> { at, mtime, pending, ended } transcript ends read while it was silent
+  const aliveAt = new Map(); // key -> when the process check last found its process (folder known)
+  const trustView = (s) => {
+    const heard = s.last_work_ts || s.last_event_ts;
+    const tail = tails.get(s.key);
+    const { trust, doubt } = trustOf(s, now(), { alive: aliveAt.get(s.key) >= heard ? true : null, tail: tail?.at >= heard ? tail : null });
+    return { trust, doubt, quiet: trust === 'unconfirmed' };
+  };
   // What a triage note is about: this state of this session, since this moment.
   const itemId = (s) => `${s.key}@${s.waiting?.kind || s.state}@${s.since}`;
   // The board row: everything a card, the queue and the office need, and
@@ -321,7 +333,7 @@ export function createHub({
   const snapshot = () => {
     refreshTasks();
     const sessions = store.list().filter((s) => !s.archived).map(view);
-    return { now: now(), sessions, queue: attentionQueue(sessions, now()).map((s) => s.key), rules: rules.length, burn: burn(), quota: allQuota(), liveness: livenessView() };
+    return { now: now(), sessions, queue: attentionQueue(sessions, now()).map((s) => s.key), rules: rules.length, burn: burn(), quota: allQuota(), liveness: livenessView(), cli };
   };
 
   // Live updates are deltas: a client gets the full picture once, then only
@@ -358,7 +370,7 @@ export function createHub({
       dirty.clear();
       if (!clients.size || (!changed.length && !removed.length && !quotaChanged)) return;
       const live = store.list().filter((x) => !x.archived).map(view);
-      const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: attentionQueue(live, now()).map((x) => x.key), rules: rules.length, burn: burn(), quota: allQuota(), liveness: livenessView() })}\n\n`;
+      const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: attentionQueue(live, now()).map((x) => x.key), rules: rules.length, burn: burn(), quota: allQuota(), liveness: livenessView(), cli })}\n\n`;
       for (const res of clients) res.write(msg);
     }, TICK_MS);
   };
@@ -878,6 +890,8 @@ export function createHub({
     let lost = 0;
     for (const s of suspects) {
       const reason = orphanReason(s, procs);
+      // Seen running, in its own folder: its silence is not a crash.
+      if (!reason && mode === 'full') aliveAt.set(s.key, now());
       if (!reason) continue;
       emit(s, 'session.lost', { reason });
       lost += 1;
@@ -940,9 +954,47 @@ export function createHub({
     return settled;
   }
 
+  // Sessions shown as working whose hooks went silent: read the end of their
+  // transcript (local ones only, 64 KB at most, a few per minute) for what
+  // the hooks did not say. Evidence for the human, never a state change.
+  async function probeSilent({ max = 20 } = {}) {
+    let read = 0;
+    for (const s of store.list()) {
+      const silent = !s.archived && s.hooked && s.state === 'working' && now() - (s.last_work_ts || s.last_event_ts) >= SILENT_MS;
+      if (!silent) {
+        tails.delete(s.key);
+        aliveAt.delete(s.key);
+        continue;
+      }
+      if (!isLocal(s) || !s.transcript || read >= max) continue;
+      read += 1;
+      const tail = await transcriptTail(s.agent, s.transcript).catch(() => null);
+      const was = tails.get(s.key);
+      if (tail) tails.set(s.key, { at: now(), ...tail });
+      else tails.delete(s.key);
+      const sig = (x) => (x ? JSON.stringify([x.mtime, x.pending, x.ended]) : '');
+      if (sig(tail) !== sig(was)) broadcast({ key: s.key });
+    }
+    return read;
+  }
+  // Installed agent CLI versions against the ones the board was verified with.
+  let cli = null;
+  async function checkVersions() {
+    if (!versions) return null;
+    const next = await versions().catch(() => null);
+    if (next && JSON.stringify(next) !== JSON.stringify(cli)) {
+      cli = next;
+      dirty.add('__quota__'); // re-sends the top-level fields
+      broadcast({});
+    }
+    return cli;
+  }
+  checkVersions();
+
   const reconciler = setInterval(() => {
-    reconcile().catch(() => {});
+    reconcile().catch(() => {}).then(() => probeSilent()).catch(() => {});
     settle().catch(() => {});
+    checkVersions();
   }, 60_000);
   reconciler.unref();
 
@@ -1418,6 +1470,8 @@ export function createHub({
     snapshot,
     ingest,
     reconcile,
+    probeSilent,
+    checkVersions,
     scanCodex,
     scanCloudBranches,
     settle,

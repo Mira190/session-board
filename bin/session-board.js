@@ -182,7 +182,8 @@ async function main() {
         return snap;
       } };
     }
-    const hub = createHub({ dbPath: db, token, localHost: opt.host, boardUrl, ignoreCwds: [triageDir(home())], cloudGit, codexApp });
+    const { detectVersions, versionNotice } = await import('../src/versions.js');
+    const hub = createHub({ dbPath: db, token, localHost: opt.host, boardUrl, ignoreCwds: [triageDir(home())], cloudGit, codexApp, versions: detectVersions });
     await hub.listen(Number(opt.port), opt.bind);
     // A clean stop hands held requests back and saves a snapshot of the state,
     // so the next start replays only what came after it.
@@ -228,6 +229,7 @@ async function main() {
       hub.scanCloudBranches().then((r) => r.sessions && console.log(`cloud sessions found through git: ${r.sessions} across ${r.remotes} repositor${r.remotes === 1 ? 'y' : 'ies'}`)).catch(() => {});
     }
     hub.scanCodex().then((r) => r && console.log(`Codex local server: ${r.threads} thread(s)${r.limits ? ', usage windows available' : ''}`)).catch(() => {});
+    for (const v of Object.values((await hub.checkVersions()) || {})) if (versionNotice(v)) console.log(`note: ${versionNotice(v)}`);
     const lost = await hub.reconcile().catch(() => 0);
     if (lost) console.log(`${lost} session(s) had no agent process left and were marked unknown`);
     const settled = await hub.settle().catch(() => 0);

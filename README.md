@@ -15,7 +15,7 @@ When you run several agents in parallel, the bottleneck is your own attention. T
 | Not knowing who is waiting for you | State is scattered across terminals and web pages | Hooks push every session's events to one place, ordered into a single queue by "who should be handled first" |
 | Having to jump over to handle it | Management tools are read-only; actions can only be taken where the session lives | Approve or deny permissions here, answer multiple-choice questions here, reply to messages here, review changes here, click Accept here |
 | Re-loading the context after you jump over | The context is not in front of you when you switch sessions | The Workbench on the right shows it directly: what it is waiting for, what you said last, what it said last, what changed in the workspace |
-| Thinking it is working when it died long ago | A crashed process sends no event | Processes are checked periodically; if one cannot be found it is marked "Lost" and no longer shown as "Working" |
+| Thinking it is working when it died long ago | A crashed process sends no event | Processes are checked periodically; if one cannot be found it is marked "Lost" and no longer shown as "Working". One whose hooks went silent is shown as "Not confirmed", not as "Working" |
 | You become the messenger between sessions | Sessions cannot see each other | A read-only MCP server: any agent can check the board itself and wait for another session to finish |
 | Deciding the same thing dozens of times | Every session asks on its own | Identical requests are merged into one decision, which can become a rule that auto-allows them from now on |
 | Having to click on things already settled | Status only recognizes manual confirmation | A merged PR (squash merges included) counts as Accepted automatically; sessions untouched for a week after finishing are archived automatically |
@@ -73,7 +73,7 @@ Once it is running, run the self-check. It exercises each path on your machine a
 npx session-board doctor
 ```
 
-It checks the Node version, whether the hub can detect crashed sessions on this platform, that the hub is reachable, that a hook event reaches the board, that a decision made on the board gets back to the agent, that the command bridge finds the hub, that each agent's hooks are installed and point at the hub, whether tmux is present, the GitHub login, and whether phone push is configured (`--push-test` sends a real one).
+It checks the Node version, whether the hub can detect crashed sessions on this platform, that the hub is reachable, that a hook event reaches the board, that a decision made on the board gets back to the agent, that the command bridge finds the hub, that each agent's hooks are installed and point at the hub, whether each agent CLI is a verified version, whether tmux is present, the GitHub login, and whether phone push is configured (`--push-test` sends a real one).
 
 - To see it in action first: run `npx session-board demo` while the hub is running.
 - Sessions that existed before the hooks were installed: click "Import history", or run `npx session-board backfill`.
@@ -115,7 +115,7 @@ Text the hub itself produces (phone pushes and the triage agent's notes) follows
 | Lost detection, history import | ✅ | ⚠️ Untested | ❌ |
 | PR status, auto-accept after merge | ⚠️ Tested against a simulated GitHub, not the real one | ⚠️ Same as left | ⚠️ The reporter must provide the repository and branch |
 
-"Verified with real sessions" means it was actually run with Claude Code 2.1.330. This development machine has no Codex, so the whole Codex column is written from the docs.
+"Verified with real sessions" means it was actually run with Claude Code 2.1.330 (the list lives in `src/versions.js`; see [States](#states-colours-and-how-sure-the-board-is)). This development machine has no Codex, so the whole Codex column is written from the docs.
 
 A few behaviors worth knowing:
 
@@ -131,6 +131,29 @@ A few behaviors worth knowing:
 - **Sent is not delivered.** A message sent from the board only counts as delivered once the agent itself reports receiving the same sentence; with no confirmation after 20 seconds it is marked "not delivered".
 - **You cannot type into a terminal stopped at a confirmation prompt.** Text plus Enter would then be taken as the answer to that prompt, so the board refuses and asks you to handle the request first.
 - **It interrupts you only for things that block the agent.** Permissions, questions, failures and Lost sessions notify you; finished work awaiting review only adds to the count.
+
+## States, colours, and how sure the board is
+
+Every session is in one of five tones, drawn with the same colour and name in the Workbench, the Board and the Office, and explained by the legend at the bottom of the page. These meanings are kept stable from release to release; a new kind of state gets a new name, never an old colour with a new meaning.
+
+| Tone | Colour | Means | Where it goes |
+|---|---|---|---|
+| **Needs you** | red | Waiting on your answer (permission, question, PR problem), stopped on an error, or **Lost** (its process is gone) | The queue, in that order |
+| **Not confirmed** | amber, dashed | Shown as working, but its hooks have been silent for 3 minutes. It may be on a long command, or waiting for you on something the hooks did not report | The end of the queue, after everything certain; counted apart in the header, never notified |
+| **To review** | green | The agent says it is done; you have not accepted it | The queue, after what blocks an agent |
+| **Working** | blue | Its hooks confirm it is working | Not in the queue |
+| **Idle / ended** | grey | Waiting for a new job, snoozed, or exited | Not in the queue |
+
+Hooks report what the agent does, but not always everything: a client where hooks do not fire, a hook that failed, or a prompt raised where hooks are not told about it (such as a subagent's permission request) all look the same from the board: silence. Silence only means something while a session is shown as working, because a working agent reports every tool call; a session waiting on you, finished or idle is expected to be quiet. So the board keeps the time of each session's last hook and, after 3 minutes of silence while working, stops claiming "working" and says **"May be waiting for you — not confirmed by hooks"**, with what it knows:
+
+- which tool call has had no result, and for how long (from the hooks, or from the end of the session's transcript);
+- whether the transcript shows the turn actually finished (the end-of-turn hook was lost);
+- whether the transcript is still being written while no hooks arrive (its hooks are not reaching the board);
+- whether the lost-session check still sees its process running in its folder.
+
+Only the last 64 KB of a Claude Code transcript is read, for local sessions in that state, at most once a minute. None of it changes the session's state: the next hook clears the doubt, and what to do is your call. A session whose process is gone is **Lost**, not "Not confirmed". The API carries this as `trust` (`confirmed`, `unconfirmed`, `lost`, or `null` for sessions known only from a listing or git) and `doubt`; the MCP server as `state_confirmed`.
+
+**Agent CLI versions.** The versions the board was verified with are listed in one place, `src/versions.js` (today: Claude Code 2.1.330; no Codex version yet). At start the hub runs each CLI's `--version` (then at most once an hour), and `doctor` does the same. When the installed version is not on the list, the hub's start-up output, `doctor` and the board's header say so. It never blocks anything: the hook format is usually stable, but if a state looks wrong, that is the first place to look. Each verified version has a recorded hook sequence in `test/fixtures/` with the states it must produce; the tests fail if the list and the recordings disagree.
 
 ## Known limitations
 

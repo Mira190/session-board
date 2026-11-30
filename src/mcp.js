@@ -91,6 +91,9 @@ const brief = (s) => ({
   cwd: s.cwd,
   title: s.title,
   state: s.state,
+  // false: its hooks went silent while it was working (it may be waiting on a
+  // prompt they did not report), or its process is gone; null: no hooks report it.
+  state_confirmed: s.trust ? s.trust === 'confirmed' : null,
   waiting_on_human: s.waiting ? { kind: s.waiting.kind, tool: s.waiting.tool, detail: s.waiting.detail } : null,
   seconds_in_state: null,
   doing: s.current_tool ? `${s.current_tool.tool}: ${s.current_tool.detail || ''}`.trim() : null,

@@ -22,6 +22,27 @@ export const setLangPref = (v) => store.set(LANGS.includes(v) ? v : 'auto');
 export const lang = () => (langPref() === 'auto' ? systemLang() : langPref());
 
 const ZH = {
+  // ---- state vocabulary, legend, and how sure the board is
+  'Not confirmed': '未经确认',
+  'Waiting on your answer, stopped on an error, or lost (its process is gone).': '在等你回答、出错停下，或已失联（进程不在了）。',
+  'Shown as working, but its hooks have been silent for a few minutes: it may be on a long command, or waiting for you somewhere the hooks did not report. Look in its own terminal.': '显示为工作中，但它的 hook 已经几分钟没有消息：可能在跑耗时长的命令，也可能在等你，只是 hook 没有报告。去它自己的终端看一眼。',
+  'The agent says it is done and you have not accepted it yet.': 'agent 说做完了，你还没有验收。',
+  'Its hooks confirm it is working. Nothing for you to do.': '它的 hook 确认它在工作，不需要你做什么。',
+  'Waiting for your next job, snoozed, or already exited.': '等你派下一件事、已推迟，或已退出。',
+  'What the colours mean': '颜色的含义',
+  'May be waiting for you — not confirmed by hooks': '可能在等你，未经 hook 确认',
+  '{tool} has had no result for {age}: a long command, or a prompt the hooks did not report.': '{tool} 已经 {age} 没有结果：可能是耗时长的命令，也可能是 hook 没报告的提示。',
+  'A tool call has had no result for {age}: a long command, or a prompt the hooks did not report.': '有个工具调用已经 {age} 没有结果：可能是耗时长的命令，也可能是 hook 没报告的提示。',
+  'Its transcript shows the turn finished, but the end-of-turn hook never arrived.': '它的会话记录显示这一轮已经结束，但回合结束的 hook 一直没到。',
+  'Its transcript is still being written, but no hook has reached the board for {age}.': '它的会话记录还在更新，但已经 {age} 没有 hook 到达看板。',
+  'No hook has reached the board for {age}.': '已经 {age} 没有 hook 到达看板。',
+  'Its process is still running.': '它的进程还在运行。',
+  'The board cannot see what it is doing right now. If it is waiting for you, the prompt is in its own terminal: look there. This clears by itself with its next hook.': '看板现在看不到它在做什么。如果它在等你，提示在它自己的终端里，去那里看。它的下一个 hook 到达后这条提示会自动消失。',
+  ' ({n} not confirmed)': '（{n} 个未经确认）',
+  'Unverified version: {list}': '未验证的版本：{list}',
+  '{name} {installed} is not a version the board was verified with ({verified}). It will most likely work; if a state looks wrong, this may be why.': '{name} {installed} 不是看板验证过的版本（{verified}）。多半能正常工作；如果某个状态看起来不对，可能是这个原因。',
+  'The board has not yet been verified with any {name} version. It is implemented from the official docs.': '看板还没有用任何 {name} 版本验证过，是按官方文档实现的。',
+
   // ---- platform: what the lost-session check can see
   ' · Lost-session check: process only': ' · 失联检测：仅进程',
   ' · Lost-session check: off': ' · 失联检测：已关闭',
@@ -147,8 +168,8 @@ const ZH = {
   'Import history': '导入历史', 'Import sessions that existed before the hooks were installed, from their history files': '把装 hooks 之前就存在的会话从历史文件里导入进来',
   'Desktop notifications': '桌面通知', 'Sound': '提示音', 'Connecting…': '连接中…', 'Live': '实时', 'Disconnected, reconnecting…': '断开，重连中…',
   'Sessions': '会话',
-  'Whoever is at their own desk needs nothing from you. Whoever walks over and queues at your desk is waiting for you; the one at the front needs you most. When the queue is full, the rest raise a red flag at their desks. Finished work goes into your in-tray. Each room is a project. Click anyone to handle it on the right.':
-    '在工位上的不用管。走到你桌前排队的在等你，排在最前面的最该先处理；队伍排不下时，其余的在工位上举红牌。做完的会把文件放进你的收件盘。每个房间是一个项目。点任何一个都在右边处理。',
+  'Whoever is at their own desk needs nothing from you. Whoever walks over and queues at your desk is waiting for you; the one at the front needs you most. When the queue is full, the rest raise a red flag at their desks. An amber “?” on a desk means its hooks have gone silent: it may be waiting for you in its own terminal. Finished work goes into your in-tray. Each room is a project. Click anyone to handle it on the right.':
+    '在工位上的不用管。走到你桌前排队的在等你，排在最前面的最该先处理；队伍排不下时，其余的在工位上举红牌。工位上的琥珀色“?”表示它的 hook 没动静了：它可能正在自己的终端里等你。做完的会把文件放进你的收件盘。每个房间是一个项目。点任何一个都在右边处理。',
   'Next waiting': '下一个等你的', 'Allow': '允许', 'Deny': '拒绝', 'Accepted': '已验收', 'Reply': '回复', 'Filter': '筛选',
   'Settings': '设置', 'Language': '语言', 'Follow system': '跟随系统', 'English': 'English', 'Close': '关闭',
   'Language changes apply right away. “Follow system” uses your browser’s language: Chinese if it is Chinese, English otherwise.':
@@ -186,13 +207,13 @@ const ZH = {
   // ---- lists
   'Needs you': '等你回应', 'Permissions, questions, failures, lost sessions, PR problems. Higher means more urgent.': '权限、提问、失败、失联、PR 出问题。越靠上越该先处理。',
   'To review': '待验收', 'The agent says it is done and you have not looked yet.': 'agent 说做完了，你还没看。',
-  'Working': '工作中', 'Does not need you, unless it has been quiet too long.': '不需要你，除非它安静太久。',
+  'Working': '工作中', 'Does not need you. Amber ones have gone silent and may be waiting for you.': '不需要你。琥珀色的已经没动静了，可能在等你。',
   'Idle / ended': '空闲 / 已结束', 'Waiting for your next job, or already exited.': '等你派下一件事，或已退出。',
   '(unknown project)': '(未知项目)', ' · {n} more projects': ' · 另有 {n} 个项目',
   'Suggest allow': '建议允许', 'Suggest deny': '建议拒绝', 'Needs a look': '需要你看',
   'Task · {n} sessions': '任务 · {n} 个会话', '(no task description yet)': '(还没有任务描述)',
   'Cloud': '云端', '{n} subagents': '{n} 个子 agent', 'Not seen yet': '还没看过', ' ({n} requests)': '（共 {n} 个请求）',
-  'Risky command, confirm on its own': '高风险命令，请单独确认', 'No activity for over 10 minutes': '超过 10 分钟没有任何动静',
+  'Risky command, confirm on its own': '高风险命令，请单独确认',
   'Handled {n}. “{cmd} …” commands are now allowed automatically.': '已处理 {n} 个，以后“{cmd} …”这一类自动允许。',
   'Handled {n}. This command is now allowed automatically.': '已处理 {n} 个，以后这条命令自动允许。', 'Handled {n}.': '已处理 {n} 个。',
   '{n} sessions are asking for the same kind of command: {tool}': '{n} 个会话在请求同一类命令：{tool}',
@@ -207,11 +228,11 @@ const ZH = {
   'No matching sessions.': '没有匹配的会话。', 'Nobody is waiting for you.': '没有人在等你。',
 
   // ---- office
-  'Has a question': '有问题问你', 'Rate limited': '被限流了', 'Hit an error': '出错了', 'Lost': '失联',
+  'Rate limited': '被限流了', 'Lost': '失联',
   'At your desk: queued for you': '你的桌前：排队等你的', '{n} waiting': '{n} 等你', '{n} to review': '{n} 待验收', '{n}/{total} working': '{n}/{total} 在干活',
   '{n} more are waiting for you, holding up signs at their desks': '还有 {n} 个在等你，在各自工位上举着牌子',
   'Nobody is in the office yet. Start any Claude Code or Codex session and it will walk in by itself.': '办公室里还没有人。启动任意一个 Claude Code 或 Codex 会话，它会自己走进来。',
-  'Done': '做完了', 'Quiet for long': '很久没动静', '+{n} helpers': '+{n} 帮手', '(no task yet)': '(还没有任务)', 'You': '你',
+  '+{n} helpers': '+{n} 帮手', '(no task yet)': '(还没有任务)', 'You': '你',
   'To review: {title}': '待验收：{title}', 'To review {n}': '待验收 {n}', '{a}: {b}': '{a}：{b}', '{agent}: {title}, {what}': '{agent}：{title}，{what}',
 
   // ---- workbench
@@ -247,7 +268,6 @@ const ZH = {
     '这个请求现在只能在它自己的终端里回答（它发出时看板没开着，或已被交回终端）。',
   'Accepted (E)': '已验收 (E)', 'Archive': '归档', 'In 1 hour': '1 小时后再说', 'Tomorrow morning': '明早再说',
   'Mark unread': '标为未读', 'Keep it in the queue, look again later': '保持在队列里，稍后再看', 'Handle now': '现在处理',
-  'No activity for {age}: the process is still there; it may be on a long task or stuck.': '{age} 没有任何动静：进程还在，可能在跑长任务，也可能卡住了。',
   '{n} more requests are queued behind this one.': '后面还有 {n} 个请求在排队。',
   'Nobody is waiting for you': '没有人在等你', 'No sessions yet': '还没有会话',
   'Pick a session on the left to look at it, or go do something else: it shows up here by itself when someone needs you.': '从左边选一个会话查看，或者去做别的事：有人需要你时这里会自动出现。',

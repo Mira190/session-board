@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { status as hookStatus } from './install.js';
 import { liveAgents, livenessOf } from './reconcile.js';
 import { MIN_NODE, nodeTooOld } from './runtime.js';
+import { checkVersion, parseVersion, versionNotice } from './versions.js';
 
 const BIN = fileURLToPath(new URL('../bin/session-board.js', import.meta.url));
 // On Windows, npm installs CLIs as .cmd shims, which only start through a
@@ -91,6 +92,9 @@ export async function doctor({ url, token, env = process.env, log = console.log,
     if (!hooks.installed) fail(`${bin} ${version}: hooks not installed`, `run: session-board install ${agent}`);
     else if (hooks.url && hooks.url !== url) fail(`${bin}: hooks point at ${hooks.url}, the hub is at ${url}`, 'restart the hub (it repairs this) or run install again');
     else pass(`${bin} ${version}: hooks installed`, agent === 'codex' ? 'run /hooks inside Codex once to trust them' : hooks.path);
+    // Not a failure: the board most likely works, but this is where to look first if a state seems wrong.
+    const notice = versionNotice(checkVersion(agent, parseVersion(version)));
+    if (notice) warn(notice, 'nothing to do unless states look wrong; then compare with a verified version, or report what the hooks sent');
   }
 
   log('Replying into live sessions');
