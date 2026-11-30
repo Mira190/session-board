@@ -15,6 +15,7 @@ import { scanHistory, usageFor } from './transcripts.js';
 import { createGitHub } from './github.js';
 import { ruleMatches, ruleProblem, stemOf } from './rules.js';
 import { createNotifier } from './notify.js';
+import { createAccounts } from './accounts.js';
 import { groupTasks } from './tasks.js';
 import { lsRemote, readRemote, branchFiles, branchConflicts, branchDiff, remoteOf } from './cloudgit.js';
 import { parseRemote } from './github.js';
@@ -121,6 +122,7 @@ export function createHub({
   ignoreCwds = [], // sessions running here are not shown (the triage runner's own)
   codexApp = null, // { poll: async () => ({ threads, limits }) | null } reads Codex's own local server
   cloudGit = null, // { cacheRoot, dirs: () => [...] } turns on finding cloud sessions through git
+  accounts = createAccounts(), // which subscription account each session runs under
   launch = (cmd, args, cwd) => {
     // An agent CLI that cannot be started (not on PATH; on Windows, an npm
     // .cmd shim) must not take the hub down with it.
@@ -193,6 +195,7 @@ export function createHub({
     // Which task this belongs to, when it shares one with other sessions.
     task: tasks.get(s.key)?.size > 1 ? { id: tasks.get(s.key).id, size: tasks.get(s.key).size, why: tasks.get(s.key).why } : null,
     context_pct: contextPct.get(s.key) ?? null,
+    account: accounts.of(s, isLocal(s)),
     overlap: overlaps.has(s.key) ? {
       files: overlaps.get(s.key).count, file: overlaps.get(s.key).file.split('/').pop(),
       with: [...overlaps.get(s.key).others.values()].slice(0, 2), sessions: overlaps.get(s.key).others.size,
@@ -281,8 +284,39 @@ export function createHub({
     return burnCache.value;
   }
   // Usage-limit windows, as the agent itself reports them to its status line
-  // (Claude Code, subscribers only). One account, so one value for the fleet.
+  // (Claude Code, subscribers only) or Codex's local server reads them. Kept
+  // per account; `quota` is the latest Claude report, for the plain header.
   let quota = null; // { five_hour: { used, resets_at }, seven_day: {...}, at }
+  const limits = new Map(); // account id -> { kind: { used, resets_at, minutes } }
+  const MINUTES = { five_hour: 300, seven_day: 10_080 };
+  function noteLimits(id, windows) {
+    const next = {};
+    for (const [kind, w] of Object.entries(windows)) if (w) next[kind] = { used: w.used, resets_at: w.resets_at, minutes: w.minutes ?? MINUTES[kind] ?? null };
+    if (JSON.stringify(next) === JSON.stringify(limits.get(id))) return false;
+    limits.set(id, next);
+    return true;
+  }
+  const liveWindows = (id) => Object.entries(limits.get(id) || {})
+    .filter(([, w]) => !w.resets_at || w.resets_at > now()).map(([kind, w]) => ({ kind, ...w }));
+  // An account with a window used up: when the last such window resets.
+  const exhaustedUntil = (id) => {
+    const out = id ? liveWindows(id).filter((w) => w.used >= 100 && w.resets_at).map((w) => w.resets_at) : [];
+    return out.length ? Math.max(...out) : null;
+  };
+  // Sessions that cannot get anywhere until their account's limit resets:
+  // folded into one group on the board, and not pushed one by one.
+  const heldBy = (id, s, snoozed) => !s.archived && !snoozed &&
+    (s.state === 'working' || s.state === 'needs_input' || (s.state === 'failed' && s.rate_limited)) && !!exhaustedUntil(id);
+  const heldByLimit = (s) => heldBy(accounts.of(s, isLocal(s)), s, !!s.snoozed_until && now() < s.snoozed_until);
+  // The queue of what needs the human, without what is on hold (board rows).
+  const queueOf = (rows) => attentionQueue(rows.filter((r) => !heldBy(r.account, r, r.snoozed)), now()).map((x) => x.key);
+  // The accounts in use, with their windows, for the header.
+  const accountsView = (rows) => {
+    const ids = new Set(limits.keys());
+    for (const r of rows) if (r.account) ids.add(r.account);
+    return [...ids].map((id) => ({ id, agent: id.slice(0, id.indexOf(':')), label: accounts.label(id), windows: liveWindows(id), exhausted_until: exhaustedUntil(id) }))
+      .sort((a, b) => a.agent.localeCompare(b.agent) || String(a.label).localeCompare(String(b.label)));
+  };
   const contextPct = new Map(); // session key -> % of the context window in use
   function noteStatus(agent, p) {
     const key = p.session_id ? `${agent}:${p.session_id}` : null;
@@ -296,7 +330,10 @@ export function createHub({
     if (!next.five_hour && !next.seven_day) return;
     const same = JSON.stringify(next) === JSON.stringify({ five_hour: quota?.five_hour || null, seven_day: quota?.seven_day || null });
     quota = { ...next, at: now() };
-    if (!same) { dirty.add('__quota__'); broadcast({}); }
+    // The status line runs on this machine, inside the session it reports for.
+    const id = accounts.of({ agent, transcript: p.transcript_path || null, host: localHost, runtime: 'local' }, true);
+    const moved = id ? noteLimits(id, next) : false;
+    if (!same || moved) { dirty.add('__quota__'); broadcast({}); }
   }
   // A window whose reset time has passed is no longer true.
   const liveQuota = () => {
@@ -316,12 +353,12 @@ export function createHub({
   let lookedAt = 0;
   const present = () => now() - lookedAt < 75_000;
   // Before anything is pushed it is checked against the session as stored now.
-  const push = notifier || createNotifier({ boardUrl, isPresent: present, current: (key) => store.get(key), clock: () => new Date(now()) });
+  const push = notifier || createNotifier({ boardUrl, isPresent: present, held: heldByLimit, current: (key) => store.get(key), clock: () => new Date(now()) });
   store.onChange((s) => push.consider(s));
   const snapshot = () => {
     refreshTasks();
     const sessions = store.list().filter((s) => !s.archived).map(view);
-    return { now: now(), sessions, queue: attentionQueue(sessions, now()).map((s) => s.key), rules: rules.length, burn: burn(), quota: allQuota(), liveness: livenessView() };
+    return { now: now(), sessions, queue: queueOf(sessions), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(sessions), liveness: livenessView() };
   };
 
   // Live updates are deltas: a client gets the full picture once, then only
@@ -358,7 +395,7 @@ export function createHub({
       dirty.clear();
       if (!clients.size || (!changed.length && !removed.length && !quotaChanged)) return;
       const live = store.list().filter((x) => !x.archived).map(view);
-      const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: attentionQueue(live, now()).map((x) => x.key), rules: rules.length, burn: burn(), quota: allQuota(), liveness: livenessView() })}\n\n`;
+      const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: queueOf(live), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(live), liveness: livenessView() })}\n\n`;
       for (const res of clients) res.write(msg);
     }, TICK_MS);
   };
@@ -844,6 +881,9 @@ export function createHub({
     }
     if (snap.limits && JSON.stringify(snap.limits) !== JSON.stringify(codexLimits)) {
       codexLimits = snap.limits;
+      // The local server runs with this hub's CODEX_HOME, so these are that account's.
+      const id = accounts.of({ agent: 'codex', host: localHost, runtime: 'local' }, true);
+      if (id) noteLimits(id, snap.limits);
       dirty.add('__quota__');
       broadcast({});
     }

@@ -69,7 +69,7 @@ export const attentionKind = (s) => {
 
 // `current(key)` returns the session as it is now, for the check before
 // sending; without it the last session seen by consider() is used.
-export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = '', isPresent = () => false, current = null, delayMs = null, terminalMs = TERMINAL_MS, clock = () => new Date() } = {}) {
+export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = '', isPresent = () => false, held = () => false, current = null, delayMs = null, terminalMs = TERMINAL_MS, clock = () => new Date() } = {}) {
   const ntfy = env.SESSION_BOARD_NTFY || null;
   const webhook = env.SESSION_BOARD_WEBHOOK || null;
   if (!ntfy && !webhook) return { enabled: false, consider() {} };
@@ -90,7 +90,7 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
   // Is this exactly the thing that was queued, still open?
   const stillOpen = (i, s) => {
     const kind = s && attentionKind(s);
-    return !!kind && kind === i.kind && sigOf(kind, s) === i.sig && (i.wid == null || s.waiting?.id == null || s.waiting.id === i.wid);
+    return !!kind && kind === i.kind && sigOf(kind, s) === i.sig && (i.wid == null || s.waiting?.id == null || s.waiting.id === i.wid) && !held(s);
   };
   const sessionOf = (key) => current?.(key) ?? latest.get(key);
 
@@ -161,7 +161,8 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
       }
       told.set(s.key, sig);
       forget(s.key); // whatever was queued for it before is not what is open now
-      if (!kinds.has(kind) || isPresent()) return;
+      // Held: its account's usage limit is used up; the board shows it in one group until the reset.
+      if (!kinds.has(kind) || isPresent() || held(s)) return;
       const [label, priority] = KIND[lang][kind] || KIND[lang].question;
       const where = [s.repo, s.host].filter(Boolean).join(' · ');
       batch.push({

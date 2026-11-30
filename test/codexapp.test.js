@@ -59,6 +59,8 @@ test('the board shows every local Codex thread, from any client, with its waitin
   assert.deepEqual([by.c.state, by.c.unseen], ['review', true], 'stopped and unread: something to look at');
   assert.deepEqual(snap.queue, ['codex:b', 'codex:c']);
   assert.equal(snap.quota.codex.primary.used, 93);
+  const codexAccount = snap.accounts.find((a) => a.agent === 'codex');
+  assert.deepEqual([codexAccount.windows[0].used, codexAccount.windows[0].minutes, by.a.account], [93, 300, codexAccount.id], 'the local server\'s limits belong to the account its threads run under');
 
   // It was approved in Codex's own window; the docs thread was read there.
   threads[1].status = { type: 'active', activeFlags: [] };

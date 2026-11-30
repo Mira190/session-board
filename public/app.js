@@ -378,7 +378,7 @@ const cardSig = (s) => JSON.stringify([
   s.waiting && [s.waiting.kind, s.waiting.tool, s.waiting.detail, s.waiting.risky],
   s.current_tool, s.background, s.quiet, s.pr, s.error, s.exited, s.settled, s.imported, s.rate_limited,
   s.state === 'working' ? s.last_prompt?.slice(0, 90) : s.last_message?.slice(0, 90), s.key === selected,
-  s.unseen, s.snoozed && s.snoozed_until, column(s), s.triage, s.overlap, s.checks, s.last_edit_ts, s.activity, s.hooked, s.listed, s.base_conflicts?.length, s.ahead, s.behind, s.context_pct >= 85 && s.context_pct, s.task?.why,
+  s.unseen, s.snoozed && s.snoozed_until, column(s), s.triage, s.overlap, s.checks, s.last_edit_ts, s.activity, s.hooked, s.listed, s.base_conflicts?.length, s.ahead, s.behind, s.context_pct >= 85 && s.context_pct, s.task?.why, multiAccount.has(s.agent) && accountName(s.account),
 ]);
 
 function card(s) {
@@ -390,6 +390,7 @@ function card(s) {
     el('div', { className: 'meta' },
       el('span', { className: `badge ${s.agent}`, textContent: agentName(s) }),
       el('span', { className: 'where', textContent: where(s) }),
+      accountTag(s),
       s.runtime === 'cloud' && el('span', { textContent: t('Cloud') }),
       s.subagents > 0 && el('span', { textContent: t('{n} subagents', { n: s.subagents }) }),
     ),
@@ -437,24 +438,75 @@ function batches(sessions) {
 
 // Sessions that stopped at the usage limit are one event, not N failures.
 const limited = (sessions) => sessions.filter((s) => s.state === 'failed' && s.rate_limited);
-function limitCard(group) {
-  const can = group.filter((s) => s.reply);
+// An account whose usage window is used up: its stopped, waiting and working
+// sessions are held in one group until the window resets, then shown as usual.
+// `hold` is { id, until } for that group; without it, the plain merged card.
+function limitCard(group, hold = null) {
+  const can = hold ? [] : group.filter((s) => s.reply);
+  const stopped = hold ? group.filter((s) => s.state === 'failed') : group;
   const each = (list, fn) => Promise.allSettled(list.map(fn));
-  return el('div', { className: 'card batch', dataset: { tone: 'urgent' } },
-    el('div', { className: 'status' }, el('span', { className: 'what', textContent: t('{n} sessions stopped at the usage limit', { n: group.length }) })),
-    el('div', { className: 'meta', textContent: t('Nothing is wrong with the work. When the limit resets they can pick up where they stopped.') +
-      (snap.quota?.five_hour?.resets_at ? t(' The 5-hour window resets {at}.', { at: resetAt(snap.quota.five_hour.resets_at) }) : '') +
-      t(' Interactive Claude Code sessions continue by themselves after the reset.') }),
+  const a = hold && accountOf(hold.id);
+  return el('div', { className: `card batch${hold ? ' hold' : ''}`, dataset: { tone: hold ? 'rest' : 'urgent' } },
+    hold && el('div', { className: 'meta' }, el('span', { className: `badge ${a.agent}`, textContent: agentName(a) }), el('span', { className: 'where', textContent: accountName(hold.id) })),
+    el('div', { className: 'status' }, el('span', { className: 'what', textContent: hold
+      ? t('Usage limit reached: {n} session(s) on hold until {at}', { n: group.length, at: resetAt(hold.until) })
+      : t('{n} sessions stopped at the usage limit', { n: group.length }) })),
+    el('div', { className: 'meta', textContent: hold
+      ? t('This account has used up a usage window, so these are folded here instead of each asking for you. They come back on their own when it resets. Nothing is sent to them.')
+      : t('Nothing is wrong with the work. When the limit resets they can pick up where they stopped.') +
+        (snap.quota?.five_hour?.resets_at ? t(' The 5-hour window resets {at}.', { at: resetAt(snap.quota.five_hour.resets_at) }) : '') +
+        t(' Interactive Claude Code sessions continue by themselves after the reset.') }),
+    hold && el('div', { className: 'members' }, group.map((m) => {
+      const d = describe(m);
+      return el('button', { className: 'member', type: 'button', dataset: { tone: d.tone }, ariaCurrent: String(m.key === selected), onclick: () => select(m.key, true) },
+        el('span', { className: 'what', textContent: m.title || m.session_id }), el('span', { className: 'facts', textContent: d.what }));
+    })),
     el('div', { className: 'actions' },
       can.length > 0 && el('button', { className: 'primary', textContent: t('Tell {n} to continue', { n: can.length }), title: t('Sends “continue” to the ones the board can reach. Use it once the limit has reset.'),
         onclick: async () => {
           const out = await each(can, (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/message`, { text: t('Continue where you left off.'), command_id: crypto.randomUUID() }));
           toast(t('Sent to {n} session(s).', { n: out.filter((r) => r.status === 'fulfilled').length }));
         } }),
-      el('button', { textContent: t('Acknowledge all ({n})', { n: group.length }), onclick: async () => {
-        await each(group, (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/ack`, {}));
-        toast(t('Acknowledged {n}.', { n: group.length }), () => each(group, (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/unack`, {})));
+      stopped.length > 0 && el('button', { textContent: t('Acknowledge all ({n})', { n: stopped.length }), onclick: async () => {
+        await each(stopped, (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/ack`, {}));
+        toast(t('Acknowledged {n}.', { n: stopped.length }), () => each(stopped, (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/unack`, {})));
       } })));
+}
+
+// Accounts: which subscription account a session runs under (from its config
+// directory), and that account's usage windows. Read-only: the board never
+// switches accounts.
+let multiAccount = new Set(); // agents with sessions under more than one account
+const accountOf = (id) => (id && snap.accounts?.find((a) => a.id === id)) || null;
+const accountName = (id) => accountOf(id)?.label || t('unknown account');
+const accountTag = (s) => multiAccount.has(s.agent) && el('span', { className: 'account', title: t('The account this session runs under, from its config directory'), textContent: accountName(s.account) });
+function noteAccounts() {
+  const by = new Map();
+  for (const s of snap.sessions) (by.get(s.agent) || by.set(s.agent, new Set()).get(s.agent)).add(s.account || null);
+  multiAccount = new Set([...by].filter(([, ids]) => ids.size > 1).map(([agent]) => agent));
+}
+// Held until this time (hub clock), or null.
+const heldUntil = (s) => {
+  const until = accountOf(s.account)?.exhausted_until;
+  return until && until - skew > Date.now() && !s.snoozed &&
+    (s.state === 'working' || s.state === 'needs_input' || (s.state === 'failed' && s.rate_limited)) ? until : null;
+};
+// Take held sessions out of the columns: account id -> { until, members }.
+let unfoldTimer = 0;
+function takeHeld(groups) {
+  const holds = new Map();
+  for (const name of ['attention', 'working']) {
+    groups[name] = groups[name].filter((s) => {
+      const until = heldUntil(s);
+      if (!until) return true;
+      (holds.get(s.account) || holds.set(s.account, { until, members: [] }).get(s.account)).members.push(s);
+      return false;
+    });
+  }
+  // Unfold by itself once the soonest window resets.
+  clearTimeout(unfoldTimer);
+  if (holds.size) unfoldTimer = setTimeout(render, Math.min(2 ** 31 - 1, Math.max(1000, Math.min(...[...holds.values()].map((h) => h.until)) - skew - Date.now() + 1000)));
+  return holds;
 }
 
 async function decideBatch(group, decision, remember = false) {
@@ -516,6 +568,7 @@ const rollup = (list) => {
 };
 
 function renderLists(groups) {
+  const holds = takeHeld(groups);
   const shown = stack(groups);
   const lists = $('#lists');
   if (!lists.children.length) {
@@ -547,6 +600,11 @@ function renderLists(groups) {
     if (name === 'attention' && !fold && limited(groups.attention).length > 1) {
       const g = limited(groups.attention);
       items.unshift({ key: 'limit', sig: g.map((s) => `${s.key}${s.reply}`).join(','), make: () => limitCard(g) });
+    }
+    if (name === 'attention' && !fold) {
+      for (const [id, h] of holds) {
+        items.push({ key: `hold:${id}`, sig: JSON.stringify([h.until, accountName(id), selected, h.members.map((s) => [s.key, s.state, describe(s).what, s.title])]), make: () => limitCard(h.members, { id, until: h.until }) });
+      }
     }
     if (!items.length && !fold) {
       items.push({ key: 'empty', sig: `${name}:${filter}`, make: () => el('div', {
@@ -1206,14 +1264,20 @@ function select(key, byHuman) {
 // Usage-limit windows, when the status line bridge reports them.
 const resetAt = (ms) => new Date(ms - skew).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' });
 function quotaLine() {
-  const q = snap.quota;
-  if (!q) return '';
-  const part = (name, w) => w && el('span', { className: w.used >= 90 ? 'q hot' : w.used >= 70 ? 'q warm' : 'q' },
+  // Per account and vendor; an account is named only when its vendor has more than one.
+  const list = (snap.accounts || []).filter((a) => a.windows.length);
+  if (!list.length) return '';
+  const named = new Set(list.filter((a) => multiAccount.has(a.agent) || list.some((b) => b !== a && b.agent === a.agent)).map((a) => a.id));
+  const nameOf = (a, w) => (a.agent === 'codex'
+    ? (w.minutes >= 10_080 ? t('Codex week') : t('Codex {h}h', { h: Math.round((w.minutes || 300) / 60) }))
+    : w.kind === 'seven_day' ? t('week') : t('5-hour window'));
+  const part = (name, w) => el('span', { className: w.used >= 90 ? 'q hot' : w.used >= 70 ? 'q warm' : 'q' },
     t(' · {name} {used}% used', { name, used: w.used }), w.resets_at ? t(', resets {at}', { at: resetAt(w.resets_at) }) : '');
-  return el('span', { className: 'quota', title: t('Your plan’s usage windows, as Claude Code reports them to its status line.') },
-    part(t('5-hour window'), q.five_hour), part(t('week'), q.seven_day),
-    q.codex && part(t('Codex {h}h', { h: Math.round((q.codex.primary?.minutes || 300) / 60) }), q.codex.primary),
-    q.codex?.secondary && part(t('Codex week'), q.codex.secondary));
+  return el('span', { className: 'quota', title: t('Your plan’s usage windows, per account, as Claude Code reports them to its status line and Codex’s local server reads them.') },
+    ...list.flatMap((a) => [
+      named.has(a.id) && el('span', { className: 'acct', textContent: t(' · {who}:', { who: `${agentName(a)} ${accountName(a.id)}` }) }),
+      ...a.windows.map((w) => part(nameOf(a, w), w)),
+    ]));
 }
 
 // Said out loud when the check for crashed sessions sees less than everything.
@@ -1261,10 +1325,12 @@ function paint() {
   noteReading();
 
   const count = { attention: 0, review: 0, working: 0 };
-  for (const x of snap.sessions) if (column(x) in count) count[column(x)] += 1;
+  let onHold = 0;
+  for (const x of snap.sessions) if (heldUntil(x)) onHold += 1; else if (column(x) in count) count[column(x)] += 1;
   $('#summary').replaceChildren(
     count.attention ? el('b', { textContent: t('{n} waiting for you', { n: count.attention }) }) : t('Nothing is waiting for you'),
     t(', {r} to review, {w} working', { r: count.review, w: count.working }),
+    onHold ? t(', {n} on hold until a usage limit resets', { n: onHold }) : '',
     filter ? t(' (filtered: showing {v} / {t})', { v: visible().length, t: snap.sessions.length }) : '',
     quotaLine(),
     livenessNote(),
@@ -1285,12 +1351,30 @@ function alertNew(sessions) {
     if (before === undefined || before === sig) continue;
     // Only interrupt for things that block the agent. Finished work is
     // batchable: it shows up in the count, not as a popup.
-    if (column(s) !== 'attention') continue;
+    if (column(s) !== 'attention' || heldUntil(s)) continue; // held ones are announced once per account
     const d = describe(s);
     if (prefs.get('sound') === '1') beep();
     if (prefs.get('notify') === '1' && document.hidden && Notification.permission === 'granted') {
       const n = new Notification(`${s.title || s.session_id}`, { body: `${d.what}${d.detail ? '\n' + d.detail : ''}`, tag: s.key });
       n.onclick = () => { window.focus(); select(s.key, true); };
+    }
+  }
+}
+
+// One alert when an account's usage window runs out, instead of one per session.
+const holdSeen = new Map(); // account id -> exhausted_until last seen
+function alertHolds(first) {
+  for (const a of snap.accounts || []) {
+    const until = a.exhausted_until || 0;
+    const before = holdSeen.get(a.id);
+    holdSeen.set(a.id, until);
+    if (first || !until || before === until) continue;
+    const n = snap.sessions.filter((s) => s.account === a.id && heldUntil(s)).length;
+    if (!n) continue;
+    if (prefs.get('sound') === '1') beep();
+    if (prefs.get('notify') === '1' && document.hidden && Notification.permission === 'granted') {
+      new Notification(t('{who}: usage limit reached', { who: `${agentName(a)} ${accountName(a.id)}` }),
+        { body: t('Usage limit reached: {n} session(s) on hold until {at}', { n, at: resetAt(until) }), tag: `hold:${a.id}` });
     }
   }
 }
@@ -1335,9 +1419,11 @@ function connect() {
       for (const s of msg.changed) all.set(s.key, s);
       for (const key of msg.removed) all.delete(key);
     }
-    snap = { now: msg.now, sessions: [...all.values()], queue: msg.queue, rules: msg.rules, burn: msg.burn, quota: msg.quota, liveness: msg.liveness };
+    snap = { now: msg.now, sessions: [...all.values()], queue: msg.queue, rules: msg.rules, burn: msg.burn, quota: msg.quota, accounts: msg.accounts || [], liveness: msg.liveness };
     skew = snap.now - Date.now();
+    noteAccounts();
     alertNew(msg.sessions ? snap.sessions : msg.changed);
+    alertHolds(!!msg.sessions);
     render();
   };
 }

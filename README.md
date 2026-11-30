@@ -140,7 +140,7 @@ A few behaviors worth knowing:
 - **PR status has not been verified against the real GitHub**: the development environment cannot reach GitHub, so it was tested only with a simulated API and simulated `gh` output.
 - **Rebase merges where the PR was deleted afterwards** are not detected; squash merges with no PR, pushed straight to the trunk, are not detected either.
 - **Cloud sessions need a hub the cloud can reach.** Both routes for Claude cloud sessions (below) post from the cloud to your hub; a hub on `127.0.0.1` cannot be reached. There is no way to list them from your own machine: the Claude Code CLI lists only local sessions.
-- **Quota windows need the status line bridge** (below), and only subscribers have that data; Codex's limits are not visible.
+- **Claude Code's quota windows need the status line bridge** (below), and only subscribers have that data. Codex's windows come from its local server, for the account in the hub's own `CODEX_HOME` only.
 - Session file formats are each vendor's internal formats and can change at any time; content that cannot be understood is skipped without an error, but cost and history import may stop working because of it.
 
 ## Dozens to hundreds of sessions
@@ -179,7 +179,9 @@ Limits: when several sessions share one folder, "Since it started" also contains
 
 ## When the usage limit hits
 
-Several sessions stopping at the usage limit become one card, not a row of failures. Acknowledge them all at once, or, once the limit has reset, tell the ones the board can reach to continue. The header shows what the sessions report having spent over the last five hours: that is what was used, not what is left; the board does not know your limits.
+Several sessions stopping at the usage limit become one card, not a row of failures. Acknowledge them all at once, or, once the limit has reset, tell the ones the board can reach to continue.
+
+When the board knows an account has used up a window (it reports 100% and a reset time), that account's stopped, waiting and working sessions fold into one card that says when the limit resets. They leave the queue, raise one alert for the account instead of one each, and are not pushed to your phone; when the window resets they come back on their own. The board only reads: it never switches accounts or sends anything for you. The header shows what the sessions report having spent over the last five hours: that is what was used, not what is left; the board does not know your limits.
 
 Note: replying to an exited session from the board, and triage, both run headless. Users report that this draws down subscription limits faster, which I cannot check. I did run one comparison: the same one-line prompt cost $0.0445 headless and $0.1604 interactive, so nothing suggests headless costs more in tokens, but that was a single run and the headless one happened to hit the cache.
 
@@ -223,6 +225,14 @@ With it, the header shows the 5-hour and weekly windows with their reset times (
 - Your own status line is kept: the bridge passes the data on, then runs your original command with the same input and shows its output. `uninstall claude --statusline` puts it back.
 - Only claude.ai subscribers get limit data; with an API key there is only context fill.
 - Verified with a real session: in this development environment it reported "week 27% used" with its reset time.
+
+### Several accounts
+
+If you run more than one Claude Code or Codex account side by side (separate `CLAUDE_CONFIG_DIR` or `CODEX_HOME` directories), the board keeps their windows apart:
+
+- **How a session is matched to an account**: by the config directory its transcript lives in, which the hooks and the status line already report. For a Claude Code directory on this machine, the login recorded in its `.claude.json` is reduced to a short one-way hash, so two directories signed in to the same account count as one. Codex's `auth.json` holds tokens and is never read. None of this leaves the machine.
+- **What you see**: the header shows each account's windows, named by its directory (`~/.claude-work`) once a vendor has more than one; each card carries its account's name then. A session with nothing to go on (a cloud session, or one from another machine with no transcript path) is shown as "unknown account".
+- **Limits**: Claude Code windows are known only for accounts whose status line has run lately. Codex windows are known only for the account the hub's own `codex app-server` runs under. Logging a directory in to another account is picked up within a minute.
 
 ## Claude Code cloud sessions
 
