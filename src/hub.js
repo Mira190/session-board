@@ -181,7 +181,7 @@ export function createHub({
   // restarted, so only the agent's own UI can answer it now).
   const capability = (s, r) => (r.id && held.has(r.id) ? 'live'
     : r.id && !issued.has(r.id) && (r.ts ?? s.since) <= bootTs ? 'restarted'
-      : r.kind === 'pr' && replyRoute(s) ? 'message' : 'terminal');
+      : (r.kind === 'pr' || r.kind === 'rebase') && replyRoute(s) ? 'message' : 'terminal');
   const ATTENTION = new Set(['needs_input', 'review', 'failed', 'unknown']);
   const full = (s) => ({
     ...s,
@@ -203,7 +203,8 @@ export function createHub({
     // Stopping works through hooks, so only for sessions that have them and are doing something.
     can_stop: s.agent === 'claude' && s.hooked && !s.exited && (s.state === 'working' || s.state === 'needs_input'),
     // Which task this belongs to, when it shares one with other sessions.
-    task: tasks.get(s.key)?.size > 1 ? { id: tasks.get(s.key).id, size: tasks.get(s.key).size, why: tasks.get(s.key).why } : null,
+    // role: { role: 'author' | 'reviewer', why } when it was paired with another session that way.
+    task: tasks.get(s.key)?.size > 1 ? { id: tasks.get(s.key).id, size: tasks.get(s.key).size, why: tasks.get(s.key).why, role: tasks.get(s.key).roles?.[s.key] || null } : null,
     context_pct: contextPct.get(s.key) ?? null,
     account: accounts.of(s, isLocal(s)),
     overlap: overlaps.has(s.key) ? {
@@ -279,7 +280,8 @@ export function createHub({
     const changed = [];
     for (const [key, t] of next) {
       const was = tasks.get(key);
-      if ((was?.size > 1 ? was.id : null) !== (t.size > 1 ? t.id : null) || (was?.size || 1) !== t.size) changed.push(key);
+      if ((was?.size > 1 ? was.id : null) !== (t.size > 1 ? t.id : null) || (was?.size || 1) !== t.size ||
+        JSON.stringify(was?.roles?.[key] || null) !== JSON.stringify(t.roles?.[key] || null) || String(was?.why) !== String(t.why)) changed.push(key);
     }
     tasks = next;
     return [...changed, ...refreshOverlaps(store.list().filter((s) => !s.archived))];
@@ -861,6 +863,8 @@ export function createHub({
             // Trees are fetched on demand for these; do them only when the branch moved.
             b.files = await branchFiles(read.dir, b.ref).catch(() => null);
             b.conflicts = seen.base ? await branchConflicts(read.dir, b.ref).catch(() => null) : null;
+            // Its own commits are as they were: what changed is the default branch.
+            b.base_moved = !!was && was.sha === b.sha && st.baseSha !== seen.baseSha;
           }
           branches.set(b.cloud_id, b);
         }
@@ -888,7 +892,7 @@ export function createHub({
           data: {
             branch: b.branch, repo, repo_id: repoId, github: slug ? `${slug.owner}/${slug.repo}` : null, tip: b.sha, subject: b.subject, ts: b.ts, recent,
             url: `https://claude.ai/code/session_${b.cloud_id}`, base: st.base, ahead: b.ahead, behind: b.behind,
-            files: b.files, conflicts: b.conflicts, commits: b.commits,
+            files: b.files, conflicts: b.conflicts, base_moved: !!b.base_moved, commits: b.commits,
           },
         });
         if (s) {
@@ -998,10 +1002,11 @@ export function createHub({
   // those the pull request's own state is the evidence. A PR counts only when
   // what was merged is exactly what this session left on its branch (same head
   // commit), so an old merged PR from a reused branch name settles nothing.
+  const baseRef = async (cwd) => (await git(cwd, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])) ||
+    (await git(cwd, ['rev-parse', '--verify', '--quiet', '--abbrev-ref', 'main'])) ||
+    (await git(cwd, ['rev-parse', '--verify', '--quiet', '--abbrev-ref', 'master']));
   async function mergedInto(cwd, branch) {
-    const base = (await git(cwd, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])) ||
-      (await git(cwd, ['rev-parse', '--verify', '--quiet', '--abbrev-ref', 'main'])) ||
-      (await git(cwd, ['rev-parse', '--verify', '--quiet', '--abbrev-ref', 'master']));
+    const base = await baseRef(cwd);
     if (!base || base === branch || base.endsWith(`/${branch}`)) return null;
     const tip = await git(cwd, ['rev-parse', '--verify', '--quiet', branch]);
     if (!tip) return null;
@@ -1045,6 +1050,44 @@ export function createHub({
     return settled;
   }
 
+  // The default branch moved (a pull request was merged and pulled, or a
+  // session merged into it): the other live branches of the repository are
+  // dry-run merged into it again (`git merge-tree`, nothing is written). One
+  // that now conflicts gets a low-priority card offering to ask it to rebase.
+  // This reads the local copy of the default branch and never fetches, so a
+  // merge on github.com counts once something here has pulled it. (Cloud
+  // sessions are measured against the remote by the git scan above.)
+  const baseSeen = new Map(); // folder -> commit its default branch pointed at when last looked
+  async function checkBases() {
+    const live = store.list().filter((s) => !s.archived && s.state !== 'ended' && s.settled !== 'merged' && isLocal(s) &&
+      s.cwd && s.branch && s.branch !== 'HEAD' && existsSync(s.cwd));
+    const moved = new Map(); // folder -> base ref, for the folders whose base moved
+    for (const cwd of [...new Set(live.map((s) => s.cwd))].slice(0, 60)) {
+      const base = await baseRef(cwd);
+      const sha = base && (await git(cwd, ['rev-parse', '--verify', '--quiet', base]));
+      if (!sha) continue;
+      const was = baseSeen.get(cwd);
+      baseSeen.set(cwd, sha);
+      if (was && was !== sha) moved.set(cwd, base);
+    }
+    let checked = 0;
+    for (const s of live) {
+      const base = moved.get(s.cwd);
+      if (!base) continue;
+      const short = base.replace(/^origin\//, '');
+      if (s.branch === short) continue;
+      const res = await new Promise((resolve) => execFile('git', ['-C', s.cwd, 'merge-tree', '--write-tree', '--name-only', base, s.branch],
+        { timeout: 8000, maxBuffer: 4 << 20 }, (err, stdout) => resolve({ code: err ? err.code : 0, stdout: stdout || '' })));
+      if (res.code !== 0 && res.code !== 1) continue; // could not tell
+      const files = res.code === 0 ? [] : res.stdout.split('\n').slice(1).filter((l) => l && !l.includes(' ')).slice(0, 12);
+      const cur = store.get(s.key);
+      if (cur.base_branch === short && JSON.stringify(cur.base_conflicts) === JSON.stringify(files)) continue;
+      emit(cur, 'base.checked', { base: short, conflicts: files, moved: true });
+      checked += 1;
+    }
+    return checked;
+  }
+
   // Sessions shown as working whose hooks went silent: read the end of their
   // transcript (local ones only, 64 KB at most, a few per minute) for what
   // the hooks did not say. Evidence for the human, never a state change.
@@ -1084,7 +1127,7 @@ export function createHub({
 
   const reconciler = setInterval(() => {
     reconcile().catch(() => {}).then(() => probeSilent()).catch(() => {});
-    settle().catch(() => {});
+    settle().catch(() => {}).then(() => checkBases()).catch(() => {});
     checkVersions();
   }, 60_000);
   reconciler.unref();
@@ -1622,6 +1665,7 @@ export function createHub({
     scanCodex,
     scanCloudBranches,
     settle,
+    checkBases,
     refreshPr: (key, opts) => refreshPr(store.get(key), opts),
     backfill,
     importIfEmpty,
