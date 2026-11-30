@@ -152,6 +152,22 @@ test('the hub serves settings and health; fixes and test pushes happen only when
   }
 });
 
+test('every health-check text the page shows has a Chinese translation', async () => {
+  globalThis.localStorage = { getItem: () => 'zh', setItem() {} };
+  try {
+    const { t } = await import('../public/i18n.js');
+    const src = readFileSync(new URL('../src/doctor.js', import.meta.url), 'utf8') + readFileSync(new URL('../src/hub.js', import.meta.url), 'utf8');
+    const checks = src.slice(src.indexOf('export function checkRuntime'), src.indexOf('export async function doctor(')) +
+      src.slice(src.indexOf('async function healthReport'), src.indexOf('const doFix'));
+    const texts = [...checks.matchAll(/(?:\b(?:text|note|fix): |\? |^\s*: )'((?:[^'\\]|\\.)*)'/gm)].map((m) => m[1])
+      .filter((k) => /[a-z]{3}/.test(k) && !/^(win32|hooks:|session-board |ok|note|fail)$|^(hooks:|session-board )/.test(k));
+    assert.ok(texts.length > 30, `found ${texts.length} texts`);
+    assert.deepEqual(texts.filter((k) => t(k) === k && !k.startsWith('Node {v}')), []);
+  } finally {
+    delete globalThis.localStorage;
+  }
+});
+
 test('first run: an empty board imports the last week of history by itself, once', async () => {
   const dir = tmp();
   mkdirSync(join(dir, 'claude', '-work-a'), { recursive: true });

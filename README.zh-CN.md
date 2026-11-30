@@ -36,11 +36,11 @@
 |---|---|---|---|
 | `git ls-remote` / `git fetch` | 你仓库自己的 remote，用你自己的 git 凭据 | 每分钟一次，用来找云端会话的分支 | `SESSION_BOARD_CLOUD_GIT=off` |
 | `gh pr list`、`gh repo list`（`gh` 未登录时改用 `https://api.github.com`） | GitHub，或 `GITHUB_API_URL` | 每轮结束时和每两分钟查 PR 状态；每十分钟查最近推送过的仓库 | `SESSION_BOARD_GITHUB=off`、`SESSION_BOARD_CLOUD_DISCOVER=off` |
-| 手机推送 | 你设置的 ntfy 主题或 webhook 地址 | 只有设置了 `SESSION_BOARD_NTFY` / `SESSION_BOARD_WEBHOOK` 才会发；默认不含命令文本，除非 `SESSION_BOARD_NOTIFY_DETAIL=1` | 不设置即可 |
+| 手机推送 | 你设置的 ntfy 主题或 webhook 地址 | 只有设置了推送目标（在设置里，或 `SESSION_BOARD_NTFY` / `SESSION_BOARD_WEBHOOK`）才会发；默认不含命令文本，除非 `SESSION_BOARD_NOTIFY_DETAIL=1` | 不设置即可 |
 | agent 自己的 CLI：`codex app-server`、`codex cloud list`、`claude -p`、`codex exec` / `codex queue` | 这些 CLI 本来就会连的地方（Anthropic、OpenAI） | 每 15 秒读一次 Codex 本机服务；Codex 云端任务只在 `SESSION_BOARD_CODEX_CLOUD=1` 时读；其余只在你从看板回复、运行分诊或要求恢复会话时才运行 | `SESSION_BOARD_CODEX_APP=off`；其余只在你点击时运行 |
 | `ssh -R` | 你指定的主机 | 只有运行 `session-board remote <ssh-host>` 把另一台机器的会话接过来时 | 不运行它 |
 
-另外，`doctor` 会拿 GitHub token 去 GitHub API 验证一次，加 `--push-test` 时会发一条测试推送。其余部分（hooks、命令桥、状态栏、MCP）都只和本机的 hub 通信。MIT 许可证。
+另外，`doctor` 会拿 GitHub token 去 GitHub API 验证一次，加 `--push-test` 时会发一条测试推送（设置里的测试按钮也一样）。其余部分（hooks、命令桥、状态栏、MCP）都只和本机的 hub 通信。MIT 许可证。
 
 ## 快速开始
 
@@ -75,8 +75,10 @@ npx session-board doctor
 
 它检查：Node 版本、hub 在当前平台上能否发现崩溃的会话、hub 是否可达、hook 事件能否到达看板、在看板做的决定能否回到 agent、命令桥能否找到 hub、两家 agent 的 hooks 是否装好且指向正确、有没有 tmux、GitHub 登录状态、手机推送是否配置（加 `--push-test` 真发一条）。
 
+其中只看不改的检查也放进了看板：设置（⚙）→ 体检。每项显示状态；能在那里安全完成的修复（安装某个 agent 的 hooks、状态栏桥）有一个按钮，其余给出可复制的命令。不点按钮，agent 的配置一个字都不会改。有检查失败时，⚙ 按钮上会有一个红点。在第一个会话出现之前，空的处理台会把这些检查显示成一份简短的入门清单（hooks 装好没有、找到了哪些 agent、历史会话导入了没有；可选项折叠起来），之后清单自动消失。
+
 - 想先看效果：hub 运行时执行 `npx session-board demo`。
-- 装 hooks 之前就存在的会话：点“导入历史”，或执行 `npx session-board backfill`。
+- 装 hooks 之前就存在的会话：hub 第一次在空看板上启动时，会自动导入最近 7 天的会话。要再导入一次：设置 → 高级 → 导入历史，或执行 `npx session-board backfill`。
 - 检查安装情况：`npx session-board status`。
 - **在 tmux 里启动 agent**，才能从看板直接往它的终端里发消息。
 
@@ -343,6 +345,8 @@ SESSION_BOARD_NTFY=https://ntfy.sh/你的主题 node bin/session-board.js up
 ```
 
 - `SESSION_BOARD_NTFY`：[ntfy](https://ntfy.sh) 的主题地址（可自建）。`SESSION_BOARD_WEBHOOK`：向任意地址 POST 一段 JSON。
+- **也可以全部在看板里设置**：设置（⚙）→ 手机推送，可以填推送目标、选推哪些情况、免打扰时段、等待时间、是否附带原文，还有一个发送测试推送的按钮。保存在 `~/.session-board/config.json`（只有你能读），不用重启就生效。已设置的环境变量永远优先：对话框里那一项会显示“由 SESSION_BOARD_… 设定”，不能在这里改。保存过的推送地址不会完整显示回页面，只显示主机和最后两个字符。`doctor` 读的是同一个文件。
+- 免打扰时段（`SESSION_BOARD_QUIET=22:00-08:00`）：这段时间里什么都不推，所有内容都留在看板上。
 - 默认只推权限、提问、出错、失联和 PR 问题；做完待验收不推。用 `SESSION_BOARD_NOTIFY_ON` 改。
 - **默认不带命令原文**：只说哪个会话、需要什么。命令和问题里可能有代码或密钥，而推送服务是别人的机器。确实想带上，设 `SESSION_BOARD_NOTIFY_DETAIL=1`。
 - 同时来很多个会合并成一条。每条都先等一会儿（`SESSION_BOARD_NOTIFY_DELAY`，4 秒；权限请求用 `SESSION_BOARD_NOTIFY_DELAY_PERMISSION`，10 秒），发出前再按会话的当前状态核对一遍：这期间已经答复、恢复运行、稍后处理或归档的，都不推。

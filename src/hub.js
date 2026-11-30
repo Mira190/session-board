@@ -125,6 +125,7 @@ export function createHub({
   hubUrl = null, // the address this machine's hooks should post to (offered fixes install hooks pointing here)
   health = {}, // overrides for the health checks (tests)
   fixes = null, // the one-click fixes the health panel offers; injectable for tests
+  cli = 'session-board', // how the human runs this CLI here, for commands the page offers to copy
   boardUrl = '',
   ignoreCwds = [], // sessions running here are not shown (the triage runner's own)
   codexApp = null, // { poll: async () => ({ threads, limits }) | null } reads Codex's own local server
@@ -986,13 +987,14 @@ export function createHub({
   const healthCtx = () => ({ url: hubUrl, env: settings.env(), agents, verify: false, ...health });
   async function healthReport({ fresh = false } = {}) {
     if (!fresh && healthCache && now() - healthCache.at < 15_000) return healthCache;
-    const checks = await localChecks(healthCtx(), health.checks);
+    const checks = (await localChecks(healthCtx(), health.checks))
+      .map((c) => (c.command?.startsWith('session-board ') ? { ...c, command: cli + c.command.slice('session-board'.length) } : c));
     if (firstRun) {
       checks.push(firstRun.imported
         ? { id: 'history', section: 'history', status: 'ok', text: 'imported {n} past sessions from the last {days} days', vars: { n: firstRun.imported, days: firstRun.days } }
         : { id: 'history', section: 'history', status: 'note', text: 'no past sessions from the last {days} days were found', vars: { days: firstRun.days }, fix: 'sessions appear here as soon as an agent with hooks installed starts' });
     }
-    healthCache = { at: now(), checks, failed: checks.filter((c) => c.status === 'fail').length };
+    healthCache = { at: now(), cli, checks, failed: checks.filter((c) => c.status === 'fail').length };
     return healthCache;
   }
   // Each one changes an agent's own config, so it runs only on an explicit click.

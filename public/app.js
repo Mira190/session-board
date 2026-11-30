@@ -1075,7 +1075,8 @@ function renderBench() {
     bench.replaceChildren(el('div', { className: 'blank' },
       el('b', { textContent: snap.sessions.length ? t('Nobody is waiting for you') : t('No sessions yet') }),
       snap.sessions.length ? t('Pick a session on the left to look at it, or go do something else: it shows up here by itself when someone needs you.')
-        : t('Start any Claude Code or Codex session and it will show up here by itself.')));
+        : t('Start any Claude Code or Codex session and it will show up here by itself.'),
+      !snap.sessions.length && firstRunChecklist()));
     return;
   }
   const row = s;
@@ -1346,17 +1347,6 @@ $('#view-inbox').onclick = () => setView('inbox');
 $('#view-board').onclick = () => setView('board');
 $('#view-office').onclick = () => setView('office');
 addEventListener('resize', render);
-$('#backfill').onclick = async (e) => {
-  const button = e.currentTarget;
-  button.disabled = true;
-  try {
-    const out = await call('/api/backfill', { days: 7 });
-    button.textContent = out.imported ? t('Imported {n}', { n: out.imported }) : t('No new past sessions');
-  } catch (err) {
-    button.textContent = err.message;
-  }
-  setTimeout(() => { button.textContent = t('Import history'); button.disabled = false; }, 2500);
-};
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && e.target.id === 'filter') { e.target.value = ''; filter = ''; e.target.blur(); return render(); }
@@ -1394,17 +1384,234 @@ $('#rules').onclick = async () => {
   dialog.showModal();
 };
 
-// Settings: currently just the language.
+// ---------------------------------------------------------------- settings --
+// Health (doctor's read-only checks, from the hub) and the board's own
+// settings. Nothing here changes an agent's config unless the human clicks
+// that fix; a test push is sent only from its button.
+const SECTION = { runtime: t('Runtime'), liveness: t('Crashed-session detection'), agents: t('Agents'), extras: t('Usage windows'), tmux: t('Replying into live sessions'),
+  github: t('Pull requests'), push: t('Phone notifications'), history: t('History') };
+const FIX_LABEL = { 'hooks:claude': t('Install hooks'), 'hooks:codex': t('Install hooks'), statusline: t('Turn on') };
+let health = null; // last report from /api/health
+let healthLoading = null;
+const markHealth = () => {
+  const button = $('#settings');
+  button.classList.toggle('attn', !!health?.failed);
+  button.title = health?.failed ? t('Settings · {n} check(s) need attention', { n: health.failed }) : t('Settings');
+};
+const loadHealth = (fresh = false) => (healthLoading = healthLoading || call(`/api/health${fresh ? '?fresh=1' : ''}`)
+  .then((h) => { health = h; markHealth(); return h; })
+  .finally(() => { healthLoading = null; }));
+const tx = (s, vars) => s && t(s, vars);
+
+// One check: what it found, and if something is off, what to do about it.
+function checkRow(c, refresh) {
+  const fix = c.status !== 'ok' && c.action && el('button', { className: 'mini primary', type: 'button', textContent: FIX_LABEL[c.action] || t('Fix'), onclick: async (e) => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      await call('/api/health/fix', { action: c.action });
+      await loadHealth(true);
+      refresh();
+    } catch (err) {
+      button.textContent = err.message;
+    }
+  } });
+  const mark = { ok: ['✓', t('OK')], note: ['•', t('Note')], fail: ['✕', t('Needs fixing')] }[c.status] || ['•', ''];
+  return el('li', { className: `hc is-${c.status}` },
+    el('span', { className: 'mark', textContent: mark[0], title: mark[1] }),
+    el('div', {},
+      el('span', { textContent: tx(c.text, c.vars) }),
+      c.status === 'ok' && c.note && el('span', { className: 'note', textContent: `  ${tx(c.note, c.vars)}` }),
+      c.status !== 'ok' && c.fix && el('div', { className: 'note', textContent: tx(c.fix, c.vars) }),
+      c.status !== 'ok' && (fix || c.command) && el('div', { className: 'fixes' },
+        fix,
+        c.command && el('code', { textContent: c.command }),
+        c.command && el('button', { className: 'mini', type: 'button', textContent: t('Copy'), onclick: (e) => copy(c.command, e.currentTarget) }))));
+}
+const checkList = (checks, refresh) => {
+  const out = [];
+  let section = null;
+  for (const c of checks) {
+    if (c.section !== section) out.push(el('li', { className: 'hsec', textContent: SECTION[(section = c.section)] || c.section }));
+    out.push(checkRow(c, refresh));
+  }
+  return el('ul', { className: 'health' }, out);
+};
+
+// The empty board: what is set up and what is not, until the first session
+// arrives. Runtime and crash detection appear only when something is off.
+function firstRunChecklist() {
+  const box = el('div', { className: 'firstrun' }, el('p', { className: 'note', textContent: t('Checking this machine…') }));
+  const fill = () => {
+    if (!health) return;
+    const needed = health.checks.filter((c) => !c.optional && (['agents', 'history'].includes(c.section) || (['runtime', 'liveness'].includes(c.section) && c.status !== 'ok')));
+    const extras = health.checks.filter((c) => c.optional);
+    box.replaceChildren(
+      el('h4', { textContent: t('Getting started') }),
+      checkList(needed, fill),
+      extras.length > 0 && el('details', {},
+        el('summary', { textContent: t('Optional extras ({n})', { n: extras.length }) }),
+        checkList(extras, fill)),
+      el('p', { className: 'note', textContent: t('This list goes away once the first session shows up. The full check is under Settings (⚙).') }));
+  };
+  if (health) fill(); else loadHealth().then(fill).catch(() => box.replaceChildren());
+  return box;
+}
+
+const KIND_LABEL = { permission: t('Needs permission'), question: t('Has a question'), failed: t('Stopped on an error'), unknown: t('Lost contact'), pr: t('PR needs attention'), review: t('Finished, awaiting review') };
+
+// The phone-push part of the dialog. A field set by an environment variable
+// is shown but locked: the variable wins, and the page says so.
+function notifySettings(view, rerender) {
+  const f = view.fields;
+  const status = el('span', { className: 'note', role: 'status' });
+  const locked = (name) => !!f[name].env;
+  const envTag = (name) => locked(name) && el('span', { className: 'envtag', textContent: t('set by {name}', { name: f[name].env }) });
+  const save = async (patch) => {
+    try {
+      rerender(await call('/api/settings', patch), t('Saved.'));
+    } catch (err) {
+      status.textContent = err.message;
+    }
+  };
+  // A saved push URL is never sent back whole; the box shows it masked and
+  // stays empty, and typing a new one replaces it.
+  const target = (name, label, placeholder) => {
+    const input = el('input', { type: 'url', id: `set-${name}`, disabled: locked(name), placeholder: f[name].value || placeholder, autocomplete: 'off', spellcheck: false });
+    const box = el('div', { className: 'setting col' },
+      el('label', { htmlFor: input.id, textContent: label }),
+      el('div', { className: 'row' }, input,
+        f[name].value && !locked(name) && el('button', { type: 'button', className: 'mini', textContent: t('Remove'), onclick: () => save({ [name]: null }) }),
+        envTag(name)));
+    box.input = input;
+    return box;
+  };
+  const ntfy = target('ntfy', t('ntfy topic URL'), 'https://ntfy.sh/<topic>');
+  const webhook = target('webhook', t('Webhook URL (JSON POST)'), 'https://…');
+  const kinds = view.kinds.map((k) => el('input', { type: 'checkbox', value: k, checked: f.notifyOn.value.includes(k), disabled: locked('notifyOn') }));
+  const [from, to] = (f.quiet.value || '').split('-');
+  const quietOn = el('input', { type: 'checkbox', checked: !!f.quiet.value, disabled: locked('quiet') });
+  const quietFrom = el('input', { type: 'time', value: from || '22:00', disabled: locked('quiet'), ariaLabel: t('From') });
+  const quietTo = el('input', { type: 'time', value: to || '08:00', disabled: locked('quiet'), ariaLabel: t('To') });
+  const num = (name) => el('input', { type: 'number', min: 0, max: 3600, step: 1, value: f[name].value ?? '', disabled: locked(name), className: 'num' });
+  const delay = num('delay');
+  const delayPermission = num('delayPermission');
+  const detail = el('input', { type: 'checkbox', checked: !!f.detail.value, disabled: locked('detail') });
+
+  const collect = () => {
+    const patch = {};
+    for (const [name, box] of [['ntfy', ntfy], ['webhook', webhook]]) if (!locked(name) && box.input.value.trim()) patch[name] = box.input.value.trim();
+    if (!locked('notifyOn')) patch.notifyOn = kinds.filter((b) => b.checked).map((b) => b.value);
+    if (!locked('quiet')) patch.quiet = quietOn.checked ? `${quietFrom.value}-${quietTo.value}` : null;
+    for (const [name, input] of [['delay', delay], ['delayPermission', delayPermission]]) if (!locked(name)) patch[name] = input.value === '' ? null : Number(input.value);
+    if (!locked('detail')) patch.detail = detail.checked;
+    // Only what was changed is saved, so an untouched value keeps following the default.
+    for (const name of Object.keys(patch)) if (JSON.stringify(patch[name]) === JSON.stringify(f[name].value ?? null)) delete patch[name];
+    return patch;
+  };
+  const configured = f.ntfy.value || f.webhook.value;
+  return el('section', { className: 'settings-part' },
+    el('h4', { textContent: t('Phone notifications') }),
+    el('p', { className: 'note', textContent: t('When a session needs you and no board page is in view, the hub can push to your phone. Saved in {file}; an environment variable that is set takes precedence. Changes apply right away.', { file: view.file || 'config.json' }) }),
+    ntfy, webhook,
+    el('div', { className: 'setting col' }, el('span', { textContent: t('Push for') }),
+      el('div', { className: 'row wrap' }, kinds.map((box) => el('label', { className: 'pick' }, box, KIND_LABEL[box.value] || box.value)), envTag('notifyOn'))),
+    el('div', { className: 'setting' },
+      el('label', { className: 'pick' }, quietOn, t('Quiet hours')), quietFrom, el('span', { textContent: '–' }), quietTo, envTag('quiet')),
+    el('div', { className: 'setting wrap' },
+      el('label', { className: 'pick' }, t('Wait before pushing (seconds)'), delay), envTag('delay'),
+      el('label', { className: 'pick' }, t('for permission requests'), delayPermission), envTag('delayPermission')),
+    el('p', { className: 'note', textContent: t('The wait lets things you answer in the terminal right away go unpushed. Nothing is pushed during quiet hours; it is all still on the board.') }),
+    el('div', { className: 'setting' }, el('label', { className: 'pick' }, detail, t('Include the command or question text')), envTag('detail')),
+    el('p', { className: 'note', textContent: t('Off by default: that text can contain code or secrets, and the push service is someone else’s computer.') }),
+    el('div', { className: 'actions' },
+      el('button', { type: 'button', className: 'primary', textContent: t('Save'), onclick: () => save(collect()) }),
+      el('button', { type: 'button', textContent: t('Send a test notification'), disabled: !configured, onclick: async (e) => {
+        const button = e.currentTarget;
+        button.disabled = true;
+        try {
+          const out = await call('/api/health/push-test', {});
+          status.textContent = out.ok ? t('Sent. Check your phone.') : t('The push service answered {status}.', { status: out.status });
+        } catch (err) {
+          status.textContent = err.message;
+        }
+        button.disabled = false;
+      } }),
+      status));
+}
+
 $('#settings').onclick = () => {
   const dialog = $('#settings-dialog');
+  const article = $('article', dialog);
   const pick = el('select', { id: 'lang-select', onchange: (e) => { setLangPref(e.target.value); location.reload(); } },
     ...[['auto', t('Follow system')], ['en', 'English'], ['zh', '简体中文']].map(([value, label]) => el('option', { value, textContent: label, selected: value === langPref() })));
-  $('article', dialog).replaceChildren(
+  const cli = () => health?.cli || 'session-board';
+  const healthBox = el('section', { className: 'settings-part' });
+  const showHealth = () => healthBox.replaceChildren(
+    el('h4', {}, t('Health'), el('button', { type: 'button', className: 'mini', textContent: t('Check again'), onclick: async (e) => {
+      e.currentTarget.disabled = true;
+      await loadHealth(true).catch(() => {});
+      showHealth();
+    } })),
+    // What needs a look comes first; what passes is folded away.
+    ...(!health ? [el('p', { className: 'note', textContent: t('Checking this machine…') })] : [
+      health.checks.some((c) => c.status !== 'ok') && checkList(health.checks.filter((c) => c.status !== 'ok'), showHealth),
+      health.checks.some((c) => c.status === 'ok') && el('details', {},
+        el('summary', { textContent: t('{n} checks pass', { n: health.checks.filter((c) => c.status === 'ok').length }) }),
+        checkList(health.checks.filter((c) => c.status === 'ok'), showHealth)),
+    ]),
+    el('p', { className: 'note', textContent: t('These checks only look. The full round trip (a test event, a held permission request, the command bridge) runs from a terminal:') }),
+    command(`${cli()} doctor`));
+  const command = (cmd) => el('div', { className: 'fixes' }, el('code', { textContent: cmd }), el('button', { type: 'button', className: 'mini', textContent: t('Copy'), onclick: (e) => copy(cmd, e.currentTarget) }));
+  const importButton = el('button', { type: 'button', textContent: t('Import history'), onclick: async (e) => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      const out = await call('/api/backfill', { days: 7 });
+      button.textContent = out.imported ? t('Imported {n}', { n: out.imported }) : t('No new past sessions');
+    } catch (err) {
+      button.textContent = err.message;
+    }
+  } });
+  let notifyBox = el('section', { className: 'settings-part' }, el('h4', { textContent: t('Phone notifications') }));
+  const showNotify = (view, said) => {
+    const next = notifySettings(view, showNotify);
+    if (said) $('[role="status"]', next).textContent = said;
+    notifyBox.replaceWith(next);
+    notifyBox = next;
+  };
+  const advanced = () => el('details', { className: 'settings-part advanced' },
+    el('summary', { textContent: t('Advanced') }),
+    el('h4', { textContent: t('Past sessions') }),
+    el('p', { className: 'note', textContent: t('On first start the board imports the last 7 days by itself. Import again to pick up sessions that ran while the hooks were not installed.') }),
+    el('div', { className: 'actions' }, importButton),
+    el('h4', { textContent: t('Triage agent (optional, spends your usage)') }),
+    el('p', { className: 'note', textContent: t('An agent pre-reads the queue and writes a one-line note and suggestion on each item. It runs on your own agent account and uses your quota on every batch, which is why it only runs while you keep this command going. It can write notes, never decide.') }),
+    command(`${cli()} triage --model haiku`),
+    el('h4', { textContent: t('Let agents read the board (MCP)') }),
+    el('p', { className: 'note', textContent: t('Read-only: an agent can see who is waiting and wait for another session to finish. Deciding stays here.') }),
+    command(`claude mcp add session-board -- ${cli()} mcp`));
+  let advancedBox = advanced();
+  article.replaceChildren(
     el('h3', { textContent: t('Settings') }),
-    el('label', { className: 'setting' }, el('span', { textContent: t('Language') }), pick),
-    el('p', { className: 'note', textContent: t('Language changes apply right away. “Follow system” uses your browser’s language: Chinese if it is Chinese, English otherwise.') }),
-    el('div', { className: 'actions' }, el('button', { textContent: t('Close'), onclick: () => dialog.close() })));
+    healthBox,
+    notifyBox,
+    el('section', { className: 'settings-part' },
+      el('h4', { textContent: t('Language') }),
+      el('label', { className: 'setting' }, el('span', { textContent: t('Language') }), pick),
+      el('p', { className: 'note', textContent: t('Language changes apply right away. “Follow system” uses your browser’s language: Chinese if it is Chinese, English otherwise.') })),
+    advancedBox,
+    el('div', { className: 'actions' }, el('button', { type: 'button', textContent: t('Close'), onclick: () => dialog.close() })));
+  showHealth();
   dialog.showModal();
+  call('/api/settings').then((v) => showNotify(v)).catch((err) => notifyBox.append(el('p', { className: 'note', textContent: err.message })));
+  if (!health || Date.now() + skew - health.at > 15_000) {
+    loadHealth().then(() => {
+      showHealth();
+      // Commands in the advanced part use the CLI as it runs here.
+      if (!advancedBox.open) { const next = advanced(); advancedBox.replaceWith(next); advancedBox = next; }
+    }).catch(() => {});
+  }
 };
 
 for (const id of ['notify', 'sound']) {
@@ -1431,6 +1638,7 @@ let wanted = decodeURIComponent(location.hash.slice(1)) || null;
 addEventListener('hashchange', () => { wanted = decodeURIComponent(location.hash.slice(1)) || null; render(); });
 
 translatePage();
+loadHealth().catch(() => {}); // marks ⚙ when a check fails
 setView(['board', 'office'].includes(prefs.get('view')) ? prefs.get('view') : 'inbox');
 setInterval(tickAges, 5000); // waiting timers tick without re-rendering anything // keep timers ticking
 connect();

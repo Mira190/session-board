@@ -36,11 +36,11 @@ No telemetry, no account, nothing that phones home. Everything the board knows i
 |---|---|---|---|
 | `git ls-remote` / `git fetch` | Your repositories' own remotes, with your git credentials | Every minute, to find cloud sessions' branches | `SESSION_BOARD_CLOUD_GIT=off` |
 | `gh pr list`, `gh repo list` (or `https://api.github.com` when `gh` is not logged in) | GitHub, or `GITHUB_API_URL` | PR status at turn end and every two minutes; recent repositories every ten minutes | `SESSION_BOARD_GITHUB=off`, `SESSION_BOARD_CLOUD_DISCOVER=off` |
-| Phone push | The ntfy topic or webhook URL you set | Only if `SESSION_BOARD_NTFY` / `SESSION_BOARD_WEBHOOK` is set; no command text unless `SESSION_BOARD_NOTIFY_DETAIL=1` | Leave them unset |
+| Phone push | The ntfy topic or webhook URL you set | Only if a push target is set (in Settings, or `SESSION_BOARD_NTFY` / `SESSION_BOARD_WEBHOOK`); no command text unless `SESSION_BOARD_NOTIFY_DETAIL=1` | Leave them unset |
 | The agents' own CLIs: `codex app-server`, `codex cloud list`, `claude -p`, `codex exec` / `codex queue` | Whatever those CLIs talk to (Anthropic, OpenAI), as they would anyway | Reading Codex's local server every 15 s; Codex cloud only with `SESSION_BOARD_CODEX_CLOUD=1`; the rest only when you reply, run triage, or ask to resume from the board | `SESSION_BOARD_CODEX_APP=off`; the rest only runs when you click |
 | `ssh -R` | The host you name | Only `session-board remote <ssh-host>`, to bring another machine's sessions here | Do not run it |
 
-`doctor` additionally checks a GitHub token against the GitHub API and, with `--push-test`, sends one test push. Everything else (hooks, the command bridge, the status line, MCP) only talks to the hub on this machine. MIT licensed.
+`doctor` additionally checks a GitHub token against the GitHub API and, with `--push-test`, sends one test push (as does the test button in Settings). Everything else (hooks, the command bridge, the status line, MCP) only talks to the hub on this machine. MIT licensed.
 
 ## Quick start
 
@@ -75,8 +75,10 @@ npx session-board doctor
 
 It checks the Node version, whether the hub can detect crashed sessions on this platform, that the hub is reachable, that a hook event reaches the board, that a decision made on the board gets back to the agent, that the command bridge finds the hub, that each agent's hooks are installed and point at the hub, whether tmux is present, the GitHub login, and whether phone push is configured (`--push-test` sends a real one).
 
+The checks that only look are also on the board, under Settings (⚙) → Health: each with its status, a button for the fixes that are safe to do from there (installing an agent's hooks, the status line bridge), and the command to copy for the rest. Nothing in an agent's config changes until you click. The ⚙ button carries a red dot while a check fails. Until the first session arrives, the empty Workbench shows the same checks as a short getting-started list (hooks installed, agents found, past sessions imported; optional extras folded), and the list goes away by itself.
+
 - To see it in action first: run `npx session-board demo` while the hub is running.
-- Sessions that existed before the hooks were installed: click "Import history", or run `npx session-board backfill`.
+- Sessions from before the hooks were installed: the first time the hub starts with an empty board it imports the last 7 days by itself. To import again: Settings → Advanced → Import history, or `npx session-board backfill`.
 - Check the installation: `npx session-board status`.
 - **Start agents inside tmux** if you want to send messages from the board straight into their terminals.
 
@@ -343,6 +345,8 @@ SESSION_BOARD_NTFY=https://ntfy.sh/your-topic node bin/session-board.js up
 ```
 
 - `SESSION_BOARD_NTFY`: the topic URL of [ntfy](https://ntfy.sh) (can be self-hosted). `SESSION_BOARD_WEBHOOK`: POST a piece of JSON to any URL.
+- **Or set it all in the board**: Settings (⚙) → Phone notifications has the target, which kinds to push, quiet hours, the delays and whether to include the text, plus a button that sends one test notification. It is saved in `~/.session-board/config.json` (readable only by you) and applies without a restart. An environment variable that is set always wins: the dialog shows that field as "set by SESSION_BOARD_…" and does not change it. A saved push URL is never shown back in full, only its host and last two characters. `doctor` reads the same file.
+- Quiet hours (`SESSION_BOARD_QUIET=22:00-08:00`): nothing is pushed in that window; it all stays on the board.
 - By default only permissions, questions, errors, Lost sessions and PR problems are pushed; finished work awaiting review is not. Change this with `SESSION_BOARD_NOTIFY_ON`.
 - **The command text is not included by default**: it only says which session and what it needs. Commands and questions may contain code or secrets, and the push service is someone else's machine. If you really want it included, set `SESSION_BOARD_NOTIFY_DETAIL=1`.
 - Many arriving at the same time are merged into one. Each waits a moment first (`SESSION_BOARD_NOTIFY_DELAY`, 4 seconds; permission requests `SESSION_BOARD_NOTIFY_DELAY_PERMISSION`, 10 seconds) and is checked against the session again just before sending: anything answered, resumed, snoozed or archived in the meantime is not pushed.

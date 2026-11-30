@@ -185,7 +185,10 @@ async function main() {
     }
     const { createSettings } = await import('../src/settings.js');
     const settings = createSettings({ file: join(home(), 'config.json') });
-    const hub = createHub({ dbPath: db, token, localHost: opt.host, boardUrl, hubUrl: url, settings, ignoreCwds: [triageDir(home())], cloudGit, codexApp });
+    // Commands the board offers to copy use the same way of running this CLI.
+    const self = process.argv[1] || '';
+    const cli = /[\\/]_npx[\\/]/.test(self) ? 'npx session-board' : /[\\/]node_modules[\\/]|[\\/]session-board(\.cmd)?$/.test(self) ? 'session-board' : `node ${JSON.stringify(self)}`;
+    const hub = createHub({ dbPath: db, token, localHost: opt.host, boardUrl, hubUrl: url, settings, cli, ignoreCwds: [triageDir(home())], cloudGit, codexApp });
     await hub.listen(Number(opt.port), opt.bind);
     // A clean stop hands held requests back and saves a snapshot of the state,
     // so the next start replays only what came after it.
