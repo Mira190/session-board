@@ -2,10 +2,10 @@
 // carries the human's decisions back to the agents.
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID, timingSafeEqual, createHash } from 'node:crypto';
-import { basename, extname, join, normalize } from 'node:path';
+import { basename, extname, isAbsolute, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.js';
 import { fromHook } from './adapters/hooks.js';
@@ -23,6 +23,7 @@ import { createAccounts } from './accounts.js';
 import { groupTasks } from './tasks.js';
 import { lsRemote, readRemote, branchFiles, branchConflicts, branchDiff, remoteOf } from './cloudgit.js';
 import { parseRemote } from './github.js';
+import { resumeArgv, resumeCommand, shQuote, tmuxWindowArgs, tmuxSessionArgs, TMUX_SESSION } from './takeover.js';
 
 const PUBLIC = fileURLToPath(new URL('../public/', import.meta.url));
 const MIME = {
@@ -139,6 +140,7 @@ export function createHub({
     child.on('error', (err) => console.error(`could not start ${cmd}: ${err.message}`));
     child.unref();
   },
+  tmux = (args) => run('tmux', args), // opens resumed sessions in a new tmux window; injectable for tests
 } = {}) {
   const store = new Store(dbPath);
   const clients = new Set();
@@ -211,7 +213,42 @@ export function createHub({
     } : null,
     // A triage note counts only for the item it was written about.
     triage: s.triage && s.triage.for === itemId(s) ? s.triage : null,
+    takeover: takeover(s),
   });
+  // Continuing a session in a terminal: the command to copy, and whether the
+  // board can open it in a new tmux window here (local, folder known, tmux installed).
+  let tmuxHere = false;
+  tmux(['-V']).then((out) => { tmuxHere = out != null; }, () => {});
+  const stillRunning = (s) => !s.exited && !s.imported && s.state !== 'ended' && s.state !== 'unknown';
+  const takeover = (s) => {
+    const command = resumeCommand(s);
+    return command && { command, tmux: tmuxHere && isLocal(s) && !!s.cwd && existsSync(s.cwd), running: stillRunning(s) };
+  };
+  async function openInTmux(s, { anyway = false } = {}) {
+    const fail = (status, error, extra) => Object.assign(new Error(error), { status, extra });
+    const argv = resumeArgv(s);
+    if (!argv) throw fail(409, 'this session cannot be resumed in a terminal');
+    if (!isLocal(s)) throw fail(409, 'this session ran on another machine; resume it there');
+    if (!tmuxHere) throw fail(409, 'tmux is not installed on the machine the hub runs on');
+    let dir = false;
+    try { dir = !!s.cwd && isAbsolute(s.cwd) && statSync(s.cwd).isDirectory(); } catch { /* gone */ }
+    if (!dir) throw fail(409, 'the folder this session ran in no longer exists');
+    // A second copy of a live conversation is easy to start by accident.
+    if (stillRunning(s) && !anyway) throw fail(409, 'this session still looks active in another terminal', { running: true });
+    const socket = s.tmux?.socket && existsSync(s.tmux.socket) ? s.tmux.socket : null;
+    const tries = [
+      socket && { args: tmuxWindowArgs({ socket, cwd: s.cwd, argv }), attach: `tmux -S ${shQuote(socket)} attach` },
+      { args: tmuxWindowArgs({ cwd: s.cwd, argv }), attach: 'tmux attach' },
+      // No tmux server running: start a detached session to attach to later.
+      { args: tmuxSessionArgs({ cwd: s.cwd, argv }), attach: `tmux attach -t ${TMUX_SESSION}` },
+      { args: tmuxWindowArgs({ cwd: s.cwd, argv, target: `${TMUX_SESSION}:` }), attach: `tmux attach -t ${TMUX_SESSION}` },
+    ].filter(Boolean);
+    for (const { args, attach } of tries) {
+      const out = await tmux(args);
+      if (out != null) return { window: out.trim() || null, attach };
+    }
+    throw fail(502, 'tmux refused to open a window');
+  }
   // What a triage note is about: this state of this session, since this moment.
   const itemId = (s) => `${s.key}@${s.waiting?.kind || s.state}@${s.since}`;
   // The board row: everything a card, the queue and the office need, and
@@ -1370,7 +1407,7 @@ export function createHub({
         : json(res, 410, { error: 'this request is no longer waiting on the board' });
     }
 
-    const act = path.match(/^\/api\/sessions\/([^/]+)\/(ack|unack|archive|unarchive|seen|unseen|snooze|unsnooze|events|message|diff|rule|detail|task|rename|viewed|stop)$/);
+    const act = path.match(/^\/api\/sessions\/([^/]+)\/(ack|unack|archive|unarchive|seen|unseen|snooze|unsnooze|events|message|diff|rule|detail|task|rename|viewed|stop|terminal)$/);
     if (act) {
       const key = decodeURIComponent(act[1]);
       const s = store.get(key);
@@ -1401,6 +1438,14 @@ export function createHub({
           // A request it is blocked on would keep it from ever reaching its next hook.
           for (const r of store.get(key).requests) if (r.id && held.has(r.id)) decide(r.id, 'deny', { message: 'Stopped from session-board by the user.' });
           return json(res, 200, view(store.get(key)));
+        }
+        if (verb === 'terminal') {
+          const { anyway } = await body();
+          try {
+            return json(res, 200, await openInTmux(s, { anyway: anyway === true }));
+          } catch (err) {
+            return json(res, err.status || 500, { error: err.message, ...err.extra });
+          }
         }
         if (verb === 'rename') {
           const { title } = await body();

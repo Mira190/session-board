@@ -361,9 +361,45 @@ SESSION_BOARD_NTFY=https://ntfy.sh/your-topic node bin/session-board.js up
 - **The command text is not included by default**: it only says which session and what it needs. Commands and questions may contain code or secrets, and the push service is someone else's machine. If you really want it included, set `SESSION_BOARD_NOTIFY_DETAIL=1`.
 - Many arriving at the same time are merged into one. Each waits a moment first (`SESSION_BOARD_NOTIFY_DELAY`, 4 seconds; permission requests `SESSION_BOARD_NOTIFY_DELAY_PERMISSION`, 10 seconds) and is checked against the session again just before sending: anything answered, resumed, snoozed or archived in the meantime is not pushed.
 - A session you just used in its own terminal (typed a prompt, answered a request there) is not pushed about for two minutes, since you are probably still in front of it; if the thing is still open after that, it is pushed then.
-- The link in the notification points to that session on the board. Your phone must be able to reach the board to open it; use `SESSION_BOARD_PUBLIC_URL` to specify an address reachable from the phone.
+- The link in the notification points to that session on the board. Your phone must be able to reach the board to open it; see [Your board on your phone](#your-board-on-your-phone-over-your-own-network) (or set `SESSION_BOARD_PUBLIC_URL` to an address reachable from the phone).
 
 Tested only against a local simulated server; nothing was actually pushed to ntfy.
+
+## Your board on your phone, over your own network
+
+The project runs no relay, no account and no server of its own. To reach your board from a phone, the phone has to reach your computer over a network you control: a private VPN such as [Tailscale](https://tailscale.com) or plain WireGuard. Nothing leaves that network, and nobody outside it can reach the board.
+
+1. Put the computer and the phone on the same tailnet (or WireGuard network) and find the computer's address there, e.g. `tailscale ip -4` → `100.101.102.103`.
+2. Start the hub on that address only, with a token:
+
+   ```bash
+   export SESSION_BOARD_TOKEN="$(openssl rand -hex 24)"
+   npx session-board up --bind 100.101.102.103
+   ```
+
+   Without a token it refuses to listen beyond localhost. Bound to the tailnet address, it is not on your Wi-Fi or LAN. The hooks and CLI on the computer follow it there by themselves (the address is written to `~/.session-board/endpoint.json`), and links in phone pushes point to it unless `SESSION_BOARD_PUBLIC_URL` says otherwise (for example a MagicDNS name: `http://my-laptop.your-tailnet.ts.net:4590`; with a token any host name works).
+3. On the phone, open `http://100.101.102.103:4590/?token=<the token>` once. The hub sets an HttpOnly, SameSite=Strict cookie for a year and redirects to the same address without the token, so it does not stay in history. Bookmark that address or add it to the home screen.
+
+On a narrow screen the board is an inbox built for what you actually decide away from the desk: the list of who is waiting, and one card at a time with the decision on top (allow or deny, the question's options, a short reply, acknowledge). Tapping a push opens that card directly. Changes, review, the event log and the resume command are folded under "Changes, review, history"; Back returns to the list. Single-key shortcuts never act from a text field, a dialog or an on-screen keyboard.
+
+- The traffic inside a tailnet or WireGuard tunnel is encrypted by the tunnel, so plain `http` is fine there. Do not put the board's main port behind a public tunnel or port forward: see [Security first](#security-first-do-not-expose-the-board-itself).
+- On plain `http`, phone browsers do not give pages the clipboard API; "Copy" falls back to the older copy command, and the text is on screen to copy by hand.
+- Checked here: binding to a non-loopback address with a token (the board answers there, refuses without the token, the `?token=` exchange sets the cookie and strips the token, local hooks and `status` follow the address), and the phone layout in a 400-pixel-wide browser. Not tried with a real Tailscale or WireGuard install.
+
+## Resume a session in a terminal
+
+Every session that ran on a computer (not a cloud session) has **Resume in terminal** in the Workbench: the exact command for its agent, ready to copy.
+
+```bash
+cd /work/shop-api && claude --resume 6f0c…   # Claude Code
+cd /work/shop-api && codex resume 019a…      # Codex
+```
+
+The folder is quoted for the shell (a folder name is never expanded), and ids that do not look like session ids are not offered at all. For a session from another machine, run it there.
+
+When tmux is installed and the session ran on this machine, **Open in a new tmux window** starts the same thing in a new window, in the session's folder. The hub hands tmux an argument list (`tmux new-window -c <folder> -- claude --resume <id>`), built only from the agent, the recorded session id and folder, so no shell parses anything and nothing typed on the board is run. It opens in the tmux server the session last ran in, otherwise the default one; with no tmux server running it starts a detached session named `session-board` and says to `tmux attach -t session-board`. If the session still looks active in another terminal, it asks first, since that starts a second copy of the same conversation. The window closes when the agent exits.
+
+Checked: `claude --resume <session-id>` against `claude --help`; tmux runs a multi-argument command without a shell (tmux 3.4). `codex resume` is a subcommand of Codex 0.171 (see [Codex](#codex)); passing the id as its argument follows Codex's documentation and was not run here.
 
 ## PR status and auto-accept
 
