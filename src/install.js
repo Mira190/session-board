@@ -11,6 +11,9 @@ const MARK = 'session-board';
 // A permission request waits for the human; everything else must be instant.
 const WAIT_S = 600;
 const QUICK_S = 5;
+// Codex caps these two at 3 seconds and warns at every start when asked for
+// more (0.172). The bridge gives up on the hub after 1.5 s anyway.
+const CODEX_CAPPED = { SessionEnd: 3, Interrupt: 3 };
 
 export const configPath = (agent) =>
   agent === 'claude'
@@ -46,7 +49,7 @@ export function plan(agent, config, { url, host = hostname(), token = null, pin 
     // On a machine that only has the agent (no session-board checkout), use
     // nothing but HTTP: skip the one event that needs the command bridge.
     if (httpOnly && (agent !== 'claude' || event === 'SessionStart')) continue;
-    const timeout = event === 'PermissionRequest' ? WAIT_S : QUICK_S;
+    const timeout = event === 'PermissionRequest' ? WAIT_S : (agent === 'codex' && CODEX_CAPPED[event]) || QUICK_S;
     // Claude Code: SessionStart only accepts command/mcp_tool handlers, and the
     // bridge is also what tells us about tmux. Everything else is a direct
     // HTTP POST. Codex has no http handler type at all.

@@ -76,7 +76,19 @@ export async function doctor({ url, token, env = process.env, log = console.log,
     const version = found.out.split('\n')[0];
     if (!hooks.installed) fail(`${bin} ${version}: hooks not installed`, `run: session-board install ${agent}`);
     else if (hooks.url && hooks.url !== url) fail(`${bin}: hooks point at ${hooks.url}, the hub is at ${url}`, 'restart the hub (it repairs this) or run install again');
-    else pass(`${bin} ${version}: hooks installed`, agent === 'codex' ? 'run /hooks inside Codex once to trust them' : hooks.path);
+    else if (agent !== 'codex') pass(`${bin} ${version}: hooks installed`, hooks.path);
+    else {
+      // Codex skips a hook until the human has trusted it in /hooks; ask Codex which ones it will run.
+      const { connect, hookTrust } = await import('./codexapp.js');
+      const conn = connect();
+      const listed = await Promise.race([hookTrust(conn), sleep(10_000).then(() => null)]).catch(() => null);
+      conn.close();
+      const waiting = (listed || []).filter((h) => h.trust !== 'trusted');
+      if (!listed) pass(`${bin} ${version}: hooks installed`, 'could not ask Codex whether they are trusted: run /hooks inside Codex once to trust them');
+      else if (!listed.length) fail(`${bin} ${version}: Codex does not list session-board's hooks`, `they are in ${hooks.path}; is CODEX_HOME the same for Codex and for session-board?`);
+      else if (waiting.length) fail(`${bin} ${version}: Codex has not trusted ${waiting.length} of session-board's hooks, so it skips them`, 'open Codex and run /hooks to review and trust them');
+      else pass(`${bin} ${version}: hooks installed and trusted`, hooks.path);
+    }
   }
 
   log('Replying into live sessions');

@@ -27,6 +27,8 @@ const ZH = {
   // ---- control through hooks
   'It is mid-turn: this is handed to it when the turn ends, and it carries on from there.': '它这一轮还没结束：这条消息会在这一轮结束时交给它，它会接着做。',
   'Waiting for its turn to end, then it gets:': '等它这一轮结束后交给它：',
+  'Codex is holding this: no Codex process has the session open, so it runs when the session is next opened (codex resume):':
+    'Codex 先替你存着：现在没有 Codex 进程打开这个会话，下次打开它（codex resume）时就会执行：',
   'Stopping…': '正在叫停…',
   'Stop it': '让它停下',
   'Tells it to stop at its next step. What it has already done stays done.': '在它的下一步动作时叫停。已经做完的不会撤销。',
