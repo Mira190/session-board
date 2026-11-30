@@ -315,7 +315,8 @@ export function createHub({
   // Someone is "present" while a board page has reported itself visible lately.
   let lookedAt = 0;
   const present = () => now() - lookedAt < 75_000;
-  const push = notifier || createNotifier({ boardUrl, isPresent: present });
+  // Before anything is pushed it is checked against the session as stored now.
+  const push = notifier || createNotifier({ boardUrl, isPresent: present, current: (key) => store.get(key), clock: () => new Date(now()) });
   store.onChange((s) => push.consider(s));
   const snapshot = () => {
     refreshTasks();
@@ -970,11 +971,38 @@ export function createHub({
   // The board can approve commands, so a web page in the same browser must not
   // be able to drive it. Without a token we only answer requests addressed to
   // a local name (stops DNS rebinding) and refuse cross-origin ones (stops
-  // CSRF). With a token, the token is the gate.
-  function guard(req, url) {
+  // CSRF). With a token, the token is the gate: in the Authorization header
+  // (hooks, the command bridge, the CLI), or for the browser in a cookie it got
+  // in exchange for ?token= once, so the token does not stay in URLs where
+  // history and proxy logs keep it. Compared in constant time either way.
+  // The cookie is named after the token, so two hubs on one host do not
+  // overwrite each other's (cookies ignore the port).
+  const tokenCookie = token ? `session_board_${createHash('sha256').update(String(token)).digest('hex').slice(0, 12)}` : null;
+  const cookieOf = (req, name) => {
+    for (const part of String(req.headers.cookie || '').split(';')) {
+      const at = part.indexOf('=');
+      if (at > 0 && part.slice(0, at).trim() === name) {
+        try { return decodeURIComponent(part.slice(at + 1).trim()); } catch { return null; }
+      }
+    }
+    return null;
+  };
+  // SameSite treats every port on a host as one site, so a page served from
+  // another local port would still send the cookie: check the origin too.
+  const sameOrigin = (req) => {
+    const site = req.headers['sec-fetch-site'];
+    if (site && site !== 'same-origin' && site !== 'none') return false;
+    const origin = req.headers.origin;
+    if (!origin) return true;
+    try { return new URL(origin).host === req.headers.host; } catch { return false; }
+  };
+  function guard(req) {
     if (token) {
-      const header = req.headers.authorization || '';
-      return header === `Bearer ${token}` || url.searchParams.get('token') === token ? null : 401;
+      const header = String(req.headers.authorization || '');
+      if (header.startsWith('Bearer ') && sameToken(header.slice(7), token)) return null;
+      const cookie = cookieOf(req, tokenCookie);
+      if (cookie == null || !sameToken(cookie, token)) return 401;
+      return sameOrigin(req) ? null : 403;
     }
     const host = (req.headers.host || '').replace(/:\d+$/, '');
     if (!hostNames.has(host)) return 403;
@@ -995,7 +1023,7 @@ export function createHub({
     const body = async () => JSON.parse((await readBody(req)) || '{}');
 
     if (!admitted && (path.startsWith('/ingest/') || path.startsWith('/api/'))) {
-      const denied = guard(req, url);
+      const denied = guard(req);
       if (denied) return json(res, denied, { error: denied === 401 ? 'unauthorized' : 'forbidden' });
     }
 
@@ -1314,6 +1342,19 @@ export function createHub({
     }
 
     // --- static ---------------------------------------------------------
+    // Opening the board with ?token=… once: swap it for a cookie and continue
+    // at the same address without the token in it.
+    if (req.method === 'GET' && token && url.searchParams.has('token') && sameToken(url.searchParams.get('token'), token)) {
+      url.searchParams.delete('token');
+      const secure = req.socket.encrypted || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+      res.writeHead(302, {
+        location: `/${path.replace(/^[/\\]+/, '')}${url.search || ''}`, // never //host: that would leave the board
+        'set-cookie': `${tokenCookie}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000${secure}`,
+        'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer',
+      });
+      return res.end();
+    }
     if (req.method === 'GET') {
       const rel = normalize(path === '/' ? '/index.html' : path).replace(/^(\.\.[/\\])+/, '');
       const file = join(PUBLIC, rel);

@@ -28,6 +28,20 @@
 
 处理完一个，自动跳到下一个等你的。键盘：`N` 下一个、`A` 允许、`D` 拒绝、`E` 已验收、`R` 回复。
 
+## 哪些东西会离开你的电脑
+
+没有遥测，不需要账号，不会偷偷联网上报。看板知道的一切都在 `~/.session-board` 里（事件日志 `board.db`、hub 地址、git 缓存；可用 `SESSION_BOARD_HOME` 改位置），看板自己的服务只监听 `127.0.0.1`。下面是代码可能发起的全部出站连接：
+
+| 什么 | 连到哪里 | 什么时候 | 怎么关 |
+|---|---|---|---|
+| `git ls-remote` / `git fetch` | 你仓库自己的 remote，用你自己的 git 凭据 | 每分钟一次，用来找云端会话的分支 | `SESSION_BOARD_CLOUD_GIT=off` |
+| `gh pr list`、`gh repo list`（`gh` 未登录时改用 `https://api.github.com`） | GitHub，或 `GITHUB_API_URL` | 每轮结束时和每两分钟查 PR 状态；每十分钟查最近推送过的仓库 | `SESSION_BOARD_GITHUB=off`、`SESSION_BOARD_CLOUD_DISCOVER=off` |
+| 手机推送 | 你设置的 ntfy 主题或 webhook 地址 | 只有设置了 `SESSION_BOARD_NTFY` / `SESSION_BOARD_WEBHOOK` 才会发；默认不含命令文本，除非 `SESSION_BOARD_NOTIFY_DETAIL=1` | 不设置即可 |
+| agent 自己的 CLI：`codex app-server`、`codex cloud list`、`claude -p`、`codex exec` / `codex queue` | 这些 CLI 本来就会连的地方（Anthropic、OpenAI） | 每 15 秒读一次 Codex 本机服务；Codex 云端任务只在 `SESSION_BOARD_CODEX_CLOUD=1` 时读；其余只在你从看板回复、运行分诊或要求恢复会话时才运行 | `SESSION_BOARD_CODEX_APP=off`；其余只在你点击时运行 |
+| `ssh -R` | 你指定的主机 | 只有运行 `session-board remote <ssh-host>` 把另一台机器的会话接过来时 | 不运行它 |
+
+另外，`doctor` 会拿 GitHub token 去 GitHub API 验证一次，加 `--push-test` 时会发一条测试推送。其余部分（hooks、命令桥、状态栏、MCP）都只和本机的 hub 通信。MIT 许可证。
+
 ## 快速开始
 
 需要 Node 22.13 以上（第一个不加参数就能用内置 SQLite 的版本），没有任何依赖。
@@ -331,7 +345,8 @@ SESSION_BOARD_NTFY=https://ntfy.sh/你的主题 node bin/session-board.js up
 - `SESSION_BOARD_NTFY`：[ntfy](https://ntfy.sh) 的主题地址（可自建）。`SESSION_BOARD_WEBHOOK`：向任意地址 POST 一段 JSON。
 - 默认只推权限、提问、出错、失联和 PR 问题；做完待验收不推。用 `SESSION_BOARD_NOTIFY_ON` 改。
 - **默认不带命令原文**：只说哪个会话、需要什么。命令和问题里可能有代码或密钥，而推送服务是别人的机器。确实想带上，设 `SESSION_BOARD_NOTIFY_DETAIL=1`。
-- 同时来很多个会合并成一条；几秒内自己解决了的不推。
+- 同时来很多个会合并成一条。每条都先等一会儿（`SESSION_BOARD_NOTIFY_DELAY`，4 秒；权限请求用 `SESSION_BOARD_NOTIFY_DELAY_PERMISSION`，10 秒），发出前再按会话的当前状态核对一遍：这期间已经答复、恢复运行、稍后处理或归档的，都不推。
+- 你刚在某个会话自己的终端里操作过（输入了提示词、在那里答复了请求），两分钟内不为它推送，因为你多半还在它跟前；过了两分钟还没处理的，再推。
 - 通知里的链接指向看板上的那个会话。手机要能访问到看板才点得开，用 `SESSION_BOARD_PUBLIC_URL` 指定手机可达的地址。
 
 只用本地的模拟服务测过，没有真的推到 ntfy。
@@ -361,7 +376,7 @@ claude mcp add session-board -- node /path/to/session-board/bin/session-board.js
 看板能批准命令，所以：
 
 - 默认只监听 `127.0.0.1`，并且只响应发往本机地址、且不是跨站来源的请求，其他网页无法操控它。
-- 要让别的机器访问，必须设置 `SESSION_BOARD_TOKEN` 再用 `--bind` 放开，否则拒绝启动；带 token 时用 `http://…/?token=…` 打开看板。
+- 要让别的机器访问，必须设置 `SESSION_BOARD_TOKEN` 再用 `--bind` 放开，否则拒绝启动；带 token 时用 `http://…/?token=…` 打开一次看板：hub 会把它换成一个 HttpOnly、SameSite=Strict 的 cookie，并跳转到去掉 token 的同一地址，token 不会留在浏览器历史或代理日志里。脚本用 `Authorization: Bearer …` 发送；token 按常量时间比较。
 - 无法识别的 hook 内容一律回空对象，即“没有意见”，不会替 agent 做决定。
 - **防不住的情况**：看板挡得住别的网页，挡不住本机上以你的身份运行的程序。一个已经拿到任意命令执行权限的 agent，理论上可以直接请求本机的看板接口来批准自己的请求，也可以直接改掉 hooks 配置。所以不要给 agent 开放不受限制的命令执行，再指望看板把关。
 

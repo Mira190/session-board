@@ -41,6 +41,7 @@ function blank(ev) {
     // Filing is kept apart from state: these record what the human did with
     // the session, not what the agent is doing.
     seen_ts: 0, // when the human last looked at it
+    terminal_ts: 0, // when the human last acted in the session's own UI (typed a prompt, answered a request there)
     snoozed_until: null, // out of the queue until then, unless it needs them sooner
     acked: null, // { phase, since } before the last acknowledgement, for undo
     outgoing: null, // { text, via, ts } a reply sent from the board, not yet confirmed received
@@ -272,6 +273,7 @@ export function reduce(prev, ev) {
       // "Sent" is not "received": a reply from the board counts as delivered
       // only when the agent's own hook reports that very prompt.
       if (s.outgoing && clip(d.prompt, 600) === s.outgoing.text) s.outgoing = null;
+      else s.terminal_ts = ts; // typed in the session's own terminal, not sent from the board
       s.turns += 1;
       s.last_prompt = clip(d.prompt, 600);
       if (!s.title && d.prompt) s.title = clip(String(d.prompt).split('\n')[0], 120);
@@ -302,7 +304,9 @@ export function reduce(prev, ev) {
     case 'tool.finished':
       // Only the tool a request was about resolves it; parallel tool calls
       // (e.g. from subagents) leave other requests open.
-      resolve(s, { tool: d.tool });
+      // A request still open here was not decided on the board (that, or a
+      // rule, resolves it first): the human answered in the agent's own UI.
+      if (resolve(s, { tool: d.tool })) s.terminal_ts = ts;
       // Keep the last few runs of anything that checks the work.
       if (d.ok !== undefined) {
         const cmd = typeof d.input?.command === 'string' ? d.input.command : Array.isArray(d.input?.command) ? d.input.command.join(' ') : null;
@@ -343,7 +347,7 @@ export function reduce(prev, ev) {
 
     case 'request.resolved':
       if (d.all) s.requests = [];
-      else resolve(s, { id: d.id, kind: d.kind, tool: d.tool });
+      else if (resolve(s, { id: d.id, kind: d.kind, tool: d.tool }) && !d.by) s.terminal_ts = ts; // reported by the agent, not decided here
       break;
 
     case 'rule.added':
@@ -373,6 +377,7 @@ export function reduce(prev, ev) {
 
     case 'turn.interrupted':
       // The human stopped it themselves; nothing to tell them.
+      s.terminal_ts = ts;
       s.requests = [];
       enter(s, 'idle', ts);
       break;
