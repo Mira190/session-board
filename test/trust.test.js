@@ -13,36 +13,48 @@ import { checkCliVersions, LOCAL_CHECKS } from '../src/doctor.js';
 const FIXTURES = new URL('./fixtures/', import.meta.url);
 const recorded = (name) => readFileSync(new URL(name, FIXTURES), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 
-// Fold hook payloads the way the hub does, one second apart.
+// Fold hook payloads the way the hub does, one second apart, each into its
+// own session. A recorded line may wrap its payload with notes on how it was made.
 function fold(agent, payloads, t0 = 1_000_000) {
+  const all = new Map();
   let s;
   const steps = [];
-  payloads.forEach((p, i) => {
+  payloads.forEach((line, i) => {
+    const p = line.payload || line;
+    s = all.get(p.session_id);
     for (const ev of fromHook(agent, p, { now: t0 + i * 1000 })) s = reduce(s, ev);
+    all.set(p.session_id, s);
     steps.push({ hook: p.hook_event_name, s });
   });
-  return { s, steps, last: t0 + (payloads.length - 1) * 1000 };
+  return { s, all: [...all.values()], steps, last: t0 + (payloads.length - 1) * 1000 };
 }
 const label = (s) => `${s.state}${s.waiting ? `(${s.waiting.kind})` : ''}`;
 
-// Every recorded hook sequence in test/fixtures (<agent>-<version>-<what>.jsonl)
-// comes with what the board must derive from it, event by event. A recording
-// from a new CLI version is added by dropping in the pair.
-const recordings = readdirSync(FIXTURES).filter((f) => f.endsWith('.jsonl'));
+// Every recorded hook sequence in test/fixtures comes with what the board must
+// derive from it, event by event: <agent>-<version>-<what>.jsonl beside its
+// .expected.json, or <agent>-<version>/hooks.jsonl beside hooks.expected.json.
+// A recording from a new CLI version is added by dropping in the pair.
+const recordings = readdirSync(FIXTURES, { withFileTypes: true }).flatMap((e) =>
+  (e.isFile() && e.name.endsWith('.jsonl') ? [e.name]
+    : e.isDirectory() && readdirSync(new URL(`${e.name}/`, FIXTURES)).includes('hooks.jsonl') ? [`${e.name}/hooks.jsonl`] : []));
+const expectedOf = (file) => JSON.parse(readFileSync(new URL(file.replace(/\.jsonl$/, '.expected.json'), FIXTURES), 'utf8'));
 for (const file of recordings) {
-  const expected = JSON.parse(readFileSync(new URL(file.replace(/\.jsonl$/, '.expected.json'), FIXTURES), 'utf8'));
+  const expected = expectedOf(file);
   test(`recorded hooks ${file}: ${expected.agent} ${expected.version} derives the expected states`, () => {
-    const { s, steps, last } = fold(expected.agent, recorded(file));
+    const { all, steps, last } = fold(expected.agent, recorded(file));
     assert.deepEqual(steps.map((x) => `${x.hook}:${label(x.s)}`), expected.states);
-    // A sequence that ends where the agent rests stays confirmed however long it is quiet.
-    assert.equal(trustOf(s, last + 60 * 60 * 1000).trust, 'confirmed');
+    // A sequence that ends where the agent rests is never in doubt, however long it is quiet
+    // (a session seen only through its SessionEnd makes no hook claim at all).
+    for (const s of all) assert.equal(trustOf(s, last + 60 * 60 * 1000).trust, s.hooked ? 'confirmed' : null);
   });
 }
 
 test('the verified CLI versions and the recorded fixtures name each other', () => {
+  assert.ok(recordings.length >= 2);
   const byVersion = new Set(recordings.map((f) => {
-    const e = JSON.parse(readFileSync(new URL(f.replace(/\.jsonl$/, '.expected.json'), FIXTURES), 'utf8'));
-    assert.match(f, new RegExp(`^${e.agent}-${e.version.replace(/\./g, '\\.')}-`), `${f} is named after its agent and version`);
+    const e = expectedOf(f);
+    const [, agent, version] = /^(\w+)-(\d+(?:\.\d+)*)[-/]/.exec(f) || [];
+    assert.ok(agent === e.agent && `${e.version}.`.startsWith(`${version}.`), `${f} is named after its agent and version (${e.agent} ${e.version})`);
     return `${e.agent}@${e.version}`;
   }));
   for (const [agent, versions] of Object.entries(VERIFIED)) {
@@ -205,7 +217,8 @@ test('agent CLI versions: parsed, compared with the verified list, and shown by 
   assert.equal(other.ok, false);
   assert.match(versionNotice(other), /Claude Code 2\.2\.0 is not a version the board was verified with \(2\.1\.330\)/);
   assert.equal(versionNotice(checkVersion('claude', '2.1.330')), null);
-  assert.match(versionNotice(checkVersion('codex', '0.171.0')), /not yet been verified with any Codex version/);
+  assert.match(versionNotice(checkVersion('codex', '0.171.0')), /Codex 0\.171\.0 is not a version the board was verified with \(0\.172\.0\)/);
+  assert.match(versionNotice(checkVersion('other', '1.0.0')), /not yet been verified with any other version/);
 
   const asked = [];
   const exec = async (cmd) => { asked.push(cmd); return cmd === 'claude' ? '2.2.0 (Claude Code)' : null; };

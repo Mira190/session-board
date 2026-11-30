@@ -10,7 +10,7 @@ import { execFile } from 'node:child_process';
 
 export const VERIFIED = Object.freeze({
   claude: Object.freeze(['2.1.330']),
-  codex: Object.freeze([]), // implemented from the docs; not yet run against a real Codex
+  codex: Object.freeze(['0.172.0']), // its CLI and hooks were run for real; model calls answered by a local stand-in
 });
 
 const NAMES = { claude: 'Claude Code', codex: 'Codex' };

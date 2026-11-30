@@ -3,12 +3,19 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 import { EventEmitter } from 'node:events';
-import { connect, snapshot, readThread, readLimits } from '../src/codexapp.js';
+import { readFileSync, mkdtempSync, writeFileSync, chmodSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { connect, snapshot, readThread, readLimits, poller, hookTrust, READ_ONLY } from '../src/codexapp.js';
+import { plan } from '../src/install.js';
+import { CODEX_EVENTS } from '../src/adapters/hooks.js';
 import { createHub } from '../src/hub.js';
 
 test('a Codex thread and its account limits, as the local server reports them', () => {
   const t = readThread({ id: 'th1', name: null, preview: 'Fix the flaky test\nmore', cwd: '/w/api', source: 'vscode', updatedAt: 1795400000,
-    status: { type: 'active', activeFlags: ['waitingOnApproval'] }, gitInfo: { branch: 'fix/flaky', originUrl: 'https://tok@github.com/acme/api.git' } }, { th1: { unread: true } });
+    status: { type: 'active', activeFlags: ['waitingOnApproval'] }, gitInfo: { branch: 'fix/flaky', originUrl: 'https://tok@github.com/acme/api.git' } }, { th1: { firstUnread: { type: 'turn', turnId: 't1' }, revision: 'r' } });
   assert.deepEqual(t, { id: 'th1', title: 'Fix the flaky test', cwd: '/w/api', branch: 'fix/flaky', repo_id: 'https://github.com/acme/api.git', client: 'vscode', parent: null,
     subagent: false, updated: 1795400000000, status: 'active', waiting: 'permission', unread: true });
   assert.equal(readThread({ id: 'x', source: { subAgentReview: {} }, status: { type: 'idle' } }).subagent, true);
@@ -40,7 +47,7 @@ test('the board shows every local Codex thread, from any client, with its waitin
     { id: 'old', preview: 'Ancient', cwd: '/w/x', source: 'cli', updatedAt: 1000, status: { type: 'notLoaded' } },
     { id: 'sub', preview: 'helper', source: { subAgentOther: {} }, updatedAt: Date.now() / 1000, status: { type: 'active' } },
   ];
-  let readStates = { c: { unread: true } };
+  let readStates = { c: { firstUnread: { type: 'turn', turnId: 't9' }, revision: 'r1' } };
   let limits = { rateLimits: { primary: { usedPercent: 93, resetsAt: Date.now() / 1000 + 3600, windowDurationMins: 300 } } };
   const conn = connect({ launch: () => fakeServer({
     initialize: () => ({ userAgent: 'x' }),
@@ -50,7 +57,7 @@ test('the board shows every local Codex thread, from any client, with its waitin
   const hub = createHub({ localHost: 'laptop', codexApp: { poll: () => snapshot(conn) } });
   const { port } = await hub.listen(0, '127.0.0.1');
   const get = async () => (await fetch(`http://127.0.0.1:${port}/api/sessions`)).json();
-  assert.deepEqual(await hub.scanCodex(), { threads: 4, limits: true });
+  assert.deepEqual(await hub.scanCodex(), { threads: 4, limits: true, live: false });
   let snap = await get();
   const by = Object.fromEntries(snap.sessions.map((s) => [s.session_id, s]));
   assert.deepEqual(Object.keys(by).sort(), ['a', 'b', 'c'], 'recent threads only; no subagents');
@@ -64,7 +71,7 @@ test('the board shows every local Codex thread, from any client, with its waitin
 
   // It was approved in Codex's own window; the docs thread was read there.
   threads[1].status = { type: 'active', activeFlags: [] };
-  readStates = { c: { unread: false } };
+  readStates = { c: { firstUnread: null, revision: 'r2' } };
   await hub.scanCodex(); await hub.scanCodex();
   snap = await get();
   assert.deepEqual(snap.sessions.map((s) => [s.session_id, s.state]).sort(), [['a', 'working'], ['b', 'working'], ['c', 'idle']]);
@@ -78,7 +85,7 @@ test('the board shows every local Codex thread, from any client, with its waitin
 
   // Not logged in: threads still list, limits are simply absent. Codex gone: nothing breaks.
   limits = new Error('codex account authentication required to read rate limits');
-  assert.deepEqual(await hub.scanCodex(), { threads: 4, limits: false });
+  assert.deepEqual(await hub.scanCodex(), { threads: 4, limits: false, live: false });
   conn.close();
   assert.equal(await hub.scanCodex(), null);
   await hub.close();
