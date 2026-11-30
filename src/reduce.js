@@ -86,6 +86,7 @@ function blank(ev) {
     background: 0,
     subagents: 0,
     current_tool: null,
+    open_tool: null, // { tool, ts } a tool call whose start was reported and whose end was not yet
     last_prompt: null,
     last_message: null,
     error: null,
@@ -102,7 +103,10 @@ function enter(s, phase, ts) {
     s.phase_since = ts;
   }
   if (phase !== 'failed' && phase !== 'unknown') s.error = null;
-  if (phase !== 'working') s.current_tool = null;
+  if (phase !== 'working') {
+    s.current_tool = null;
+    s.open_tool = null;
+  }
 }
 
 // Open a request, merging the duplicate reports one prompt produces
@@ -285,6 +289,7 @@ export function reduce(prev, ev) {
       if (!s.first_prompt && d.prompt) s.first_prompt = clip(d.prompt, 600);
       s.background = 0;
       s.settled = null;
+      s.open_tool = null;
       s.requests = []; // the human is at the keyboard: nothing is pending
       working();
       break;
@@ -295,6 +300,7 @@ export function reduce(prev, ev) {
         open(s, ts, 'question', d.tool, summarizeToolInput(d.tool, d.input), null, questionsOf(d.input));
       } else {
         s.current_tool = { tool: d.tool, detail: summarizeToolInput(d.tool, d.input) };
+        s.open_tool = { tool: d.tool ?? null, ts };
       }
       // Remember which files this session set out to change, so review can
       // show its own work apart from everything else in the working tree.
@@ -312,6 +318,7 @@ export function reduce(prev, ev) {
       // A request still open here was not decided on the board (that, or a
       // rule, resolves it first): the human answered in the agent's own UI.
       if (resolve(s, { tool: d.tool })) s.terminal_ts = ts;
+      if (!s.open_tool || !d.tool || s.open_tool.tool === d.tool) s.open_tool = null;
       // Keep the last few runs of anything that checks the work.
       if (d.ok !== undefined) {
         const cmd = typeof d.input?.command === 'string' ? d.input.command : Array.isArray(d.input?.command) ? d.input.command.join(' ') : null;
@@ -367,6 +374,7 @@ export function reduce(prev, ev) {
       if (d.message) s.last_message = clip(d.message, 1200);
       s.background = d.background || 0;
       s.requests = [];
+      s.open_tool = null;
       // With background work pending the agent will wake itself up again.
       // Otherwise "agent says done" is not "human accepted": park for review.
       enter(s, s.background > 0 ? 'working' : 'review', ts);
@@ -682,6 +690,40 @@ export function reduce(prev, ev) {
   return s;
 }
 
+// How far the state on the board can be trusted. Hooks report what the agent
+// does, but not everything it does: a client where hooks do not fire, a hook
+// that failed, or a prompt raised somewhere hooks are not told about (such as a
+// subagent's permission request) all look the same from here: silence. Silence
+// only means something while the board says "working", since a working agent
+// reports every tool call. So, for a session whose own hooks report to us:
+//   confirmed    what is shown was last reported by its hooks, and nothing is overdue
+//   unconfirmed  shown as working, but no hook has arrived for SILENT_MS: it may
+//                be on a long command, or waiting on something hooks did not report
+//   lost         the process check found no agent process behind it
+// A session known only from a vendor listing or git makes no hook claim: null.
+// `alive` (process check saw it running) and `tail` (what its transcript ends
+// with, see transcripts.js) are optional evidence that explain the doubt; they
+// never make the board decide anything on the human's behalf.
+export const SILENT_MS = 3 * 60 * 1000;
+export function trustOf(s, now, { alive = null, tail = null } = {}) {
+  if (s.state === 'unknown') return { trust: 'lost', doubt: null };
+  if (!s.hooked) return { trust: null, doubt: null };
+  const heard = s.last_work_ts || s.last_event_ts;
+  // A turn that ended with background work pending is expected to be quiet.
+  if (s.state !== 'working' || s.background > 0 || now - heard < SILENT_MS) return { trust: 'confirmed', doubt: null };
+  let hint = null;
+  let tool = s.open_tool?.tool ?? null;
+  let since = s.open_tool?.ts ?? null;
+  if (tail?.pending) {
+    hint = 'tool';
+    tool = tail.pending.tool || tool;
+    since = tail.pending.ts || since;
+  } else if (tail?.ended) hint = 'ended';
+  else if (tail?.mtime > heard + 60_000) hint = 'writing';
+  else if (tool) hint = 'tool';
+  return { trust: 'unconfirmed', doubt: { heard, alive: alive ?? null, hint, tool: hint === 'tool' ? tool : null, since: hint === 'tool' ? since : null } };
+}
+
 // Attention ordering. Deliberately simple and explainable: a fixed tier per
 // kind of request, then longest-waiting first. (Olsen & Goodrich: a poor
 // attention ranking can be worse than plain round-robin.)
@@ -693,6 +735,9 @@ export function attentionTier(s, now = 0) {
   if (s.state === 'needs_input') return s.waiting?.kind === 'permission' ? 0 : s.waiting?.kind === 'pr' ? 3 : 1;
   if (s.state === 'failed' || s.state === 'unknown') return 2;
   if (s.state === 'review') return 4;
+  // Possibly waiting, not known to be: after everything that certainly needs
+  // the human, so a long build never pushes a real request down.
+  if (s.trust === 'unconfirmed') return 5;
   return null;
 }
 

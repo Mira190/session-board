@@ -17,6 +17,7 @@ import { status as hookStatus, statuslineStatus, configPath } from './install.js
 import { liveAgents, livenessOf } from './reconcile.js';
 import { MIN_NODE, nodeTooOld } from './runtime.js';
 import { testPush } from './notify.js';
+import { checkVersion, parseVersion } from './versions.js';
 
 const BIN = fileURLToPath(new URL('../bin/session-board.js', import.meta.url));
 // On Windows, npm installs CLIs as .cmd shims, which only start through a
@@ -58,7 +59,16 @@ export async function checkLiveness({ agents = liveAgents, platform = process.pl
 
 // For each agent: on this machine at all, and are the board's hooks in place
 // and pointing at this hub. Installing them is offered as a button.
-export async function checkAgents({ url, run = sh, hooks = hookStatus } = {}) {
+// Codex skips a hook until the human has trusted it in /hooks; ask Codex which ones it will run.
+async function codexHookTrust() {
+  const { connect, hookTrust } = await import('./codexapp.js');
+  const conn = connect();
+  try {
+    return await Promise.race([hookTrust(conn), sleep(10_000).then(() => null)]).catch(() => null);
+  } finally { conn.close(); }
+}
+
+export async function checkAgents({ url, run = sh, hooks = hookStatus, trust = codexHookTrust } = {}) {
   const out = [];
   for (const agent of ['claude', 'codex']) {
     const found = await run(agent, ['--version']);
@@ -73,7 +83,32 @@ export async function checkAgents({ url, run = sh, hooks = hookStatus } = {}) {
     if (!h.installed) out.push({ ...base, status: 'fail', found: true, text: '{bin} {version}: hooks not installed', fix: 'install them so its sessions show up here', ...install });
     else if (url && h.url && h.url !== url) out.push({ ...base, status: 'fail', found: true, text: '{bin}: hooks point at {at}, the hub is at {url}', fix: 'restart the hub (it repairs this) or install again', ...install });
     else if (h.missing?.length) out.push({ ...base, status: 'note', found: true, text: '{bin}: hooks are missing newer events ({events})', vars: { ...base.vars, events: h.missing.join(', ') }, fix: 'restart the hub (it adds them) or install again', ...install });
-    else out.push({ ...base, status: 'ok', found: true, text: '{bin} {version}: hooks installed', note: agent === 'codex' ? 'run /hooks inside Codex once to trust them' : '{path}' });
+    else if (agent === 'codex' && found.ok) {
+      const listed = await trust();
+      const waiting = (listed || []).filter((x) => x.trust !== 'trusted');
+      if (!listed) out.push({ ...base, status: 'ok', found: true, text: '{bin} {version}: hooks installed', note: 'run /hooks inside Codex once to trust them' });
+      else if (!listed.length) out.push({ ...base, status: 'fail', found: true, text: '{bin} {version}: Codex does not list the session-board hooks', fix: 'they are in {path}; is CODEX_HOME the same for Codex and for session-board?' });
+      else if (waiting.length) out.push({ ...base, status: 'fail', found: true, text: '{bin} {version}: Codex has not trusted {n} of the session-board hooks, so it skips them', vars: { ...base.vars, n: waiting.length }, fix: 'open Codex and run /hooks to review and trust them' });
+      else out.push({ ...base, status: 'ok', found: true, text: '{bin} {version}: hooks installed and trusted' });
+    } else out.push({ ...base, status: 'ok', found: true, text: '{bin} {version}: hooks installed', note: agent === 'codex' ? 'run /hooks inside Codex once to trust them' : '{path}' });
+  }
+  return out;
+}
+
+// Which agent CLI versions are installed, against the ones the board was
+// verified with (versions.js holds that list). A different version is a note,
+// never a failure: the hook format is usually stable, but if a state looks
+// wrong, this is the first place to look.
+export async function checkCliVersions({ run = sh } = {}) {
+  const out = [];
+  for (const agent of ['claude', 'codex']) {
+    const found = await run(agent, ['--version']);
+    const v = checkVersion(agent, found.ok ? parseVersion(found.out) : null);
+    if (!v.installed) continue; // not here, or a version string this cannot read: nothing to compare
+    const base = { id: `version:${agent}`, section: 'agents', vars: { name: v.name, version: v.installed, verified: v.verified.join(', ') } };
+    if (v.ok) out.push({ ...base, status: 'ok', text: '{name} {version} is a version the board was verified with' });
+    else if (v.verified.length) out.push({ ...base, status: 'note', text: '{name} {version} is not a version the board was verified with ({verified})', fix: 'it will most likely work; if a state looks wrong, this may be why' });
+    else out.push({ ...base, status: 'note', text: 'the board has not yet been verified with any {name} version', fix: 'it is implemented from the official docs; if a state looks wrong, this may be why' });
   }
   return out;
 }
@@ -123,7 +158,7 @@ export function checkPush({ env = process.env } = {}) {
 }
 
 // The read-only checks, in display order. Each takes the shared context.
-export const LOCAL_CHECKS = [checkRuntime, checkLiveness, checkAgents, checkStatusline, checkTmux, checkGitHub, checkPush];
+export const LOCAL_CHECKS = [checkRuntime, checkLiveness, checkAgents, checkCliVersions, checkStatusline, checkTmux, checkGitHub, checkPush];
 
 export async function localChecks(ctx = {}, checks = LOCAL_CHECKS) {
   const out = [];
@@ -207,6 +242,7 @@ export async function doctor({ url, token, env = process.env, log = console.log,
   }
 
   for (const r of await checkAgents(ctx)) print(r);
+  for (const r of await checkCliVersions(ctx)) print(r);
   print(await checkTmux(ctx));
   print(await checkGitHub(ctx));
   // In a repository: try the real lookup for the current branch.
