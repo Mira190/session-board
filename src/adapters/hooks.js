@@ -3,9 +3,10 @@
 // serves both with small per-vendor branches.
 
 // Did the tool call succeed? Claude Code tells us by which event it sends.
-// Codex has no failure event (checked against its 0.171 binary), so there we
-// only say so when the response carries an explicit exit status; otherwise
-// the answer is "unknown" and no evidence is recorded either way.
+// Codex has no failure event: a failed command arrives as PostToolUse whose
+// tool_response is the plain output, with no exit status (verified on 0.172).
+// So there we only say so when the response carries an explicit exit status;
+// otherwise the answer is "unknown" and no evidence is recorded either way.
 function outcome(agent, p) {
   if (agent === 'claude') return p.hook_event_name === 'PostToolUse' && !p.tool_response?.interrupted;
   const r = p.tool_response;

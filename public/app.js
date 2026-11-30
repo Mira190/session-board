@@ -100,6 +100,32 @@ function describe(s) {
   return describeState(s);
 }
 
+// The state vocabulary: one colour per tone, the same in the Workbench, the
+// Board and the Office, explained by the legend in the footer. People learn
+// these colours, so their meanings stay fixed; the README promises as much.
+const TONES = [
+  ['urgent', t('Needs you'), t('Waiting on your answer, stopped on an error, or lost (its process is gone).')],
+  ['unsure', t('Not confirmed'), t('Shown as working, but its hooks have been silent for a few minutes: it may be on a long command, or waiting for you somewhere the hooks did not report. Look in its own terminal.')],
+  ['review', t('To review'), t('The agent says it is done and you have not accepted it yet.')],
+  ['working', t('Working'), t('Its hooks confirm it is working. Nothing for you to do.')],
+  ['rest', t('Idle / ended'), t('Waiting for your next job, snoozed, or already exited.')],
+];
+function legend() {
+  return TONES.map(([tone, name, meaning]) => el('span', { className: 'key', dataset: { tone }, title: meaning }, el('i', { className: 'swatch' }), name));
+}
+
+// Why the board is not sure about a session its hooks went silent on.
+function doubtText(s) {
+  const d = s.doubt || {};
+  const why = d.hint === 'tool'
+    ? (d.tool ? t('{tool} has had no result for {age}: a long command, or a prompt the hooks did not report.', { tool: d.tool, age: age(d.since || d.heard) })
+      : t('A tool call has had no result for {age}: a long command, or a prompt the hooks did not report.', { age: age(d.since || d.heard) }))
+    : d.hint === 'ended' ? t('Its transcript shows the turn finished, but the end-of-turn hook never arrived.')
+      : d.hint === 'writing' ? t('Its transcript is still being written, but no hook has reached the board for {age}.', { age: age(d.heard) })
+        : t('No hook has reached the board for {age}.', { age: age(d.heard) });
+  return d.alive ? `${why} ${t('Its process is still running.')}` : why;
+}
+
 function describeState(s) {
   switch (s.state) {
     case 'needs_input':
@@ -121,6 +147,7 @@ function describeState(s) {
       return { tone: 'review', what: s.exited ? t('Finished and exited, awaiting review') : t('Finished, awaiting review'), detail: s.last_message, verb: 'waiting {age}' };
     case 'working':
       if (s.runtime === 'cloud' && !s.hooked && !s.listed) return { tone: 'working', what: t('Committed recently'), detail: s.last_message, verb: '{age}' };
+      if (s.trust === 'unconfirmed') return { tone: 'unsure', what: t('May be waiting for you — not confirmed by hooks'), detail: doubtText(s), verb: '{age}' };
       if (s.activity && !s.current_tool) return { tone: 'working', what: t('Working'), detail: s.activity, verb: '{age}' };
       if (s.background) return { tone: 'working', what: t('Waiting on its own background task ({task})', { task: s.background }), detail: s.last_message, verb: '{age}' };
       return {
@@ -278,7 +305,7 @@ function copy(text, button) {
 const GROUPS = [
   ['attention', t('Needs you'), t('Permissions, questions, failures, lost sessions, PR problems. Higher means more urgent.')],
   ['review', t('To review'), t('The agent says it is done and you have not looked yet.')],
-  ['working', t('Working'), t('Does not need you, unless it has been quiet too long.')],
+  ['working', t('Working'), t('Does not need you. Amber ones have gone silent and may be waiting for you.')],
   ['rest', t('Idle / ended'), t('Waiting for your next job, or already exited.')],
 ];
 const MANY = 12; // past this many sessions, the working group starts folded
@@ -392,7 +419,7 @@ function checkLine(s) {
 const cardSig = (s) => JSON.stringify([
   s.state, s.since, s.title, s.host, s.repo, s.cwd, s.branch, s.runtime, s.agent, s.subagents, s.requests.length,
   s.waiting && [s.waiting.kind, s.waiting.tool, s.waiting.detail, s.waiting.risky],
-  s.current_tool, s.background, s.quiet, s.pr, s.error, s.exited, s.settled, s.imported, s.rate_limited,
+  s.current_tool, s.background, s.trust, s.doubt, s.pr, s.error, s.exited, s.settled, s.imported, s.rate_limited,
   s.state === 'working' ? s.last_prompt?.slice(0, 90) : s.last_message?.slice(0, 90), s.key === selected,
   s.unseen, s.snoozed && s.snoozed_until, column(s), s.triage, s.overlap, s.checks, s.last_edit_ts, s.activity, s.hooked, s.listed, s.base_conflicts?.length, s.ahead, s.behind, s.context_pct >= 85 && s.context_pct, s.task?.why, s.task?.role, multiAccount.has(s.agent) && accountName(s.account),
 ]);
@@ -423,7 +450,6 @@ function card(s) {
     s.state === 'review' && s.runtime !== 'cloud' && checkLine(s),
     s.context_pct >= 85 && el('div', { className: 'warn', textContent: t('Context {n}% full: it will compact soon and may lose early details', { n: s.context_pct }) }),
     s.pr && el('div', { className: `pr ${prTone(s.pr)}`, textContent: prLine(s.pr) }),
-    s.quiet && el('div', { className: 'warn', textContent: t('No activity for over 10 minutes') }),
   );
 }
 
@@ -669,8 +695,8 @@ const agentNodes = new Map();
 
 const bubbleFor = (s) => {
   if (s.state === 'needs_input' && s.waiting?.kind === 'rebase') return null; // low priority: no speech bubble
-  if (s.state === 'needs_input') return s.waiting?.kind === 'permission' ? t('Needs permission') : s.waiting?.kind === 'pr' ? prWhat(s.waiting.detail) : t('Has a question');
-  if (s.state === 'failed') return s.rate_limited ? t('Rate limited') : t('Hit an error');
+  if (s.state === 'needs_input') return s.waiting?.kind === 'permission' ? t('Needs permission') : s.waiting?.kind === 'pr' ? prWhat(s.waiting.detail) : t('Asking you');
+  if (s.state === 'failed') return s.rate_limited ? t('Rate limited') : t('Stopped on an error');
   if (s.state === 'unknown') return t('Lost');
   return null;
 };
@@ -762,15 +788,15 @@ function renderOffice() {
   // Desks, keyed so that only changed ones are rebuilt.
   reconcile($('.desks', floor), desks.map(({ s, x: dx, y: dy }) => {
     const d = describe(s);
-    const flag = waitingAtDesk.has(s.key) ? ['wait', '!'] : s.state === 'review' ? ['done', compact ? '✓' : t('Done')]
-      : s.quiet ? ['quiet', compact ? '…' : t('Quiet for long')] : !compact && s.subagents > 0 ? ['', t('+{n} helpers', { n: s.subagents })] : null;
+    const flag = waitingAtDesk.has(s.key) ? ['wait', '!'] : s.state === 'review' ? ['done', compact ? '✓' : t('To review')]
+      : s.trust === 'unconfirmed' ? ['unsure', compact ? '?' : t('Not confirmed')] : !compact && s.subagents > 0 ? ['', t('+{n} helpers', { n: s.subagents })] : null;
     return {
       key: s.key,
       sig: JSON.stringify([dx, dy, compact, s.state, queued.has(s.key), flag, s.title, s.agent, s.repo, s.runtime, d.what]),
       make: () => {
         const node = el('button', {
             className: 'desk', type: 'button', style: `left:${dx}px;top:${dy}px`, title: t('{a}: {b}', { a: s.title || s.session_id, b: d.what }),
-            dataset: { state: s.state, away: String(queued.has(s.key)) }, onclick: () => select(s.key, true),
+            dataset: { state: s.state, tone: d.tone, away: String(queued.has(s.key)) }, onclick: () => select(s.key, true),
           },
           flag && el('span', { className: `flag ${flag[0]}`, textContent: flag[1] }));
         node.insertAdjacentHTML('beforeend', DESK);
@@ -1221,7 +1247,7 @@ function nowBlock(s, d) {
     }));
   }
   if (s.snoozed) actions.append(el('button', { className: 'primary', textContent: t('Handle now'), onclick: () => call(`/api/sessions/${encodeURIComponent(s.key)}/unsnooze`, {}).catch((e) => say(s.key, e.message)) }));
-  if (s.quiet) kids.push(el('div', { className: 'warn', textContent: t('No activity for {age}: the process is still there; it may be on a long task or stuck.', { age: age(s.last_event_ts) }) }));
+  if (s.trust === 'unconfirmed') kids.push(el('div', { className: 'note unsure', textContent: t('The board cannot see what it is doing right now. If it is waiting for you, the prompt is in its own terminal: look there. This clears by itself with its next hook.') }));
   if (s.requests.length > 1) kids.push(el('div', { className: 'note', textContent: t('{n} more requests are queued behind this one.', { n: s.requests.length - 1 }) }));
   if (actions.childNodes.length) kids.push(actions);
   return el('div', { className: 'now', dataset: { tone: d.tone } }, kids);
@@ -1285,6 +1311,7 @@ function renderBench() {
     el('h3', { textContent: t('Reply') }),
     s.outgoing && el('div', { className: s.undelivered ? 'warn' : 'note' },
       s.outgoing.via === 'hook' ? t('Waiting for its turn to end, then it gets:')
+      : s.outgoing.via === 'queue-held' ? t('Codex is holding this: no Codex process has the session open, so it runs when the session is next opened (codex resume):')
       : s.undelivered
         ? t('The message you sent has not been received yet ({why}):', { why: s.outgoing.via === 'tmux' ? t('its terminal may be stopped on another prompt, take a look') : t('the background process may not have started') })
         : t('Sent, waiting for it to receive:'),
@@ -1383,6 +1410,24 @@ function quotaLine() {
 }
 
 // Said out loud when the check for crashed sessions sees less than everything.
+// Working sessions whose hooks went silent: counted apart, never as "waiting".
+function unsure() {
+  const n = snap.sessions.filter((x) => x.trust === 'unconfirmed' && !x.snoozed).length;
+  return n ? el('span', { className: 'unsure-count', title: TONES[1][2], textContent: t(' ({n} not confirmed)', { n }) }) : '';
+}
+
+// Agent CLI versions other than the ones the board was verified with: said
+// once, quietly, in the header. It does not block anything.
+function cliNotice() {
+  const off = Object.values(snap.cli_versions || {}).filter((v) => v?.ok === false);
+  const node = $('#cli-notice');
+  node.hidden = !off.length;
+  node.textContent = off.length ? t('Unverified version: {list}', { list: off.map((v) => `${v.name} ${v.installed}`).join(t(', ')) }) : '';
+  node.title = off.map((v) => (v.verified.length
+    ? t('{name} {installed} is not a version the board was verified with ({verified}). It will most likely work; if a state looks wrong, this may be why.', { name: v.name, installed: v.installed, verified: v.verified.join(', ') })
+    : t('The board has not yet been verified with any {name} version. It is implemented from the official docs.', { name: v.name }))).join('\n');
+}
+
 function livenessNote() {
   const mode = snap.liveness?.mode;
   if (mode === 'process') return el('span', { className: 'liveness',
@@ -1433,6 +1478,7 @@ function paint() {
     count.attention ? el('b', { textContent: t('{n} waiting for you', { n: count.attention }) }) : t('Nothing is waiting for you'),
     t(', {r} to review, {w} working', { r: count.review, w: count.working }),
     onHold ? t(', {n} on hold until a usage limit resets', { n: onHold }) : '',
+    unsure(),
     filter ? t(' (filtered: showing {v} / {t})', { v: visible().length, t: snap.sessions.length }) : '',
     quotaLine(),
     livenessNote(),
@@ -1440,6 +1486,7 @@ function paint() {
       textContent: t(' · ${usd} in the last {h}h across {n} session(s)', { usd: snap.burn.usd.toFixed(2), h: snap.burn.hours, n: snap.burn.sessions }) }) : '',
   );
   $('#rules').textContent = t('Auto rules {n}', { n: snap.rules || 0 });
+  cliNotice();
   document.title = `${count.attention ? `(${count.attention}) ` : ''}Session Board`;
 }
 
@@ -1521,7 +1568,7 @@ function connect() {
       for (const s of msg.changed) all.set(s.key, s);
       for (const key of msg.removed) all.delete(key);
     }
-    snap = { now: msg.now, sessions: [...all.values()], queue: msg.queue, rules: msg.rules, burn: msg.burn, quota: msg.quota, accounts: msg.accounts || [], liveness: msg.liveness };
+    snap = { now: msg.now, sessions: [...all.values()], queue: msg.queue, rules: msg.rules, burn: msg.burn, quota: msg.quota, accounts: msg.accounts || [], liveness: msg.liveness, cli_versions: msg.cli_versions };
     skew = snap.now - Date.now();
     noteAccounts();
     alertNew(msg.sessions ? snap.sessions : msg.changed);
@@ -1828,4 +1875,5 @@ translatePage();
 loadHealth().catch(() => {}); // marks ⚙ when a check fails
 setView(['board', 'office'].includes(prefs.get('view')) ? prefs.get('view') : 'inbox');
 setInterval(tickAges, 5000); // waiting timers tick without re-rendering anything // keep timers ticking
+$('#legend').replaceChildren(...legend());
 connect();
