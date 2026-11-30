@@ -1,7 +1,17 @@
 #!/usr/bin/env node
-import { parseArgs } from 'node:util';
-import { homedir, hostname } from 'node:os';
-import { join } from 'node:path';
+// The version check comes before anything else is loaded: on an older Node an
+// import would fail first, with an error that does not say what to do. The
+// hook bridge and the status line need only fetch, so they run on any Node.
+import { MIN_NODE, nodeTooOld } from '../src/runtime.js';
+
+if (nodeTooOld() && !['hook', 'statusline'].includes(process.argv[2])) {
+  console.error(`session-board needs Node.js ${MIN_NODE} or newer; this is v${process.versions.node}.\n` +
+    'Install a current LTS from https://nodejs.org (or with your version manager, e.g. `nvm install --lts`), then run it again.');
+  process.exit(1);
+}
+const { parseArgs } = await import('node:util');
+const { homedir, hostname } = await import('node:os');
+const { join } = await import('node:path');
 
 const { values: opt, positionals } = parseArgs({
   allowPositionals: true,
@@ -41,6 +51,7 @@ const HELP = `session-board — one place for all your coding-agent sessions
   session-board cloud-reporter            how to list all your Claude cloud sessions on the board
   session-board codex-cloud               show how Codex cloud tasks are read (enable with SESSION_BOARD_CODEX_CLOUD=1)
   session-board uninstall <claude|codex>  remove them again
+  session-board uninstall                 remove everything it added to Claude Code and Codex
   session-board doctor [--push-test]      check on this machine that every piece actually works
   session-board status                    is the hub up, are the hooks in place
   session-board backfill [--days 7]       import sessions that predate the hooks
@@ -125,6 +136,12 @@ async function main() {
       const { changed, path } = install(agent, { url, host: opt.host, token: process.env.SESSION_BOARD_TOKEN || null });
       console.log(`${agent}: hooks ${changed ? 'installed' : 'already in place'} (${path})`);
       if (agent === 'codex' && changed) console.log('  Codex asks you to review new hooks: run /hooks inside Codex once.');
+    }
+    // Hooks that run a command point at this file. Under npx it lives in npm's
+    // cache, which npm may clear; running `up` again points them back.
+    if (/[\\/]_npx[\\/]/.test(process.argv[1] || '')) {
+      console.log('Running from the npx cache: hooks that run a command point into it. If npm clears that cache, run `npx session-board up` again,');
+      console.log('or install it for good with `npm install -g session-board` and use `session-board up`.');
     }
   }
   if (cmd === 'serve' || cmd === 'up') {
@@ -218,6 +235,24 @@ async function main() {
     return;
   }
 
+  // Everything `up` and `install` added, gone in one step. The board's own
+  // data stays, and the last line says where it is.
+  if (cmd === 'uninstall' && !arg) {
+    const { install, installStatusline } = await import('../src/install.js');
+    const { forgetOriginal, originalCommand } = await import('../src/statusline.js');
+    const { home } = await import('../src/endpoint.js');
+    const dry = opt['dry-run'];
+    for (const agent of ['claude', 'codex']) {
+      const { path, changed } = install(agent, { remove: true, dryRun: dry });
+      console.log(`${agent}: ${changed ? `${dry ? 'would remove' : 'removed'} the hooks from ${path}` : 'nothing of ours installed'}`);
+    }
+    if (!dry) {
+      const out = installStatusline({ remove: true, forget: forgetOriginal, original: originalCommand });
+      if (out.changed) console.log(`claude: status line restored in ${out.path}`);
+    }
+    console.log(`The board's own data (database, settings) is in ${home()}; delete that folder to remove it as well.`);
+    return;
+  }
   if (cmd === 'install' || cmd === 'uninstall') {
     if (arg !== 'claude' && arg !== 'codex') throw new Error('specify claude or codex');
     const { install } = await import('../src/install.js');

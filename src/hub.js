@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { Store } from './store.js';
 import { fromHook } from './adapters/hooks.js';
 import { attentionQueue, prAlertKey } from './reduce.js';
-import { liveAgents, orphanReason } from './reconcile.js';
+import { liveAgents, orphanReason, livenessOf } from './reconcile.js';
 import { scanHistory, usageFor } from './transcripts.js';
 import { createGitHub } from './github.js';
 import { ruleMatches, ruleProblem, stemOf } from './rules.js';
@@ -121,7 +121,13 @@ export function createHub({
   ignoreCwds = [], // sessions running here are not shown (the triage runner's own)
   codexApp = null, // { poll: async () => ({ threads, limits }) | null } reads Codex's own local server
   cloudGit = null, // { cacheRoot, dirs: () => [...] } turns on finding cloud sessions through git
-  launch = (cmd, args, cwd) => spawn(cmd, args, { cwd, detached: true, stdio: 'ignore' }).unref(),
+  launch = (cmd, args, cwd) => {
+    // An agent CLI that cannot be started (not on PATH; on Windows, an npm
+    // .cmd shim) must not take the hub down with it.
+    const child = spawn(cmd, args, { cwd, detached: true, stdio: 'ignore', windowsHide: true });
+    child.on('error', (err) => console.error(`could not start ${cmd}: ${err.message}`));
+    child.unref();
+  },
 } = {}) {
   const store = new Store(dbPath);
   const clients = new Set();
@@ -314,7 +320,7 @@ export function createHub({
   const snapshot = () => {
     refreshTasks();
     const sessions = store.list().filter((s) => !s.archived).map(view);
-    return { now: now(), sessions, queue: attentionQueue(sessions, now()).map((s) => s.key), rules: rules.length, burn: burn(), quota: allQuota() };
+    return { now: now(), sessions, queue: attentionQueue(sessions, now()).map((s) => s.key), rules: rules.length, burn: burn(), quota: allQuota(), liveness: livenessView() };
   };
 
   // Live updates are deltas: a client gets the full picture once, then only
@@ -351,7 +357,7 @@ export function createHub({
       dirty.clear();
       if (!clients.size || (!changed.length && !removed.length && !quotaChanged)) return;
       const live = store.list().filter((x) => !x.archived).map(view);
-      const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: attentionQueue(live, now()).map((x) => x.key), rules: rules.length, burn: burn(), quota: allQuota() })}\n\n`;
+      const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: attentionQueue(live, now()).map((x) => x.key), rules: rules.length, burn: burn(), quota: allQuota(), liveness: livenessView() })}\n\n`;
       for (const res of clients) res.write(msg);
     }, TICK_MS);
   };
@@ -850,13 +856,24 @@ export function createHub({
   // Reconciliation: a session we show as active, on this machine, silent for a
   // while, with no agent process behind it, is marked unknown instead of
   // being left "working" forever. Runs at startup and then every minute.
+  // How much the lost-session check can see on this machine (see reconcile.js):
+  // shown on the board when it is less than everything, never silently.
+  let liveness = null;
+  const livenessView = () => liveness && { mode: liveness, platform: process.platform };
   async function reconcile() {
     const suspects = store.list().filter(
       (s) => !s.archived && isLocal(s) && (s.state === 'working' || s.state === 'needs_input') &&
         now() - s.last_event_ts > SETTLE_MS,
     );
-    if (!suspects.length) return 0;
+    // The first run always looks, so the board can say what this check can see.
+    if (!suspects.length && liveness) return 0;
     const procs = await agents();
+    const mode = livenessOf(procs);
+    if (mode !== liveness) {
+      liveness = mode;
+      dirty.add('__quota__'); // re-sends the top-level fields
+      broadcast({});
+    }
     let lost = 0;
     for (const s of suspects) {
       const reason = orphanReason(s, procs);

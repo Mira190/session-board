@@ -30,30 +30,55 @@ After you handle one, the board jumps to the next one waiting. Keyboard: `N` nex
 
 ## Quick start
 
-Requires Node 22.5 or later. No dependencies.
+Requires Node 22.13 or later (the first release with built-in SQLite that needs no flag). No dependencies.
 
 ```bash
-node bin/session-board.js up
+npx session-board up
 ```
 
-This one command installs hooks for the agents it finds on your machine (Claude Code, Codex), then starts the hub. Open <http://127.0.0.1:4590>; from then on, sessions started in any terminal and any directory appear automatically.
+This one command installs hooks for the agents it finds on your machine (Claude Code, Codex), then starts the hub. Open <http://127.0.0.1:4590>; from then on, sessions started in any terminal and any directory appear automatically. On an older Node it stops and says which version to install.
+
+**Uninstall is one command too:**
+
+```bash
+npx session-board uninstall
+```
+
+It removes every hook and the status line bridge that session-board added to Claude Code and Codex, and leaves your own settings exactly as they were (`--dry-run` shows what it would change first). The board's own data is in `~/.session-board`; delete that folder to remove it as well.
+
+Other ways to run it:
+
+- **Installed for good**: `npm install -g session-board`, then `session-board up`. Under npx, hooks that run a command point into npm's cache; if npm clears it, run `npx session-board up` again (it re-points them), or install globally.
+- **From a clone**: `git clone https://github.com/Mira190/session-board && cd session-board && node bin/session-board.js up`. Wherever this README writes `node bin/session-board.js …`, `npx session-board …` or `session-board …` does the same.
 
 To do it in separate steps, use `serve`, `install claude` and `install codex`.
 
 Once it is running, run the self-check. It exercises each path on your machine and tells you what is broken and how to fix it:
 
 ```bash
-node bin/session-board.js doctor
+npx session-board doctor
 ```
 
-It checks that the hub is reachable, that a hook event reaches the board, that a decision made on the board gets back to the agent, that the command bridge finds the hub, that each agent's hooks are installed and point at the hub, whether tmux is present, the GitHub login, and whether phone push is configured (`--push-test` sends a real one).
+It checks the Node version, whether the hub can detect crashed sessions on this platform, that the hub is reachable, that a hook event reaches the board, that a decision made on the board gets back to the agent, that the command bridge finds the hub, that each agent's hooks are installed and point at the hub, whether tmux is present, the GitHub login, and whether phone push is configured (`--push-test` sends a real one).
 
-- To see it in action first: run `node bin/session-board.js demo` while the hub is running.
-- Sessions that existed before the hooks were installed: click "Import history", or run `node bin/session-board.js backfill`.
-- Check the installation: `node bin/session-board.js status`.
+- To see it in action first: run `npx session-board demo` while the hub is running.
+- Sessions that existed before the hooks were installed: click "Import history", or run `npx session-board backfill`.
+- Check the installation: `npx session-board status`.
 - **Start agents inside tmux** if you want to send messages from the board straight into their terminals.
 
-`install` only appends hooks to the agent's own config files (`~/.claude/settings.json`, `~/.codex/hooks.json`). It leaves existing entries alone, keeps a `.session-board.bak` copy before writing, and does not rewrite a file whose content would not change. `uninstall` removes them exactly, and `--dry-run` shows what would happen without writing. Codex requires you to run `/hooks` once inside it to trust the new hooks.
+`install` only appends hooks to the agent's own config files (`~/.claude/settings.json`, `~/.codex/hooks.json`). It leaves existing entries alone, keeps a `.session-board.bak` copy before writing, and does not rewrite a file whose content would not change. `uninstall claude` or `uninstall codex` removes them from one agent exactly, and `--dry-run` shows what would happen without writing. Codex requires you to run `/hooks` once inside it to trust the new hooks.
+
+## Platforms
+
+| | macOS | Linux | WSL 2 | Native Windows |
+|---|---|---|---|---|
+| Hub, board, hooks, approving and answering | Yes | Yes | Yes | Runs; not yet tried against a real agent on Windows |
+| Detecting a crashed session ("Lost") | Process and its folder (`ps`, `lsof`) | Process and its folder (`ps`, `/proc`) | As Linux | **Process only** (PowerShell). Windows does not expose another process's folder, so a session is marked Lost only when no process of its agent is left on the machine. The board's header says "Lost-session check: process only" |
+| Typing a reply into a live terminal | With tmux | With tmux | With tmux | No tmux. Claude Code still takes a reply at the end of its turn through its hooks |
+| Starting an agent CLI (reply to an exited session, Codex's local server, `codex queue`, triage) | Yes | Yes | Yes | Only when the CLI is an `.exe` on PATH (Claude Code's native installer, Codex's standalone binary). npm's `.cmd` shims start only through a shell, and the board does not pass your text through one |
+| Tested in CI | Full suite | Full suite | Not separately (it is Linux) | Platform-neutral suites only (reducer, rules, tasks, platform checks) |
+
+In WSL, keep the agents and the hub on the same side: a hub inside WSL cannot see the processes of agents started from Windows (and the reverse), so it cannot tell whether they are still running. If the hub cannot list processes at all, the header says "Lost-session check: off" and `doctor` says why; it never stops checking silently.
 
 ## Language
 
