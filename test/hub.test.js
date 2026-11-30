@@ -68,11 +68,41 @@ test('garbage never breaks a hook; token is enforced; generic events work', asyn
   assert.deepEqual(await bad.json(), {});
   const r = await post('/ingest/event', [{ agent: 'codex', session_id: 9, type: 'prompt.submitted', runtime: 'cloud', data: { prompt: 'hi' } }, { nope: 1 }], auth);
   assert.deepEqual(await r.json(), { accepted: 1 });
-  const snap = await (await fetch(base + '/api/sessions?token=secret')).json();
+  const snap = await (await fetch(base + '/api/sessions', { headers: auth })).json();
   assert.equal(snap.sessions[0].key, 'codex:9');
   assert.equal(snap.sessions[0].runtime, 'cloud');
   assert.equal((await fetch(base + '/../package.json')).status, 404);
   await hub.close();
+});
+
+test('with a token, the browser trades ?token= for a cookie and the token leaves the URL', async () => {
+  const { hub, base } = await start({ token: 'a-board-token' });
+  assert.equal((await fetch(base + '/api/sessions?token=a-board-token')).status, 401, 'the API does not take the token from the URL');
+  assert.equal((await fetch(base + '/api/sessions', { headers: { authorization: 'Bearer a-board-token-but-longer' } })).status, 401);
+
+  const wrong = await fetch(base + '/?token=nope', { redirect: 'manual' });
+  assert.equal(wrong.status, 200, 'a wrong token gets the page, not a cookie');
+  assert.equal(wrong.headers.get('set-cookie'), null);
+
+  const swap = await fetch(base + '/?token=a-board-token&lang=en', { redirect: 'manual' });
+  assert.equal(swap.status, 302);
+  assert.equal(swap.headers.get('location'), '/?lang=en', 'continues at the same address without the token');
+  const cookie = swap.headers.get('set-cookie');
+  assert.match(cookie, /HttpOnly/);
+  assert.match(cookie, /SameSite=Strict/);
+  const jar = cookie.split(';')[0];
+  assert.equal((await fetch(base + '/api/sessions', { headers: { cookie: jar } })).status, 200, 'the cookie opens the API, EventSource included');
+  assert.equal((await fetch(base + '/api/sessions', { headers: { cookie: jar.replace(/=.*/, '=wrong') } })).status, 401);
+  // SameSite counts every port on the host as one site: another local page must still be refused.
+  const cross = await fetch(base + '/api/sessions', { headers: { cookie: jar, origin: 'http://127.0.0.1:1' } });
+  assert.equal(cross.status, 403);
+  const crossFetch = await fetch(base + '/api/sessions', { headers: { cookie: jar, 'sec-fetch-site': 'same-site' } });
+  assert.equal(crossFetch.status, 403);
+
+  // fetch() normalizes this path away; send it as is.
+  const sneaky = await new Promise((ok, fail) => request(base + '/', { path: '/.//evil.example/?token=a-board-token' }, (res) => { res.resume(); ok(res.headers.location); }).on('error', fail).end());
+  await hub.close();
+  assert.equal(sneaky, '/evil.example/', 'the redirect never points at another host');
 });
 
 test('a web page in the same browser cannot drive the board', async () => {

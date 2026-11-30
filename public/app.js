@@ -12,8 +12,15 @@ const el = (tag, { dataset, ...props } = {}, ...kids) => {
   return node;
 };
 
-const TOKEN = new URLSearchParams(location.search).get('token');
-const api = (path) => (TOKEN ? `${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}` : path);
+// With a token, the hub swaps ?token= for an HttpOnly cookie and redirects
+// to the address without it, so requests here carry no token in their URLs.
+// Should a token still be in the address bar, take it out of history.
+if (new URLSearchParams(location.search).has('token')) {
+  const clean = new URL(location.href);
+  clean.searchParams.delete('token');
+  history.replaceState(null, '', clean);
+}
+const api = (path) => path;
 const call = async (path, body) => {
   const res = await fetch(api(path), body === undefined ? {} : {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
