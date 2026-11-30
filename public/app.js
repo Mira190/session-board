@@ -3,6 +3,7 @@
 // where the selected session can be read, answered, reviewed and replied to
 // without leaving the page.
 import { t, lang, langPref, setLangPref, translatePage } from '/i18n.js';
+import { numberLines, anchorOf, quoteOf, reanchor, formatReview, loadPending, savePending } from '/review.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const el = (tag, { dataset, ...props } = {}, ...kids) => {
@@ -40,7 +41,7 @@ const seen = new Map(); // key -> state signature, to detect new requests
 const extra = new Map(); // key -> { sig, diff, events } lazily loaded detail
 const drafts = new Map(); // key -> unsent reply text
 const picks = new Map(); // request id -> { question: { chosen: Set, other: string } }
-const scopes = new Map(); // key -> 'session' | 'all' for the diff view
+const scopes = new Map(); // key -> 'turn' | 'since' | 'session' | 'all' for the diff view
 
 const prefs = {
   get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
@@ -243,6 +244,7 @@ const snooze = (s, body, label) => file(s, 'snooze', 'unsnooze', t('Snoozed unti
 const markUnread = (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/unseen`, {}).then(() => { reading = null; advance(s.key); }).catch((e) => say(s.key, e.message));
 
 async function send(s) {
+  if (pendingOf(s.key).length) return sendReview(s); // the reply goes out with the pending review
   const text = (drafts.get(s.key) || '').trim();
   if (!text) return;
   try {
@@ -887,6 +889,7 @@ function reviewPanel(s, diff, scope) {
     if (m) blocks.set(m[1], part);
   }
   const SCOPES = [
+    ['turn', t('Latest turn'), t('What changed in the working tree during its latest turn, from the moment the prompt was submitted. Other sessions in the same folder show up too.')],
     ['since', t('Since it started'), t('Everything that changed in the working tree since this session began, shell commands included. Other sessions in the same folder show up too.')],
     ['session', t('Its own edits'), t('Only files this session’s edit tools touched. Misses what it changed through shell commands.')],
     ['all', t('Whole workspace'), t('Everything uncommitted, whoever changed it.')],
@@ -897,26 +900,158 @@ function reviewPanel(s, diff, scope) {
     (s.runtime !== 'cloud' || s.hooked) && evidence(s),
     diff.scope === 'branch' && el('p', { className: 'note', textContent: t('Everything on its branch since it left {base}, read from the remote.', { base: diff.base || t('the default branch') }) }),
     el('div', { className: 'actions', style: 'margin-top:8px' },
-      diff.scope !== 'branch' && el('div', { className: 'seg' }, SCOPES.map(([id, label, tip]) => el('button', {
+      diff.scope !== 'branch' && el('div', { className: 'seg' }, SCOPES.filter(([id]) => id !== 'turn' || diff.turn_available || scope === 'turn').map(([id, label, tip]) => el('button', {
         textContent: label, title: tip, ariaPressed: String(diff.scope === id),
         onclick: () => { scopes.set(s.key, id); render(); },
       }))),
       scope === 'since' && diff.scope !== 'since' && el('span', { className: 'note', textContent: t('No snapshot from when it started, showing the whole workspace.') }),
+      scope === 'turn' && diff.scope !== 'turn' && el('span', { className: 'note', textContent: t('No snapshot from when its latest turn began, showing the whole workspace.') }),
       files.length > 0 && el('span', { className: 'note', textContent: t('{done} of {n} files reviewed', { done, n: files.length }) })),
+    pendingReview(s, files),
     !files.length && el('p', { className: 'note', textContent: t('No changes.') }),
     files.map((f) => el('details', { className: 'file', open: !f.viewed && files.length <= 12 },
       el('summary', {},
         el('input', { type: 'checkbox', checked: f.viewed, title: t('Mark as reviewed'), onclick: (e) => { e.stopPropagation(); mark(f, e.target.checked); } }),
         el('code', { textContent: f.path }),
         f.changed_since_viewed && el('span', { className: 'check bad', textContent: t('changed since you reviewed it') }),
-        s.reply && el('button', { className: 'mini', textContent: t('Comment'), title: t('Start a reply about this file'), onclick: (e) => {
+        el('button', { className: 'mini', textContent: t('Comment'), title: t('Comment on this file as a whole'), onclick: (e) => {
           e.preventDefault();
-          drafts.set(s.key, `${drafts.get(s.key) ? drafts.get(s.key) + '\n' : ''}${f.path}: `);
-          render();
-          setTimeout(() => $('#reply')?.focus(), 30);
+          openComposer({ key: s.key, path: f.path, side: null, line: null, quote: null });
         } })),
-      blocks.has(f.path) ? diffView(blocks.get(f.path)) : el('p', { className: 'note', textContent: t('(binary or too large to show)') }))),
+      fileComments(s, f.path),
+      blocks.has(f.path) ? commentableDiff(s, f.path, blocks.get(f.path)) : el('p', { className: 'note', textContent: t('(binary or too large to show)') }))),
     diff.truncated && el('p', { className: 'note', textContent: t('The diff was too long and is cut off.') }));
+}
+
+// --- inline review comments ------------------------------------------------
+// Comments are drafted against lines of the diff, collected as a pending
+// review, and sent as one reply. The pending review is this viewer's draft
+// (like unsent reply text), kept in localStorage so it survives re-renders
+// and reloads; once sent, the reply itself is in the session's event log.
+const reviews = new Map(); // key -> pending comments [{ id, path, side, line, quote, body, ts }]
+let commenting = null; // the comment being written: { key, path, side, line, quote, id?, body }
+let reviewEpoch = 0; // bumped on every change above, so the workbench repaints
+const pendingOf = (key) => reviews.get(key) || reviews.set(key, loadPending(prefs, key)).get(key);
+const reviewChanged = () => { reviewEpoch += 1; render(); };
+const setPending = (key, list) => { reviews.set(key, list); savePending(prefs, key, list); reviewChanged(); };
+const newId = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+function openComposer(c) {
+  commenting = { body: '', ...c };
+  reviewChanged();
+  setTimeout(() => $('#line-comment')?.focus(), 30);
+}
+const sameSpot = (c, key, path, side, line) => !!c && !c.id && c.key === key && c.path === path && c.line === line && (line == null || c.side === side);
+
+function composer(s) {
+  const c = commenting;
+  const close = () => { commenting = null; reviewChanged(); };
+  const save = () => {
+    const body = (c.body || '').trim();
+    const list = pendingOf(s.key).filter((x) => x.id !== c.id);
+    if (body) list.push({ id: c.id || newId(), path: c.path, side: c.side, line: c.line, quote: c.quote, body, ts: Date.now() });
+    commenting = null;
+    setPending(s.key, list);
+  };
+  return el('span', { className: 'lc editing' },
+    el('textarea', {
+      id: 'line-comment', rows: 3, value: c.body || '',
+      placeholder: c.line == null ? t('What should it change in this file?') : t('What should it change here?'),
+      oninput: (e) => { c.body = e.target.value; },
+      onkeydown: (e) => {
+        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save(); }
+        if (e.key === 'Escape') { e.preventDefault(); close(); }
+      },
+    }),
+    el('span', { className: 'actions' },
+      el('button', { className: 'primary mini', textContent: c.id ? t('Save comment') : t('Add to review'), onclick: save }),
+      el('button', { className: 'mini', textContent: t('Cancel'), onclick: close }),
+      el('span', { className: 'note', textContent: t('Ctrl/⌘ + Enter to add, Esc to cancel') })));
+}
+
+function commentNote(s, c, outdated) {
+  if (commenting?.id === c.id) return composer(s);
+  return el('span', { className: `lc${outdated ? ' outdated' : ''}` },
+    outdated && el('span', { className: 'note', textContent: t('Line {line} has changed since you commented on it:', { line: c.line }) }),
+    outdated && el('code', { textContent: c.quote }),
+    el('span', { className: 'lc-body', textContent: c.body }),
+    el('span', { className: 'actions' },
+      el('button', { className: 'mini', textContent: t('Edit'), onclick: () => openComposer({ ...c, key: s.key }) }),
+      el('button', { className: 'mini', textContent: t('Remove'), onclick: () => setPending(s.key, pendingOf(s.key).filter((x) => x.id !== c.id)) })));
+}
+
+function fileComments(s, path) {
+  const mine = pendingOf(s.key).filter((c) => c.path === path && c.line == null);
+  const adding = sameSpot(commenting, s.key, path, null, null);
+  if (!mine.length && !adding) return null;
+  return el('div', { className: 'file-comments' }, mine.map((c) => commentNote(s, c, false)), adding && composer(s));
+}
+
+// One file's diff with its line numbers; each number starts a comment on
+// that line, and pending comments sit under the line they are about.
+function commentableDiff(s, path, text) {
+  const lines = numberLines(text);
+  const at = new Map(); // 'side:line' -> comments
+  const lost = [];
+  for (const c of pendingOf(s.key)) {
+    if (c.path !== path || c.line == null) continue;
+    const where = reanchor(c, lines);
+    if (where.outdated) { lost.push(c); continue; }
+    const k = `${c.side}:${where.line}`;
+    at.set(k, [...(at.get(k) || []), c]);
+  }
+  const cls = { add: 'add', del: 'del', hunk: 'hunk', file: 'file' };
+  return el('pre', { className: 'diff numbered' }, lines.flatMap((l) => {
+    const a = anchorOf(l);
+    if (!a) return [el('span', { className: cls[l.kind] || '', textContent: l.text || ' ' })];
+    const row = el('span', { className: cls[l.kind] || '' },
+      el('button', {
+        className: 'ln', textContent: String(a.line), title: t('Comment on this line'),
+        ariaLabel: a.side === 'old' ? t('Comment on removed line {n}', { n: a.line }) : t('Comment on line {n}', { n: a.line }),
+        onclick: () => openComposer({ key: s.key, path, side: a.side, line: a.line, quote: quoteOf(l) }),
+      }),
+      l.text || ' ');
+    const notes = (at.get(`${a.side}:${a.line}`) || []).map((c) => commentNote(s, c, false));
+    return [row, ...notes, ...(sameSpot(commenting, s.key, path, a.side, a.line) ? [composer(s)] : [])];
+  }), lost.map((c) => commentNote(s, c, true)));
+}
+
+const spot = (c) => (c.line == null ? c.path : c.side === 'old' ? t('{path}, removed line {line}', { path: c.path, line: c.line }) : `${c.path}:${c.line}`);
+
+// The pending review: every comment not yet sent, including ones on files
+// this view of the diff does not show, and the one button that sends them.
+function pendingReview(s, files) {
+  const list = pendingOf(s.key);
+  if (!list.length) return null;
+  const shown = new Set(files.map((f) => f.path));
+  const sorted = [...list].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : (a.line ?? -1) - (b.line ?? -1)));
+  return el('div', { className: 'pending' },
+    el('div', { className: 'actions' },
+      el('b', { textContent: t('Pending review: {n} comment(s)', { n: list.length }) }),
+      el('button', { className: 'primary', textContent: t('Send review'), disabled: !s.reply, onclick: () => sendReview(s) }),
+      el('button', { textContent: t('Discard all'), onclick: () => { if (confirm(t('Discard all {n} pending comments?', { n: list.length }))) { commenting = null; setPending(s.key, []); } } })),
+    el('p', { className: s.reply ? 'note' : 'warn', textContent: s.reply
+      ? t('Sent as one reply that names each file and line. Anything in the reply box below goes with it.')
+      : t('It cannot take a reply right now (see Reply below). Your comments stay here until it can.') }),
+    el('ul', {}, sorted.map((c) => el('li', {},
+      el('code', { textContent: spot(c) }),
+      el('span', { textContent: ` ${c.body.length > 120 ? `${c.body.slice(0, 119)}…` : c.body}` }),
+      !shown.has(c.path) && el('span', { className: 'note', textContent: t(' (not in this view of the diff)') }),
+      el('button', { className: 'mini', textContent: '✕', title: t('Remove'), ariaLabel: t('Remove'), onclick: () => setPending(s.key, pendingOf(s.key).filter((x) => x.id !== c.id)) })))));
+}
+
+async function sendReview(s) {
+  const text = formatReview(pendingOf(s.key), { note: drafts.get(s.key) || '', t });
+  if (!text) return;
+  try {
+    await call(`/api/sessions/${encodeURIComponent(s.key)}/message`, { text, command_id: newId() });
+    // Cleared only once it has gone: a failed send keeps every comment.
+    commenting = null;
+    drafts.delete(s.key);
+    setPending(s.key, []);
+    advance(s.key);
+  } catch (err) {
+    say(s.key, err.message);
+  }
 }
 
 function diffView(diff) {
@@ -944,7 +1079,7 @@ function replyBox(s) {
   });
   return el('div', { className: 'reply' }, area,
     el('div', { className: 'actions' },
-      el('button', { className: 'primary', textContent: t('Send'), onclick: () => send(s) }),
+      el('button', { className: 'primary', textContent: pendingOf(s.key).length ? t('Send with {n} review comment(s)', { n: pendingOf(s.key).length }) : t('Send'), onclick: () => send(s) }),
       el('span', { className: 'note', textContent: (s.reply === 'tmux' ? t('Goes straight into its tmux window.')
         : s.reply === 'hook' ? t('It is mid-turn: this is handed to it when the turn ends, and it carries on from there.')
         : s.reply === 'cloud' ? t('Sent to the cloud session through the Claude Code CLI on this machine.')
@@ -1217,7 +1352,9 @@ function renderBench() {
 // The default cut of the diff: everything since the session began, unless it
 // shares its directory with another live session, where that would mix them.
 const sharesDir = (s) => snap.sessions.some((o) => o.key !== s.key && o.cwd === s.cwd && o.host === s.host && o.state !== 'ended');
-const scopeOf = (s) => scopes.get(s.key) || (sharesDir(s) && s.files_count ? 'session' : 'since');
+// A session waiting for review opens on what its latest turn changed, when
+// there is a snapshot from the start of that turn.
+const scopeOf = (s) => scopes.get(s.key) || (sharesDir(s) && s.files_count ? 'session' : s.state === 'review' && s.turn_diff ? 'turn' : 'since');
 const openedAt = new Map(); // key -> the seen mark when the session was opened, for "since you last looked"
 
 async function loadExtra(s) {
@@ -1320,7 +1457,7 @@ function paint() {
   const s = byKey(selected);
   // The workbench is rebuilt only when what it shows has changed.
   const more = extra.get(selected) || {};
-  const benchSig = JSON.stringify([s, reviewTick, more.diff?.files, more.full?.brief, more.full?.conflicts, more.full?.commits?.length, s && siblings(s).map((m) => [m.key, m.state, m.since, m.files_count, m.pr]), more.sig, !!more.diff, !!more.events, !!more.full, notice, scopes.get(selected), snap.sessions.length > 0]);
+  const benchSig = JSON.stringify([s, reviewTick, more.diff?.files, more.full?.brief, more.full?.conflicts, more.full?.commits?.length, s && siblings(s).map((m) => [m.key, m.state, m.since, m.files_count, m.pr]), more.sig, !!more.diff, !!more.events, !!more.full, notice, scopes.get(selected), snap.sessions.length > 0, reviewEpoch]);
   if (benchSig !== paint.bench) { paint.bench = benchSig; renderBench(); }
   if (s) loadExtra(s);
   noteReading();

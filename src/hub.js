@@ -9,7 +9,7 @@ import { basename, extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.js';
 import { fromHook } from './adapters/hooks.js';
-import { attentionQueue, prAlertKey } from './reduce.js';
+import { attentionQueue, prAlertKey, turnBase } from './reduce.js';
 import { liveAgents, orphanReason, livenessOf } from './reconcile.js';
 import { scanHistory, usageFor } from './transcripts.js';
 import { createGitHub } from './github.js';
@@ -219,8 +219,8 @@ export function createHub({
   // the one session that is open. test/more.test.js holds this to a budget.
   const short = (t) => (typeof t === 'string' && t.length > ROW_TEXT ? `${t.slice(0, ROW_TEXT - 1)}…` : t);
   const view = (s) => {
-    const { files, transcript, auto_allow, acked, start_head, pr_alert, repo_id, viewed, baseline, first_prompt, commits, ...row } = full(s);
-    return { ...row, last_prompt: short(row.last_prompt), last_message: short(row.last_message), files_count: files.length };
+    const { files, transcript, auto_allow, acked, start_head, pr_alert, repo_id, viewed, baseline, first_prompt, commits, turn_trees, ...row } = full(s);
+    return { ...row, last_prompt: short(row.last_prompt), last_message: short(row.last_message), files_count: files.length, turn_diff: !!turnBase(s) };
   };
   // Task membership depends on every session, so it is recomputed as a whole
   // and the sessions whose task changed are re-sent.
@@ -522,6 +522,27 @@ export function createHub({
     if (files.length) emit(store.get(s.key), 'files.attributed', { files, via: 'shell' });
   }
 
+  // Turn snapshots: the working tree when a prompt is submitted and when the
+  // turn ends, taken the same way as the shared-folder ones above, so review
+  // can show only what the latest turn changed. Untracked files are not in a
+  // `git stash create` commit, so their content hashes are noted beside it.
+  async function snapshotTree(cwd) {
+    const state = await treeState(cwd);
+    if (!state.tree) return null;
+    const list = [...state.untracked].slice(0, 200);
+    const hashes = list.length ? ((await git(cwd, ['hash-object', '--', ...list])) || '').split('\n') : [];
+    return { tree: state.tree, untracked: Object.fromEntries(list.map((p, i) => [p, (hashes[i] || '').slice(0, 12)])) };
+  }
+  // At a prompt the hook's answer waits for this (the agent has not started
+  // yet); a snapshot that takes too long would be taken mid-turn, so it is
+  // dropped and the previous turn's end snapshot stands in.
+  async function snapTurn(s, at, turn, { wait = 0 } = {}) {
+    if (!isLocal(s) || !s.cwd || !existsSync(s.cwd)) return;
+    const taking = snapshotTree(s.cwd).catch(() => null);
+    const snap = wait ? await Promise.race([taking, new Promise((r) => setTimeout(() => r(null), wait))]) : await taking;
+    if (snap) emit(store.get(s.key), 'tree.snapshot', { at, turn, ...snap });
+  }
+
   function ingest(events) {
     let last = null;
     for (const ev of events) {
@@ -685,7 +706,9 @@ export function createHub({
   // scope 'session' narrows everything to the files this session's edit
   // tools touched. Changes it made through shell commands are not attributed,
   // so the whole-tree view stays one click away.
-  // Three ways to cut the diff:
+  // Four ways to cut the diff:
+  //   turn     what changed in the working tree during the latest turn: the
+  //            tree now against the snapshot taken when that turn began
   //   since    everything that changed in the working tree since the session
   //            was first seen, whoever or whatever changed it (shell commands
   //            included). Exact when the session has the directory to itself.
@@ -694,8 +717,11 @@ export function createHub({
   async function workingTree(s, scope = 'all') {
     if (!isLocal(s) && s.cloud_id) return branchReview(s);
     if (!isLocal(s) || !s.cwd || !existsSync(s.cwd)) return { available: false };
-    const sinceOk = scope === 'since' && !!s.baseline && (await run('git', ['-C', s.cwd, 'cat-file', '-e', `${s.baseline}^{commit}`])) != null;
-    const base = sinceOk ? s.baseline : 'HEAD';
+    const exists = async (ref) => (await run('git', ['-C', s.cwd, 'cat-file', '-e', `${ref}^{commit}`])) != null;
+    const sinceOk = scope === 'since' && !!s.baseline && (await exists(s.baseline));
+    const turn = scope === 'turn' ? turnBase(s) : null;
+    const turnOk = !!turn && (await exists(turn.tree));
+    const base = turnOk ? turn.tree : sinceOk ? s.baseline : 'HEAD';
     const own = scope === 'session' && s.files.length ? ['--', ...s.files] : [];
     const [status, stat, tracked] = await Promise.all([
       git(s.cwd, ['status', '--porcelain', '-uall', ...own]),
@@ -704,7 +730,15 @@ export function createHub({
     ]);
     if (status == null && tracked == null) return { available: false };
     // New files are not in `git diff HEAD`; show them as additions too.
-    const fresh = (status || '').split('\n').filter((l) => l.startsWith('?? ')).map((l) => l.slice(3)).slice(0, 30);
+    let fresh = (status || '').split('\n').filter((l) => l.startsWith('?? ')).map((l) => l.slice(3));
+    if (turnOk) {
+      // Leave out untracked files that were already there, unchanged, when the turn began.
+      const known = fresh.filter((f) => turn.untracked[f]);
+      const now = known.length ? ((await git(s.cwd, ['hash-object', '--', ...known])) || '').split('\n') : [];
+      const same = new Set(known.filter((f, i) => now[i] && now[i].startsWith(turn.untracked[f])));
+      fresh = fresh.filter((f) => !same.has(f));
+    }
+    fresh = fresh.slice(0, 30);
     const added = await Promise.all(
       fresh.map((f) => run('git', ['-C', s.cwd, 'diff', '--no-index', '--', '/dev/null', f], { okCodes: [1] })),
     );
@@ -721,8 +755,10 @@ export function createHub({
     });
     return {
       available: true,
-      scope: sinceOk ? 'since' : own.length ? 'session' : 'all',
+      scope: turnOk ? 'turn' : sinceOk ? 'since' : own.length ? 'session' : 'all',
       baseline: !!s.baseline,
+      turn_available: !!turnBase(s),
+      ...(turnOk ? { turn: s.turns, turn_since: turn.ts } : {}),
       files,
       attributed: s.files.length,
       status: status || '',
@@ -1146,6 +1182,10 @@ export function createHub({
         return holdPermission(req, res, events[0], payload.tool_input);
       }
       const s = ingest(events);
+      // Snapshot the working tree at both edges of a turn (see snapTurn). The
+      // end is numbered now, before a queued reply below starts the next turn.
+      if (s && events.some((e) => e.type === 'turn.completed' || e.type === 'turn.failed')) snapTurn(s, 'end', s.turns).catch(() => {});
+      if (s && events.some((e) => e.type === 'prompt.submitted')) await snapTurn(s, 'start', s.turns, { wait: 1500 }).catch(() => {});
       // Hooks are a two-way street. The answer to one can tell the agent to
       // stop, or, when its turn has just ended, hand it what the human
       // queued so that it carries on. (Claude Code; verified on 2.1.330.)

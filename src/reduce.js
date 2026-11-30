@@ -2,6 +2,10 @@
 // Everything the UI shows is derived from the event log through this function,
 // so the projection can be rebuilt at any time (`session-board rebuild`).
 
+// The working tree as it was when the latest turn began: the snapshot taken
+// at its prompt, or else the one taken when the turn before it ended.
+export const turnBase = (s) => s.turn_trees?.[s.turns]?.start || s.turn_trees?.[s.turns - 1]?.end || null;
+
 export const STATES = ['working', 'needs_input', 'review', 'idle', 'failed', 'unknown', 'ended'];
 
 // Events that mean "the human has seen / handled the pending request".
@@ -67,6 +71,7 @@ function blank(ev) {
     title_manual: false, // the human named it; do not rename it for them
     compactions: 0, // times the agent's context was compacted
     baseline: null, // commit-ish of the working tree when the session was first seen
+    turn_trees: {}, // turn number -> { start, end }: working-tree snapshots { tree, untracked, ts } around the last two turns
     checks: [], // recent test / lint / type / build runs: { kind, cmd, ok, ts }
     last_edit_ts: 0, // last time an edit tool ran, to tell "tests passed" from "tests passed, then more edits"
     viewed: {}, // file -> content hash the human marked as reviewed
@@ -613,6 +618,18 @@ export function reduce(prev, ev) {
         s.title_manual = true;
       }
       break;
+
+    case 'tree.snapshot': {
+      // Taken when a prompt is submitted ('start') and when a turn ends
+      // ('end'). Only the latest turn and the one before it are kept: the
+      // previous turn's end stands in for a start that could not be taken.
+      if (!d.tree || !Number.isInteger(d.turn)) break;
+      const keep = {};
+      for (const [n, v] of Object.entries(s.turn_trees || {})) if (Number(n) >= d.turn - 1) keep[n] = v;
+      keep[d.turn] = { ...keep[d.turn], [d.at === 'end' ? 'end' : 'start']: { tree: d.tree, untracked: d.untracked || {}, ts } };
+      s.turn_trees = keep;
+      break;
+    }
 
     case 'human.viewed':
       // hash null = "not reviewed after all"

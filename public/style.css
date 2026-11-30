@@ -109,6 +109,28 @@ pre.diff .add { background: var(--add); }
 pre.diff .del { background: var(--del); }
 pre.diff .hunk { color: var(--work); }
 pre.diff .file { font-weight: 700; margin-top: 6px; }
+/* inline review comments */
+pre.diff.numbered span:has(> .ln) { padding-left: 0; }
+pre.diff .ln { display: inline-block; width: 4.5ch; margin: 0 8px 0 0; padding: 0 4px 0 0; border: 0; border-radius: 0;
+  background: transparent; color: var(--muted); font: inherit; text-align: right; cursor: pointer; user-select: none; }
+pre.diff .ln:hover, pre.diff .ln:focus-visible { color: var(--accent); background: var(--panel); outline: none; }
+pre.diff .lc, .file-comments .lc { display: block; margin: 4px 10px 6px calc(4.5ch + 8px); padding: 6px 10px; white-space: normal;
+  font: 13px/1.45 system-ui, sans-serif; background: var(--card); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 6px; }
+pre.diff .lc span, .file-comments .lc span { display: inline; padding: 0; white-space: normal; }
+pre.diff .lc .lc-body, .file-comments .lc .lc-body { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+pre.diff .lc .actions, .file-comments .lc .actions { display: flex; margin-top: 4px; }
+.lc .actions button.mini { margin-left: 0; }
+.lc.outdated { border-left-color: var(--muted); }
+.lc.outdated code { display: block; margin: 2px 0 4px; white-space: pre-wrap; color: var(--muted); }
+.lc textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; color: var(--ink); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; resize: vertical; }
+.lc textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.file-comments .lc { margin-left: 0; }
+.review .pending { margin-top: 10px; padding: 8px 12px; border: 1px solid var(--accent); border-radius: 8px; background: var(--bg); }
+.review .pending .actions { margin-top: 0; }
+.review .pending p { margin: 6px 0; }
+.review .pending ul { list-style: none; margin: 0; padding: 0; font-size: 12px; }
+.review .pending li { padding: 2px 0; overflow-wrap: anywhere; }
 details { margin-top: 6px; }
 summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .timeline { list-style: none; margin: 6px 0 0; padding: 0; font-size: 12px; }
