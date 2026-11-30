@@ -594,7 +594,13 @@ export function createHub({
     if (!isLocal(s) || !s.cwd || !existsSync(s.cwd)) return;
     const taking = snapshotTree(s.cwd).catch(() => null);
     const snap = wait ? await Promise.race([taking, new Promise((r) => setTimeout(() => r(null), wait))]) : await taking;
-    if (snap) emit(store.get(s.key), 'tree.snapshot', { at, turn, ...snap });
+    if (!snap) return;
+    emit(store.get(s.key), 'tree.snapshot', { at, turn, ...snap });
+    // The first prompt's snapshot is taken before the agent may act, so it is
+    // also the best "since it started" baseline; the one taken when the session
+    // is first looked at runs after the hook has answered and can already
+    // contain the agent's first edits. The reducer keeps whichever came first.
+    if (at === 'start' && !store.get(s.key)?.baseline) emit(store.get(s.key), 'meta.updated', { baseline: snap.tree });
   }
 
   function ingest(events) {
