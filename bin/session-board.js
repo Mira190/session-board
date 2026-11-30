@@ -65,7 +65,8 @@ Options: --port 4590  --bind 127.0.0.1  --db <file>  --url <hub url>
 Env:     SESSION_BOARD_TOKEN  require this bearer token on every request
          SESSION_BOARD_NTFY   push to this ntfy topic URL when a session needs you and you are away
          SESSION_BOARD_WEBHOOK  ...or POST JSON here; SESSION_BOARD_NOTIFY_DETAIL=1 includes the command text
-         SESSION_BOARD_HOME   where the database and endpoint file live`;
+         SESSION_BOARD_HOME   where the database, endpoint file and config.json live
+         Notification settings can also be changed in the board (Settings); a variable that is set wins.`;
 
 async function endpoint() {
   const { readEndpoint } = await import('../src/endpoint.js');
@@ -182,7 +183,12 @@ async function main() {
         return snap;
       } };
     }
-    const hub = createHub({ dbPath: db, token, localHost: opt.host, boardUrl, ignoreCwds: [triageDir(home())], cloudGit, codexApp });
+    const { createSettings } = await import('../src/settings.js');
+    const settings = createSettings({ file: join(home(), 'config.json') });
+    // Commands the board offers to copy use the same way of running this CLI.
+    const self = process.argv[1] || '';
+    const cli = /[\\/]_npx[\\/]/.test(self) ? 'npx session-board' : /[\\/]node_modules[\\/]|[\\/]session-board(\.cmd)?$/.test(self) ? 'session-board' : `node ${JSON.stringify(self)}`;
+    const hub = createHub({ dbPath: db, token, localHost: opt.host, boardUrl, hubUrl: url, settings, cli, ignoreCwds: [triageDir(home())], cloudGit, codexApp });
     await hub.listen(Number(opt.port), opt.bind);
     // A clean stop hands held requests back and saves a snapshot of the state,
     // so the next start replays only what came after it.
@@ -199,7 +205,10 @@ async function main() {
       await hub.listenDropBox(Number(opt['drop-port']), opt['drop-bind'], dropToken);
       console.log(`drop box on ${opt['drop-bind']}:${opt['drop-port']}: accepts event deliveries only; nothing can be read or decided through it`);
     }
-    if (process.env.SESSION_BOARD_NTFY || process.env.SESSION_BOARD_WEBHOOK) console.log('phone notifications: on (sent when no board page is in view)');
+    const pushEnv = settings.env();
+    if (pushEnv.SESSION_BOARD_NTFY || pushEnv.SESSION_BOARD_WEBHOOK) console.log('phone notifications: on (sent when no board page is in view)');
+    // A board with nothing on it yet: bring in the last week of history.
+    hub.importIfEmpty({ days: 7 }).then((r) => r && console.log(`first run: imported ${r.imported} past session(s) from the last 7 days`)).catch(() => {});
     // Claude Code's HTTP hooks carry the hub address; follow the hub if it moved.
     // Keep installed hooks current: follow the hub if it moved, and add events
     // that a newer version of session-board listens for.
@@ -303,8 +312,10 @@ async function main() {
 
   if (cmd === 'doctor') {
     const { doctor } = await import('../src/doctor.js');
+    const { createSettings } = await import('../src/settings.js');
     const { url, token } = await endpoint();
-    const { failed } = await doctor({ url, token, pushTest: opt['push-test'] });
+    // The same push settings the hub uses: the environment, then config.json.
+    const { failed } = await doctor({ url, token, env: createSettings().env(), pushTest: opt['push-test'] });
     process.exit(failed ? 1 : 0);
   }
 

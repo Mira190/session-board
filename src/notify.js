@@ -19,6 +19,11 @@
 // just acted in its own terminal (typed a prompt, answered a request there)
 // is held back until that has been quiet for a while: they are probably still
 // sitting in front of it.
+//
+// Every one of these can also be set from the board's Settings dialog (saved in
+// ~/.session-board/config.json, see settings.js); a variable that is set wins.
+// `env` may be a function returning the current values, so a change made there
+// applies to the next notification without a restart.
 const KIND = {
   en: {
     permission: ['Needs permission', 'high'],
@@ -41,6 +46,7 @@ const WAITING = { en: (n) => `${n} sessions are waiting for you`, zh: (n) => `${
 const SEP = { en: ': ', zh: '：' };
 import { serverLang } from './lang.js';
 
+const DEFAULT_ON = 'permission,question,failed,unknown,pr';
 const BURST = 5; // more than this many at once becomes one summary
 const MERGE_MS = 250; // items this close to due are sent along with ones that are due
 const TERMINAL_MS = 120_000; // how long acting in a session's own terminal counts as being there
@@ -70,15 +76,21 @@ export const attentionKind = (s) => {
 // `current(key)` returns the session as it is now, for the check before
 // sending; without it the last session seen by consider() is used.
 export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = '', isPresent = () => false, held = () => false, current = null, delayMs = null, terminalMs = TERMINAL_MS, clock = () => new Date() } = {}) {
-  const ntfy = env.SESSION_BOARD_NTFY || null;
-  const webhook = env.SESSION_BOARD_WEBHOOK || null;
-  if (!ntfy && !webhook) return { enabled: false, consider() {} };
-  const lang = serverLang(env);
-  const sep = SEP[lang];
-  const detail = env.SESSION_BOARD_NOTIFY_DETAIL === '1';
-  const kinds = new Set((env.SESSION_BOARD_NOTIFY_ON || 'permission,question,failed,unknown,pr').split(',').map((k) => k.trim()));
-  const delay = delayMs ?? seconds(env.SESSION_BOARD_NOTIFY_DELAY, 4000);
-  const permissionDelay = delayMs ?? seconds(env.SESSION_BOARD_NOTIFY_DELAY_PERMISSION, 10_000);
+  const cfg = typeof env === 'function' ? env : () => env;
+  // Read on use, so settings changed while the hub runs take effect.
+  const opts = () => {
+    const e = cfg();
+    return {
+      ntfy: e.SESSION_BOARD_NTFY || null,
+      webhook: e.SESSION_BOARD_WEBHOOK || null,
+      lang: serverLang(e),
+      detail: e.SESSION_BOARD_NOTIFY_DETAIL === '1',
+      kinds: new Set((e.SESSION_BOARD_NOTIFY_ON || DEFAULT_ON).split(',').map((k) => k.trim())),
+      delay: delayMs ?? seconds(e.SESSION_BOARD_NOTIFY_DELAY, 4000),
+      permissionDelay: delayMs ?? seconds(e.SESSION_BOARD_NOTIFY_DELAY_PERMISSION, 10_000),
+      quiet: e.SESSION_BOARD_QUIET,
+    };
+  };
   const told = new Map(); // key -> signature already pushed
   const latest = new Map(); // key -> last session seen, for batched keys
   let batch = [];
@@ -86,7 +98,7 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
   const nowMs = () => clock().getTime();
   const sigOf = (kind, s) => `${kind}:${s.since}`;
   // Not before its delay, nor while the human was just active in that session's terminal.
-  const dueOf = (i, s) => Math.max(i.queued + (i.kind === 'permission' ? permissionDelay : delay), (s?.terminal_ts || 0) + terminalMs);
+  const dueOf = (i, s, o = opts()) => Math.max(i.queued + (i.kind === 'permission' ? o.permissionDelay : o.delay), (s?.terminal_ts || 0) + terminalMs);
   // Is this exactly the thing that was queued, still open?
   const stillOpen = (i, s) => {
     const kind = s && attentionKind(s);
@@ -98,12 +110,13 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
     clearTimeout(timer);
     timer = null;
     if (!batch.length) return;
-    const due = Math.min(...batch.map((i) => dueOf(i, sessionOf(i.key))));
+    const o = opts();
+    const due = Math.min(...batch.map((i) => dueOf(i, sessionOf(i.key), o)));
     timer = setTimeout(flush, Math.max(0, due - nowMs()));
     timer.unref?.();
   }
 
-  const post = (title, body, priority, click) => Promise.all([
+  const post = ({ ntfy, webhook }, title, body, priority, click) => Promise.all([
     ntfy && fetcher(ntfy, {
       method: 'POST',
       headers: { Title: encodeURIComponent(title), Priority: priority, ...(click ? { Click: click } : {}), 'X-Title-Encoding': 'url' },
@@ -120,8 +133,10 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
     clearTimeout(timer);
     timer = null;
     const t = nowMs();
+    const o = opts();
+    const { lang } = o;
     const open = batch.filter((i) => stillOpen(i, sessionOf(i.key))); // the rest were handled, resumed, snoozed or archived meanwhile
-    const ready = open.filter((i) => dueOf(i, sessionOf(i.key)) <= t + MERGE_MS);
+    const ready = open.filter((i) => dueOf(i, sessionOf(i.key), o) <= t + MERGE_MS);
     // Once something goes out, other news merges into it rather than following
     // seconds later. Not permission requests (their longer wait is the point),
     // and not sessions whose terminal the human was just using.
@@ -130,12 +145,13 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
     for (const k of latest.keys()) if (!batch.some((i) => i.key === k)) latest.delete(k);
     schedule();
     if (!ready.length || isPresent()) return; // they came back and can see it
-    if (inQuietHours(env.SESSION_BOARD_QUIET, clock())) return; // nothing is pushed during quiet hours; it is all on the board
+    if (!o.ntfy && !o.webhook) return; // switched off meanwhile
+    if (inQuietHours(o.quiet, clock())) return; // nothing is pushed during quiet hours; it is all on the board
     if (ready.length > BURST) {
       const high = ready.some((i) => i.priority === 'high');
-      return post(WAITING[lang](ready.length), ready.slice(0, 8).map((i) => `${i.label}${sep}${i.title}`).join('\n'), high ? 'high' : 'default', boardUrl || undefined);
+      return post(o, WAITING[lang](ready.length), ready.slice(0, 8).map((i) => `${i.label}${SEP[lang]}${i.title}`).join('\n'), high ? 'high' : 'default', boardUrl || undefined);
     }
-    for (const i of ready) post(`${i.label}${sep}${i.title}`, i.body, i.priority, boardUrl ? `${boardUrl}/#${encodeURIComponent(i.key)}` : undefined);
+    for (const i of ready) post(o, `${i.label}${SEP[lang]}${i.title}`, i.body, i.priority, boardUrl ? `${boardUrl}/#${encodeURIComponent(i.key)}` : undefined);
   }
 
   const forget = (key) => {
@@ -146,7 +162,10 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
   };
 
   return {
-    enabled: true,
+    get enabled() {
+      const o = opts();
+      return !!(o.ntfy || o.webhook);
+    },
     // Called with a session whenever it changes.
     consider(s) {
       const kind = attentionKind(s);
@@ -161,13 +180,14 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
       }
       told.set(s.key, sig);
       forget(s.key); // whatever was queued for it before is not what is open now
-      // Held: its account's usage limit is used up; the board shows it in one group until the reset.
-      if (!kinds.has(kind) || isPresent() || held(s)) return;
-      const [label, priority] = KIND[lang][kind] || KIND[lang].question;
+      const o = opts();
+      if ((!o.ntfy && !o.webhook) || !o.kinds.has(kind) || isPresent() || held(s)) return;
+      // (held: its account's usage limit is used up; the board shows it in one group until the reset)
+      const [label, priority] = KIND[o.lang][kind] || KIND[o.lang].question;
       const where = [s.repo, s.host].filter(Boolean).join(' · ');
       batch.push({
         key: s.key, kind, sig, wid: s.waiting?.id ?? null, queued: nowMs(), label, priority, title: s.title || s.session_id,
-        body: [where, detail ? s.waiting?.detail || s.error || s.last_message : null].filter(Boolean).join('\n') || where || label,
+        body: [where, o.detail ? s.waiting?.detail || s.error || s.last_message : null].filter(Boolean).join('\n') || where || label,
       });
       latest.set(s.key, s);
       // Wait a moment: it may resolve by itself, or more may arrive to merge.
@@ -175,4 +195,17 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
     },
     flush,
   };
+}
+
+// One test notification, sent only when the human asks for it (`doctor
+// --push-test`, or the button in Settings). Resolves to { ok, status }.
+export async function testPush(env, { fetcher = fetch, text = 'Test notification from session-board' } = {}) {
+  const ntfy = env.SESSION_BOARD_NTFY;
+  const target = ntfy || env.SESSION_BOARD_WEBHOOK;
+  if (!target) return { ok: false, status: 'not configured' };
+  const res = await fetcher(target, ntfy
+    ? { method: 'POST', headers: { Title: 'session-board' }, body: text, signal: AbortSignal.timeout(8000) }
+    : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'session-board', body: text }), signal: AbortSignal.timeout(8000) })
+    .catch((e) => ({ ok: false, status: e.message }));
+  return { ok: !!res.ok, status: res.status };
 }

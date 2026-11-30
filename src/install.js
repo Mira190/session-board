@@ -89,11 +89,22 @@ export function status(agent, path = configPath(agent)) {
   return { path, installed: ours.length > 0, url: http ? http.url.split('/ingest/')[0] : null, missing };
 }
 
+const statuslineOurs = (c) => typeof c?.command === 'string' && c.command.includes(MARK) && c.command.includes(' statusline');
+
+// Is the status line bridge in place? { installed, error? }
+export function statuslineStatus(path = configPath('claude')) {
+  try {
+    return { path, installed: statuslineOurs(load(path).statusLine) };
+  } catch {
+    return { path, installed: false, error: 'config is not valid JSON' };
+  }
+}
+
 // Opt-in: route Claude Code's status line through the bridge so the board can
 // show the usage-limit windows. The user's own status line keeps working.
 export function installStatusline({ path = configPath('claude'), remove = false, remember, forget, original } = {}) {
   const config = load(path);
-  const ours = (c) => typeof c?.command === 'string' && c.command.includes(MARK) && c.command.includes(' statusline');
+  const ours = statuslineOurs;
   const before = JSON.stringify(config);
   if (remove) {
     if (ours(config.statusLine)) {

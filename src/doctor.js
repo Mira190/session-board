@@ -1,18 +1,143 @@
 // `session-board doctor`: checks, on this machine, that each piece the board
 // relies on actually works, and says what to do about the ones that do not.
+//
+// The checks that only look (and change nothing) are also what the board's
+// Settings dialog shows, through GET /api/health. Each returns results shaped
+//   { id, section, status: 'ok' | 'note' | 'fail', text, vars?, note?, fix?, command?, action? }
+// where text / note / fix are English templates with {placeholders} filled
+// from vars (the page translates them), `command` is something the human can
+// copy and run, and `action` names a fix the page may offer as a button (the
+// hub does it only when that button is clicked). A new check is one more
+// function in LOCAL_CHECKS.
 import { execFile, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { status as hookStatus } from './install.js';
+import { status as hookStatus, statuslineStatus, configPath } from './install.js';
 import { liveAgents, livenessOf } from './reconcile.js';
 import { MIN_NODE, nodeTooOld } from './runtime.js';
+import { testPush } from './notify.js';
 
 const BIN = fileURLToPath(new URL('../bin/session-board.js', import.meta.url));
 // On Windows, npm installs CLIs as .cmd shims, which only start through a
 // shell. Every command doctor runs has fixed arguments, so that is safe here.
-const sh = (cmd, args) => new Promise((resolve) => execFile(cmd, args, { timeout: 8000, shell: process.platform === 'win32', windowsHide: true }, (err, out, errOut) => resolve({ ok: !err, out: `${out || ''}${errOut || ''}`.trim() })));
+export const sh = (cmd, args) => new Promise((resolve) => execFile(cmd, args, { timeout: 8000, shell: process.platform === 'win32', windowsHide: true }, (err, out, errOut) => resolve({ ok: !err, out: `${out || ''}${errOut || ''}`.trim() })));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export const fill = (template, vars) => (template && vars ? template.replace(/\{(\w+)\}/g, (m, k) => (vars[k] ?? m)) : template);
+const AGENT_NAME = { claude: 'Claude Code', codex: 'Codex' };
 
-export async function doctor({ url, token, env = process.env, log = console.log, pushTest = false, agents = liveAgents, platform = process.platform } = {}) {
+export const SECTIONS = {
+  runtime: 'Runtime',
+  liveness: 'Crashed-session detection',
+  hub: 'Hub',
+  agents: 'Agents',
+  tmux: 'Replying into live sessions',
+  github: 'Pull requests',
+  push: 'Phone notifications',
+  extras: 'Usage windows',
+};
+
+export function checkRuntime() {
+  return nodeTooOld()
+    ? { id: 'node', section: 'runtime', status: 'fail', text: 'Node {v} is too old', vars: { v: process.versions.node, min: MIN_NODE }, fix: 'install Node {min} or newer' }
+    : { id: 'node', section: 'runtime', status: 'ok', text: 'Node {v}', vars: { v: process.versions.node } };
+}
+
+// Hooks cannot report a crash, so the hub looks at the process list.
+export async function checkLiveness({ agents = liveAgents, platform = process.platform } = {}) {
+  const mode = livenessOf(await agents());
+  const base = { id: 'liveness', section: 'liveness' };
+  if (mode === 'full') return { ...base, status: 'ok', text: 'the hub can see agent processes and the folder each runs in' };
+  if (mode === 'process') return { ...base, status: 'note', text: 'the hub can see agent processes but not their folders', fix: platform === 'win32'
+    ? 'Windows does not expose that; a session is marked Lost only when no process of its agent is left on the machine'
+    : 'install lsof; until then a session is marked Lost only when no process of its agent is left on the machine' };
+  return { ...base, status: 'fail', text: 'the hub cannot list processes, so a crashed session stays shown as it was', fix: platform === 'win32'
+    ? 'it runs `powershell.exe Get-CimInstance Win32_Process`; check that PowerShell is on PATH and not blocked by policy'
+    : 'it runs `ps -eo pid=,args=`; install procps (Linux) or check PATH' };
+}
+
+// For each agent: on this machine at all, and are the board's hooks in place
+// and pointing at this hub. Installing them is offered as a button.
+export async function checkAgents({ url, run = sh, hooks = hookStatus } = {}) {
+  const out = [];
+  for (const agent of ['claude', 'codex']) {
+    const found = await run(agent, ['--version']);
+    const h = hooks(agent);
+    const base = { id: `hooks:${agent}`, section: 'agents', vars: { bin: agent, name: AGENT_NAME[agent], url, at: h.url, path: h.path } };
+    const install = { command: `session-board install ${agent}`, action: `hooks:${agent}` };
+    if (!found.ok && !h.installed) {
+      out.push({ ...base, status: 'note', found: false, text: '{bin} is not on PATH', fix: 'nothing to do unless you use {name} on this machine' });
+      continue;
+    }
+    base.vars.version = found.ok ? found.out.split('\n')[0] : '(not on PATH)';
+    if (!h.installed) out.push({ ...base, status: 'fail', found: true, text: '{bin} {version}: hooks not installed', fix: 'install them so its sessions show up here', ...install });
+    else if (url && h.url && h.url !== url) out.push({ ...base, status: 'fail', found: true, text: '{bin}: hooks point at {at}, the hub is at {url}', fix: 'restart the hub (it repairs this) or install again', ...install });
+    else if (h.missing?.length) out.push({ ...base, status: 'note', found: true, text: '{bin}: hooks are missing newer events ({events})', vars: { ...base.vars, events: h.missing.join(', ') }, fix: 'restart the hub (it adds them) or install again', ...install });
+    else out.push({ ...base, status: 'ok', found: true, text: '{bin} {version}: hooks installed', note: agent === 'codex' ? 'run /hooks inside Codex once to trust them' : '{path}' });
+  }
+  return out;
+}
+
+// Optional: the status line bridge, the only source of usage-limit windows.
+export function checkStatusline({ statusline = statuslineStatus, hasClaude = () => existsSync(dirname(configPath('claude'))) } = {}) {
+  if (!hasClaude()) return [];
+  const s = statusline();
+  const base = { id: 'statusline', section: 'extras', optional: true };
+  if (s.installed) return { ...base, status: 'ok', text: 'the status line reports usage-limit windows to the board' };
+  return { ...base, status: 'note', text: 'usage-limit windows are not reported', fix: 'optional, for subscribers: route Claude Code’s status line through the board (your own status line keeps showing)', command: 'session-board install claude --statusline', action: 'statusline' };
+}
+
+export async function checkTmux({ run = sh, env = process.env, platform = process.platform } = {}) {
+  const tmux = await run('tmux', ['-V']);
+  const base = { id: 'tmux', section: 'tmux', optional: true };
+  if (!tmux.ok && platform === 'win32') return { ...base, status: 'note', text: 'tmux does not run on native Windows', fix: 'a Claude Code session still takes a reply at the end of its turn through the hooks, and Codex through `codex queue`; to type into a live terminal, run the agents and the board inside WSL with tmux' };
+  if (!tmux.ok) return { ...base, status: 'note', text: 'tmux is not installed', fix: 'the board can only type into sessions that run inside tmux; without it you can still approve, answer and review' };
+  return { ...base, status: 'ok', text: '{v}', vars: { v: tmux.out }, note: env.TMUX ? 'this shell is inside tmux' : 'start agents inside tmux to be able to reply to them from the board' };
+}
+
+// `verify` asks GitHub whether a token works (doctor does; the board's panel
+// does not call out to GitHub just because Settings was opened).
+export async function checkGitHub({ run = sh, env = process.env, verify = true } = {}) {
+  const base = { id: 'github', section: 'github' };
+  if (env.SESSION_BOARD_GITHUB === 'off') return { ...base, status: 'note', text: 'GitHub lookups are switched off', fix: 'unset SESSION_BOARD_GITHUB to turn them on' };
+  const gh = await run('gh', ['auth', 'status']);
+  const token = env.GITHUB_TOKEN || env.GH_TOKEN;
+  if (gh.ok) return { ...base, status: 'ok', text: 'gh is logged in', note: 'private repositories work' };
+  if (token && !verify) return { ...base, status: 'ok', text: 'a GitHub token is set', note: 'used through the REST API; `session-board doctor` checks that GitHub accepts it' };
+  if (token) {
+    // A token that exists is not a token that works: ask GitHub.
+    const res = await fetch(`${env.GITHUB_API_URL || 'https://api.github.com'}/rate_limit`, {
+      headers: { authorization: `Bearer ${token}`, 'user-agent': 'session-board' }, signal: AbortSignal.timeout(8000),
+    }).catch((e) => ({ ok: false, status: e.message }));
+    if (res.ok) return { ...base, status: 'ok', text: 'the GitHub token works', note: 'used through the REST API' };
+    return { ...base, status: 'fail', text: 'the GitHub token was refused ({status})', vars: { status: res.status }, fix: 'it is expired, revoked, or GitHub is unreachable from here: log in with gh or set a valid GITHUB_TOKEN', command: 'gh auth login' };
+  }
+  return { ...base, status: 'note', text: 'no gh login and no GITHUB_TOKEN', fix: 'PR status will only work for public repositories, at a low rate limit', command: 'gh auth login' };
+}
+
+// Configured or not. Sending a test push is a separate, explicit step.
+export function checkPush({ env = process.env } = {}) {
+  const base = { id: 'push', section: 'push', optional: true };
+  if (!env.SESSION_BOARD_NTFY && !env.SESSION_BOARD_WEBHOOK) return { ...base, status: 'note', text: 'not configured', fix: 'set an ntfy topic or webhook in Settings (or SESSION_BOARD_NTFY=https://ntfy.sh/<topic>) for the hub to reach you when you are away' };
+  return { ...base, status: 'ok', text: 'configured', note: 'send a test notification to check it arrives' };
+}
+
+// The read-only checks, in display order. Each takes the shared context.
+export const LOCAL_CHECKS = [checkRuntime, checkLiveness, checkAgents, checkStatusline, checkTmux, checkGitHub, checkPush];
+
+export async function localChecks(ctx = {}, checks = LOCAL_CHECKS) {
+  const out = [];
+  for (const check of checks) {
+    try {
+      out.push(...[await check(ctx)].flat());
+    } catch (err) {
+      out.push({ id: check.name, section: 'runtime', status: 'note', text: 'a check could not run: {error}', vars: { error: err.message } });
+    }
+  }
+  return out;
+}
+
+export async function doctor({ url, token, env = process.env, log = console.log, pushTest = false, agents = liveAgents, platform = process.platform, run = sh } = {}) {
   const headers = { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
   const api = async (path, body) => {
     const res = await fetch(url + path, body === undefined ? { headers } : { method: 'POST', headers, body: JSON.stringify(body) });
@@ -22,23 +147,22 @@ export async function doctor({ url, token, env = process.env, log = console.log,
   const pass = (what, note = '') => log(`  ok    ${what}${note ? `  (${note})` : ''}`);
   const warn = (what, fix) => log(`  note  ${what}\n        -> ${fix}`);
   const fail = (what, fix) => { failed += 1; log(`  FAIL  ${what}\n        -> ${fix}`); };
+  let section = null;
+  const print = (r) => {
+    if (r.section !== section) log(SECTIONS[(section = r.section)]);
+    const v = r.vars;
+    const fix = [fill(r.fix, v), r.command && `run: ${r.command}`].filter(Boolean).join('; ');
+    if (r.status === 'ok') pass(fill(r.text, v), fill(r.note, v));
+    else if (r.status === 'note') warn(fill(r.text, v), fix);
+    else fail(fill(r.text, v), fix);
+  };
+  const ctx = { url, env, agents, platform, run };
 
-  log('Runtime');
-  if (!nodeTooOld()) pass(`Node ${process.versions.node}`);
-  else fail(`Node ${process.versions.node} is too old`, `install Node ${MIN_NODE} or newer`);
+  print(checkRuntime());
+  print(await checkLiveness(ctx));
 
-  // Hooks cannot report a crash, so the hub looks at the process list.
-  log('Crashed-session detection');
-  const mode = livenessOf(await agents());
-  if (mode === 'full') pass('the hub can see agent processes and the folder each runs in');
-  else if (mode === 'process') warn('the hub can see agent processes but not their folders', platform === 'win32'
-    ? 'Windows does not expose that; a session is marked Lost only when no process of its agent is left on the machine'
-    : 'install lsof; until then a session is marked Lost only when no process of its agent is left on the machine');
-  else fail('the hub cannot list processes, so a crashed session stays shown as it was', platform === 'win32'
-    ? 'it runs `powershell.exe Get-CimInstance Win32_Process`; check that PowerShell is on PATH and not blocked by policy'
-    : 'it runs `ps -eo pid=,args=`; install procps (Linux) or check PATH');
-
-  log('Hub');
+  log(SECTIONS.hub);
+  section = 'hub';
   const up = await api('/api/sessions').catch(() => null);
   if (!up?.ok) {
     fail(`not reachable at ${url}`, 'start it with: session-board up');
@@ -82,39 +206,12 @@ export async function doctor({ url, token, env = process.env, log = console.log,
     await api(`/api/sessions/${encodeURIComponent(key)}/archive`, {}).catch(() => {});
   }
 
-  log('Agents');
-  for (const [agent, bin] of [['claude', 'claude'], ['codex', 'codex']]) {
-    const found = await sh(bin, ['--version']);
-    const hooks = hookStatus(agent);
-    if (!found.ok) { warn(`${bin} is not on PATH`, `nothing to do unless you use ${agent === 'claude' ? 'Claude Code' : 'Codex'} on this machine`); continue; }
-    const version = found.out.split('\n')[0];
-    if (!hooks.installed) fail(`${bin} ${version}: hooks not installed`, `run: session-board install ${agent}`);
-    else if (hooks.url && hooks.url !== url) fail(`${bin}: hooks point at ${hooks.url}, the hub is at ${url}`, 'restart the hub (it repairs this) or run install again');
-    else pass(`${bin} ${version}: hooks installed`, agent === 'codex' ? 'run /hooks inside Codex once to trust them' : hooks.path);
-  }
-
-  log('Replying into live sessions');
-  const tmux = await sh('tmux', ['-V']);
-  if (!tmux.ok && platform === 'win32') warn('tmux does not run on native Windows', 'a Claude Code session still takes a reply at the end of its turn through the hooks, and Codex through `codex queue`; to type into a live terminal, run the agents and the board inside WSL with tmux');
-  else if (!tmux.ok) warn('tmux is not installed', 'the board can only type into sessions that run inside tmux; without it you can still approve, answer and review');
-  else pass(tmux.out, env.TMUX ? 'this shell is inside tmux' : 'start agents inside tmux to be able to reply to them from the board');
-
-  log('Pull requests');
-  if (env.SESSION_BOARD_GITHUB === 'off') warn('GitHub lookups are switched off', 'unset SESSION_BOARD_GITHUB to turn them on');
-  else {
-    const gh = await sh('gh', ['auth', 'status']);
-    const token = env.GITHUB_TOKEN || env.GH_TOKEN;
-    if (gh.ok) pass('gh is logged in', 'private repositories work');
-    else if (token) {
-      // A token that exists is not a token that works: ask GitHub.
-      const res = await fetch(`${env.GITHUB_API_URL || 'https://api.github.com'}/rate_limit`, {
-        headers: { authorization: `Bearer ${token}`, 'user-agent': 'session-board' }, signal: AbortSignal.timeout(8000),
-      }).catch((e) => ({ ok: false, status: e.message }));
-      if (res.ok) pass('the GitHub token works', 'used through the REST API');
-      else fail(`the GitHub token was refused (${res.status})`, 'it is expired, revoked, or GitHub is unreachable from here: run `gh auth login` or set a valid GITHUB_TOKEN');
-    } else warn('no gh login and no GITHUB_TOKEN', 'PR status will only work for public repositories, at a low rate limit: run `gh auth login`');
-    // In a repository: try the real lookup for the current branch.
-    const branch = await sh('git', ['rev-parse', '--abbrev-ref', 'HEAD']);
+  for (const r of await checkAgents(ctx)) print(r);
+  print(await checkTmux(ctx));
+  print(await checkGitHub(ctx));
+  // In a repository: try the real lookup for the current branch.
+  if (env.SESSION_BOARD_GITHUB !== 'off') {
+    const branch = await run('git', ['rev-parse', '--abbrev-ref', 'HEAD']);
     if (branch.ok && branch.out && branch.out !== 'HEAD') {
       const { createGitHub } = await import('./github.js');
       const pr = await createGitHub({ env }).findPr({ cwd: process.cwd(), branch: branch.out });
@@ -123,17 +220,17 @@ export async function doctor({ url, token, env = process.env, log = console.log,
     }
   }
 
-  log('Phone notifications');
-  if (!env.SESSION_BOARD_NTFY && !env.SESSION_BOARD_WEBHOOK) warn('not configured', 'set SESSION_BOARD_NTFY=https://ntfy.sh/<topic> for the hub to reach you when you are away');
-  else if (!pushTest) pass('configured', 'run doctor --push-test to send a test notification');
+  const push = checkPush(ctx);
+  if (push.status !== 'ok') print(push);
+  else if (!pushTest) print({ ...push, note: 'run doctor --push-test to send a test notification' });
   else {
-    const target = env.SESSION_BOARD_NTFY || env.SESSION_BOARD_WEBHOOK;
-    const res = await fetch(target, env.SESSION_BOARD_NTFY
-      ? { method: 'POST', headers: { Title: 'session-board' }, body: 'Test notification from session-board doctor' }
-      : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'session-board', body: 'Test notification from session-board doctor' }) }).catch((e) => ({ ok: false, status: e.message }));
+    log(SECTIONS.push);
+    section = 'push';
+    const res = await testPush(env, { text: 'Test notification from session-board doctor' });
     if (res.ok) pass('test notification sent', 'check your phone');
     else fail(`the push service answered ${res.status}`, 'check the URL and that this machine can reach it');
   }
+  for (const r of [checkStatusline()].flat()) print(r);
 
   log(failed ? `\n${failed} check(s) failed.` : '\nEverything that could be checked from here works.');
   return { failed };

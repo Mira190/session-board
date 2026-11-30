@@ -14,7 +14,11 @@ import { liveAgents, orphanReason, livenessOf } from './reconcile.js';
 import { scanHistory, usageFor } from './transcripts.js';
 import { createGitHub } from './github.js';
 import { ruleMatches, ruleProblem, stemOf } from './rules.js';
-import { createNotifier } from './notify.js';
+import { createNotifier, testPush } from './notify.js';
+import { createSettings } from './settings.js';
+import { localChecks } from './doctor.js';
+import { install as installHooks, installStatusline } from './install.js';
+import { rememberOriginal, forgetOriginal, originalCommand } from './statusline.js';
 import { createAccounts } from './accounts.js';
 import { groupTasks } from './tasks.js';
 import { lsRemote, readRemote, branchFiles, branchConflicts, branchDiff, remoteOf } from './cloudgit.js';
@@ -118,6 +122,11 @@ export function createHub({
   history = scanHistory,
   github = createGitHub(),
   notifier = null, // injectable; built from the environment by default
+  settings = createSettings({ file: null }), // the board's own settings (config.json); in memory unless given a file
+  hubUrl = null, // the address this machine's hooks should post to (offered fixes install hooks pointing here)
+  health = {}, // overrides for the health checks (tests)
+  fixes = null, // the one-click fixes the health panel offers; injectable for tests
+  cli = 'session-board', // how the human runs this CLI here, for commands the page offers to copy
   boardUrl = '',
   ignoreCwds = [], // sessions running here are not shown (the triage runner's own)
   codexApp = null, // { poll: async () => ({ threads, limits }) | null } reads Codex's own local server
@@ -353,7 +362,7 @@ export function createHub({
   let lookedAt = 0;
   const present = () => now() - lookedAt < 75_000;
   // Before anything is pushed it is checked against the session as stored now.
-  const push = notifier || createNotifier({ boardUrl, isPresent: present, held: heldByLimit, current: (key) => store.get(key), clock: () => new Date(now()) });
+  const push = notifier || createNotifier({ env: () => settings.env(), boardUrl, isPresent: present, held: heldByLimit, current: (key) => store.get(key), clock: () => new Date(now()) });
   store.onChange((s) => push.consider(s));
   const snapshot = () => {
     refreshTasks();
@@ -1002,6 +1011,39 @@ export function createHub({
     return { scanned: found.length, imported };
   }
 
+  // First run: a board with nothing on it imports the last week of history by
+  // itself, so the human does not have to find a button for it.
+  let firstRun = null;
+  async function importIfEmpty({ days = 7 } = {}) {
+    if (store.list().length) return null;
+    firstRun = { days, ...(await backfill({ days })) };
+    return firstRun;
+  }
+
+  // --- health: doctor's read-only checks, for the Settings dialog ---------
+  // Running them starts a few short processes (agent --version, tmux, gh), so
+  // a result is reused for a little while.
+  let healthCache = null;
+  const healthCtx = () => ({ url: hubUrl, env: settings.env(), agents, verify: false, ...health });
+  async function healthReport({ fresh = false } = {}) {
+    if (!fresh && healthCache && now() - healthCache.at < 15_000) return healthCache;
+    const checks = (await localChecks(healthCtx(), health.checks))
+      .map((c) => (c.command?.startsWith('session-board ') ? { ...c, command: cli + c.command.slice('session-board'.length) } : c));
+    if (firstRun) {
+      checks.push(firstRun.imported
+        ? { id: 'history', section: 'history', status: 'ok', text: 'imported {n} past sessions from the last {days} days', vars: { n: firstRun.imported, days: firstRun.days } }
+        : { id: 'history', section: 'history', status: 'note', text: 'no past sessions from the last {days} days were found', vars: { days: firstRun.days }, fix: 'sessions appear here as soon as an agent with hooks installed starts' });
+    }
+    healthCache = { at: now(), cli, checks, failed: checks.filter((c) => c.status === 'fail').length };
+    return healthCache;
+  }
+  // Each one changes an agent's own config, so it runs only on an explicit click.
+  const doFix = fixes || {
+    'hooks:claude': () => installHooks('claude', { url: hubUrl, host: localHost || undefined, token }),
+    'hooks:codex': () => installHooks('codex', { url: hubUrl, host: localHost || undefined, token }),
+    statusline: () => installStatusline({ remember: rememberOriginal, forget: forgetOriginal, original: originalCommand }),
+  };
+
   // --- http -----------------------------------------------------------------
   function json(res, status, body) {
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
@@ -1253,6 +1295,22 @@ export function createHub({
       const { days } = await body();
       return json(res, 200, await backfill({ days: Number(days) > 0 ? Number(days) : 7 }));
     }
+    if (path === '/api/health' && req.method === 'GET') return json(res, 200, await healthReport({ fresh: url.searchParams.has('fresh') }));
+    if (path === '/api/health/fix' && req.method === 'POST') {
+      const { action } = await body();
+      if (!Object.hasOwn(doFix, action)) return json(res, 400, { error: 'unknown fix' });
+      if (action.startsWith('hooks:') && !hubUrl) return json(res, 409, { error: 'the hub does not know its own address; run the command instead' });
+      const out = await doFix[action]();
+      healthCache = null;
+      return json(res, 200, { ok: true, path: out?.path || null, changed: !!out?.changed });
+    }
+    if (path === '/api/health/push-test' && req.method === 'POST') return json(res, 200, await testPush(settings.env()));
+    if (path === '/api/settings' && req.method === 'GET') return json(res, 200, settings.view());
+    if (path === '/api/settings' && req.method === 'POST') {
+      const view = settings.update(await body());
+      healthCache = null;
+      return json(res, 200, view);
+    }
     if (path === '/api/cloud-scan' && req.method === 'POST') return json(res, 200, await scanCloudBranches());
     if (path === '/api/reconcile' && req.method === 'POST') {
       return json(res, 200, { lost: await reconcile(), settled: await settle() });
@@ -1463,6 +1521,8 @@ export function createHub({
     settle,
     refreshPr: (key, opts) => refreshPr(store.get(key), opts),
     backfill,
+    importIfEmpty,
+    healthReport,
     decide,
     listen: (port, host) => new Promise((ok) => server.listen(port, host, () => ok(server.address()))),
     listenDropBox,
