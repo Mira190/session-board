@@ -1207,6 +1207,18 @@ function quotaLine() {
     q.codex?.secondary && part(t('Codex week'), q.codex.secondary));
 }
 
+// Said out loud when the check for crashed sessions sees less than everything.
+function livenessNote() {
+  const mode = snap.liveness?.mode;
+  if (mode === 'process') return el('span', { className: 'liveness',
+    title: t('This machine does not report which folder each agent process runs in (on Windows it never does). A session is marked Lost only when no process of its agent is left at all, so one that crashed while others of the same agent run on stays shown as it was.'),
+    textContent: t(' · Lost-session check: process only') });
+  if (mode === 'off') return el('span', { className: 'liveness off',
+    title: t('The hub could not list the processes on this machine, so it cannot tell when an agent has crashed: a session that died stays shown as it was. Run session-board doctor to see why.'),
+    textContent: t(' · Lost-session check: off') });
+  return '';
+}
+
 let frame = 0;
 function render() {
   if (frame) return;
@@ -1246,6 +1258,7 @@ function paint() {
     t(', {r} to review, {w} working', { r: count.review, w: count.working }),
     filter ? t(' (filtered: showing {v} / {t})', { v: visible().length, t: snap.sessions.length }) : '',
     quotaLine(),
+    livenessNote(),
     snap.burn ? el('span', { className: 'burn', title: t('What the agents report having spent, added up. It is what was used, not what is left: the board does not know your limits.'),
       textContent: t(' · ${usd} in the last {h}h across {n} session(s)', { usd: snap.burn.usd.toFixed(2), h: snap.burn.hours, n: snap.burn.sessions }) }) : '',
   );
@@ -1313,7 +1326,7 @@ function connect() {
       for (const s of msg.changed) all.set(s.key, s);
       for (const key of msg.removed) all.delete(key);
     }
-    snap = { now: msg.now, sessions: [...all.values()], queue: msg.queue, rules: msg.rules, burn: msg.burn, quota: msg.quota };
+    snap = { now: msg.now, sessions: [...all.values()], queue: msg.queue, rules: msg.rules, burn: msg.burn, quota: msg.quota, liveness: msg.liveness };
     skew = snap.now - Date.now();
     alertNew(msg.sessions ? snap.sessions : msg.changed);
     render();

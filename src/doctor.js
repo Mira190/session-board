@@ -3,12 +3,16 @@
 import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { status as hookStatus } from './install.js';
+import { liveAgents, livenessOf } from './reconcile.js';
+import { MIN_NODE, nodeTooOld } from './runtime.js';
 
 const BIN = fileURLToPath(new URL('../bin/session-board.js', import.meta.url));
-const sh = (cmd, args) => new Promise((resolve) => execFile(cmd, args, { timeout: 8000 }, (err, out, errOut) => resolve({ ok: !err, out: `${out || ''}${errOut || ''}`.trim() })));
+// On Windows, npm installs CLIs as .cmd shims, which only start through a
+// shell. Every command doctor runs has fixed arguments, so that is safe here.
+const sh = (cmd, args) => new Promise((resolve) => execFile(cmd, args, { timeout: 8000, shell: process.platform === 'win32', windowsHide: true }, (err, out, errOut) => resolve({ ok: !err, out: `${out || ''}${errOut || ''}`.trim() })));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export async function doctor({ url, token, env = process.env, log = console.log, pushTest = false } = {}) {
+export async function doctor({ url, token, env = process.env, log = console.log, pushTest = false, agents = liveAgents, platform = process.platform } = {}) {
   const headers = { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
   const api = async (path, body) => {
     const res = await fetch(url + path, body === undefined ? { headers } : { method: 'POST', headers, body: JSON.stringify(body) });
@@ -20,9 +24,19 @@ export async function doctor({ url, token, env = process.env, log = console.log,
   const fail = (what, fix) => { failed += 1; log(`  FAIL  ${what}\n        -> ${fix}`); };
 
   log('Runtime');
-  const [major, minor] = process.versions.node.split('.').map(Number);
-  if (major > 22 || (major === 22 && minor >= 5)) pass(`Node ${process.versions.node}`);
-  else fail(`Node ${process.versions.node} is too old`, 'install Node 22.5 or newer');
+  if (!nodeTooOld()) pass(`Node ${process.versions.node}`);
+  else fail(`Node ${process.versions.node} is too old`, `install Node ${MIN_NODE} or newer`);
+
+  // Hooks cannot report a crash, so the hub looks at the process list.
+  log('Crashed-session detection');
+  const mode = livenessOf(await agents());
+  if (mode === 'full') pass('the hub can see agent processes and the folder each runs in');
+  else if (mode === 'process') warn('the hub can see agent processes but not their folders', platform === 'win32'
+    ? 'Windows does not expose that; a session is marked Lost only when no process of its agent is left on the machine'
+    : 'install lsof; until then a session is marked Lost only when no process of its agent is left on the machine');
+  else fail('the hub cannot list processes, so a crashed session stays shown as it was', platform === 'win32'
+    ? 'it runs `powershell.exe Get-CimInstance Win32_Process`; check that PowerShell is on PATH and not blocked by policy'
+    : 'it runs `ps -eo pid=,args=`; install procps (Linux) or check PATH');
 
   log('Hub');
   const up = await api('/api/sessions').catch(() => null);
@@ -81,7 +95,8 @@ export async function doctor({ url, token, env = process.env, log = console.log,
 
   log('Replying into live sessions');
   const tmux = await sh('tmux', ['-V']);
-  if (!tmux.ok) warn('tmux is not installed', 'the board can only type into sessions that run inside tmux; without it you can still approve, answer and review');
+  if (!tmux.ok && platform === 'win32') warn('tmux does not run on native Windows', 'a Claude Code session still takes a reply at the end of its turn through the hooks, and Codex through `codex queue`; to type into a live terminal, run the agents and the board inside WSL with tmux');
+  else if (!tmux.ok) warn('tmux is not installed', 'the board can only type into sessions that run inside tmux; without it you can still approve, answer and review');
   else pass(tmux.out, env.TMUX ? 'this shell is inside tmux' : 'start agents inside tmux to be able to reply to them from the board');
 
   log('Pull requests');

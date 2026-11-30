@@ -30,30 +30,55 @@
 
 ## 快速开始
 
-需要 Node 22.5 以上，没有任何依赖。
+需要 Node 22.13 以上（第一个不加参数就能用内置 SQLite 的版本），没有任何依赖。
 
 ```bash
-node bin/session-board.js up
+npx session-board up
 ```
 
-这一条命令会给本机找到的 agent（Claude Code、Codex）装好 hooks，然后启动 hub。打开 <http://127.0.0.1:4590>，之后在任何终端、任何目录启动的会话都会自动出现。
+这一条命令会给本机找到的 agent（Claude Code、Codex）装好 hooks，然后启动 hub。打开 <http://127.0.0.1:4590>，之后在任何终端、任何目录启动的会话都会自动出现。Node 版本不够时，它会停下并告诉你该装哪个版本。
+
+**卸载同样只要一条命令：**
+
+```bash
+npx session-board uninstall
+```
+
+它会移除 session-board 往 Claude Code 和 Codex 里加的全部 hooks 和 status line 桥，你自己的设置原样保留（加 `--dry-run` 先看会改什么）。看板自己的数据在 `~/.session-board`，删掉这个文件夹就一并清除。
+
+其他运行方式：
+
+- **长期安装**：`npm install -g session-board`，然后 `session-board up`。用 npx 时，需要执行命令的 hooks 指向 npm 的缓存；如果 npm 清掉了缓存，再跑一次 `npx session-board up`（它会重新指过去），或者改用全局安装。
+- **从源码运行**：`git clone https://github.com/Mira190/session-board && cd session-board && node bin/session-board.js up`。本文中写作 `node bin/session-board.js …` 的地方，换成 `npx session-board …` 或 `session-board …` 效果相同。
 
 想分开做，也可以用 `serve`、`install claude`、`install codex`。
 
 装好后跑一次自检，它会在你的机器上实际走一遍每条链路，并告诉你哪里不通、怎么修：
 
 ```bash
-node bin/session-board.js doctor
+npx session-board doctor
 ```
 
-它检查：hub 是否可达、hook 事件能否到达看板、在看板做的决定能否回到 agent、命令桥能否找到 hub、两家 agent 的 hooks 是否装好且指向正确、有没有 tmux、GitHub 登录状态、手机推送是否配置（加 `--push-test` 真发一条）。
+它检查：Node 版本、hub 在当前平台上能否发现崩溃的会话、hub 是否可达、hook 事件能否到达看板、在看板做的决定能否回到 agent、命令桥能否找到 hub、两家 agent 的 hooks 是否装好且指向正确、有没有 tmux、GitHub 登录状态、手机推送是否配置（加 `--push-test` 真发一条）。
 
-- 想先看效果：hub 运行时执行 `node bin/session-board.js demo`。
-- 装 hooks 之前就存在的会话：点“导入历史”，或执行 `node bin/session-board.js backfill`。
-- 检查安装情况：`node bin/session-board.js status`。
+- 想先看效果：hub 运行时执行 `npx session-board demo`。
+- 装 hooks 之前就存在的会话：点“导入历史”，或执行 `npx session-board backfill`。
+- 检查安装情况：`npx session-board status`。
 - **在 tmux 里启动 agent**，才能从看板直接往它的终端里发消息。
 
-`install` 只往 agent 自己的配置文件（`~/.claude/settings.json`、`~/.codex/hooks.json`）里追加 hooks，不动已有的，写入前留一份 `.session-board.bak`；内容没变就不重写。`uninstall` 原样移除，`--dry-run` 只看不写。Codex 要求你在它里面执行一次 `/hooks` 来信任新 hooks。
+`install` 只往 agent 自己的配置文件（`~/.claude/settings.json`、`~/.codex/hooks.json`）里追加 hooks，不动已有的，写入前留一份 `.session-board.bak`；内容没变就不重写。`uninstall claude` 或 `uninstall codex` 从单个 agent 原样移除，`--dry-run` 只看不写。Codex 要求你在它里面执行一次 `/hooks` 来信任新 hooks。
+
+## 平台
+
+| | macOS | Linux | WSL 2 | 原生 Windows |
+|---|---|---|---|---|
+| hub、看板、hooks、批准与回答 | 支持 | 支持 | 支持 | 能运行；尚未在 Windows 上对真实 agent 试过 |
+| 发现崩溃的会话（“失联”） | 进程及其所在文件夹（`ps`、`lsof`） | 进程及其所在文件夹（`ps`、`/proc`） | 同 Linux | **仅进程**（PowerShell）。Windows 不提供其他进程的工作文件夹，所以只有当这个 agent 的进程一个都不剩时，会话才会被标为失联。看板顶部会显示“失联检测：仅进程” |
+| 往运行中的终端里输入回复 | 需要 tmux | 需要 tmux | 需要 tmux | 没有 tmux。Claude Code 仍可在一轮结束时通过 hooks 接收回复 |
+| 启动 agent CLI（回复已退出的会话、Codex 本地服务、`codex queue`、分诊） | 支持 | 支持 | 支持 | 仅当 CLI 是 PATH 上的 `.exe`（Claude Code 原生安装包、Codex 独立二进制）。npm 的 `.cmd` 包装只能经 shell 启动，而看板不会把你的文字交给 shell |
+| CI 测试 | 全部测试 | 全部测试 | 不单独测（就是 Linux） | 只跑与平台无关的测试（reducer、规则、任务、平台检查） |
+
+在 WSL 里，请让 agent 和 hub 在同一侧：WSL 里的 hub 看不到从 Windows 启动的 agent 进程（反过来也一样），因此无法判断它们是否还在运行。如果 hub 完全无法列出进程，看板顶部会显示“失联检测：已关闭”，`doctor` 会说明原因；它不会悄悄停止检查。
 
 ## 语言
 

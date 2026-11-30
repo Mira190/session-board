@@ -22,6 +22,12 @@ export const setLangPref = (v) => store.set(LANGS.includes(v) ? v : 'auto');
 export const lang = () => (langPref() === 'auto' ? systemLang() : langPref());
 
 const ZH = {
+  // ---- platform: what the lost-session check can see
+  ' · Lost-session check: process only': ' · 失联检测：仅进程',
+  ' · Lost-session check: off': ' · 失联检测：已关闭',
+  'This machine does not report which folder each agent process runs in (on Windows it never does). A session is marked Lost only when no process of its agent is left at all, so one that crashed while others of the same agent run on stays shown as it was.': '这台机器无法报告每个 agent 进程所在的文件夹（Windows 上始终如此）。只有当这个 agent 的进程一个都不剩时，会话才会被标为失联；如果同一种 agent 还有别的进程在跑，崩溃的那个会话会保持原来的显示。',
+  'The hub could not list the processes on this machine, so it cannot tell when an agent has crashed: a session that died stays shown as it was. Run session-board doctor to see why.': 'hub 无法列出这台机器上的进程，因此无法发现 agent 崩溃：已经退出的会话会保持原来的显示。运行 session-board doctor 查看原因。',
+
   'Codex {h}h': 'Codex {h} 小时窗口', 'Codex week': 'Codex 本周', 'IDE': 'IDE', 'desktop app': '桌面应用', 'headless': '无界面',
 
   // ---- control through hooks

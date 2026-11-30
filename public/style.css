@@ -299,6 +299,8 @@ details.file pre.diff { margin: 0; border: 0; border-top: 1px solid var(--line);
 details.file > .note { padding: 0 10px 8px; margin: 0; }
 button.mini { font-size: 11px; padding: 0 8px; margin-left: 8px; font-weight: 400; vertical-align: middle; }
 .burn { color: var(--muted); }
+.liveness { color: var(--muted); cursor: help; }
+.liveness.off { color: var(--accent); }
 
 /* ---- quota, version comparison, manual task join ---- */
 .quota .q.warm { color: var(--accent); }
