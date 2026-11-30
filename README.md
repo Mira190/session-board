@@ -22,6 +22,10 @@ When you run several agents in parallel, the bottleneck is your own attention. T
 
 Three views draw the same state: the **Workbench** (a queue plus a handling area on the right), the **Board** (four columns), and the **Office**.
 
+![Board](docs/board.png)
+
+The Board puts every session in one of four columns: needs you, to review, working, and idle or ended. A task with several sessions stays together as one card.
+
 ![Office](docs/office.png)
 
 In the Office, anyone at their own desk needs nothing from you. Those who need you walk to your desk and queue, and whoever is at the front needs you most. Finished work goes into your in-tray. Desks of sessions that hit an error smoke, and Lost ones turn translucent. Click any character, desk or file to handle it in the Workbench on the right; after you approve, it walks back to its desk by itself.
