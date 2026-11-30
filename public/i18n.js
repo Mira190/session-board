@@ -343,6 +343,22 @@ const ZH = {
   'configured': '已配置', 'send a test notification to check it arrives': '发一条测试推送，确认能收到', 'a check could not run: {error}': '有一项检查没能运行：{error}',
   'imported {n} past sessions from the last {days} days': '已导入最近 {days} 天的 {n} 个历史会话', 'no past sessions from the last {days} days were found': '最近 {days} 天没有找到历史会话',
   'sessions appear here as soon as an agent with hooks installed starts': '装好 hooks 的 agent 一启动，会话就会出现在这里',
+  // ---- tasks: author and reviewer, rebasing after the base moved, side-by-side compare
+  'author': '作者', 'reviewer': '评审',
+  'it edited files': '它改了文件', 'it opened the pull request': '它开了这个 PR', 'it edited nothing and ran checks': '它没改文件，跑了检查',
+  'it edited nothing and read the work': '它没改文件，读过这份改动', 'it edited nothing and was asked to review': '它没改文件，被要求做评审',
+  'it edited nothing and was asked about this pull request': '它没改文件，被问到的正是这个 PR',
+  'one wrote the change and another only reviewed it, on the same branch or pull request': '在同一个分支或 PR 上，一个写了改动，另一个只做了评审',
+  'This one is the {role}: {why}. If that is wrong, split it off.': '这个会话是{role}：{why}。如果判断错了，把它拆出去。',
+  '{base} moved on; its branch now conflicts': '{base} 有了新提交，它的分支现在会冲突',
+  '{base} has moved on and your branch now conflicts with it ({files}). Rebase onto the latest {base}, resolve the conflicts, run the tests, and push.': '{base} 有了新提交，你的分支现在和它冲突（{files}）。请 rebase 到最新的 {base}，解决冲突，跑一遍测试，然后推送。',
+  'Ask it to rebase': '让它 rebase',
+  'Leave it for now; it will not remind you again unless it becomes clean and then conflicts again': '先不管；除非它先变得不冲突、之后又冲突，否则不会再提醒',
+  'Side by side, file by file': '逐个文件并排对比', 'Loading the changes…': '正在读取改动…',
+  'None of the versions has changes to show.': '这几个版本都没有可显示的改动。', 'Its changes are not available here.': '这里拿不到它的改动。',
+  'Not touched': '没有改动', '{n} more lines: open the session to see the whole file.': '还有 {n} 行：打开这个会话查看完整文件。',
+  'changes not available': '拿不到改动', 'cut off: too long': '太长，已截断', 'Adopt this one': '采用这个',
+  'only in {who}': '只有 {who} 改了', '{n} more files not shown: open each session to see them.': '还有 {n} 个文件没有显示：分别打开各个会话查看。',
 };
 
 export function t(key, vars) {

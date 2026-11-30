@@ -158,3 +158,44 @@ test('acting in the session\'s own terminal is recorded; acting on the board is 
   s = run('claude', 'term', [['Notification', { notification_type: 'agent_needs_input', message: 'which one?' }], ['Notification', { notification_type: 'elicitation_response' }]], s);
   assert.equal(s.terminal_ts, clock, 'a question answered in the agent\'s own UI');
 });
+
+test('edits through apply_patch count as edits, and opening a pull request is noted', () => {
+  const s = run('codex', 'p', [
+    ['UserPromptSubmit', { prompt: 'patch it' }],
+    ['PreToolUse', { tool_name: 'apply_patch', tool_input: { command: '*** Begin Patch\n*** Update File: src/a.js\n@@\n-x\n+y\n*** Add File: /abs/b.js\n+z\n*** End Patch' } }],
+    ['PreToolUse', { tool_name: 'Bash', tool_input: { command: 'gh pr create --fill' } }],
+  ]);
+  assert.deepEqual(s.files, ['/w/src/a.js', '/abs/b.js']);
+  assert.ok(s.last_edit_ts > 0);
+  assert.equal(s.opened_pr, true);
+});
+
+test('the base moved and the branch now conflicts: a low-priority request, raised once, not mid-turn, gone when clean', () => {
+  const ev = (s, type, data) => reduce(s, { ts: (clock += 1000), agent: 'claude', session_id: 'rb', type, data });
+  let s = run('claude', 'rb', [['UserPromptSubmit', { prompt: 'build the importer' }], ['Stop', { last_assistant_message: 'done' }]]);
+  s = ev(s, 'base.checked', { base: 'main', conflicts: [], moved: true });
+  assert.equal(s.state, 'review', 'clean: no card');
+  s = ev(s, 'base.checked', { base: 'main', conflicts: ['app.js'], moved: true });
+  assert.deepEqual([s.state, s.waiting.kind, s.waiting.detail], ['needs_input', 'rebase', 'main']);
+  const permission = run('claude', 'other', [['PreToolUse', { tool_name: 'Bash', tool_input: { command: 'ls' } }], ['PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'ls' } }]]);
+  const review = run('claude', 'rev', [['UserPromptSubmit', { prompt: 'x' }], ['Stop', {}]]);
+  assert.deepEqual(attentionQueue([s, review, permission], clock).map((x) => x.session_id), ['other', 'rev', 'rb'], 'after everything else, finished work included');
+  // Dismissed: not raised again while it keeps conflicting.
+  s = reduce(s, { ts: (clock += 1000), agent: 'claude', session_id: 'rb', type: 'human.acknowledged' });
+  assert.equal(s.state, 'review', 'the work itself is still awaiting review');
+  s = ev(s, 'base.checked', { base: 'main', conflicts: ['app.js', 'b.js'], moved: true });
+  assert.equal(s.state, 'review');
+  // Clean again, then a fresh conflict while it is working: held until the turn ends.
+  s = ev(s, 'base.checked', { base: 'main', conflicts: [], moved: true });
+  s = run('claude', 'rb', [['UserPromptSubmit', { prompt: 'more' }]], s);
+  s = ev(s, 'base.checked', { base: 'main', conflicts: ['c.js'], moved: true });
+  assert.equal(s.state, 'working');
+  s = run('claude', 'rb', [['Stop', { last_assistant_message: 'ok' }]], s);
+  assert.equal(s.waiting?.kind, 'rebase');
+  // Telling it something answers it; a check that was not about a move raises nothing.
+  s = run('claude', 'rb', [['UserPromptSubmit', { prompt: 'rebase please' }], ['Stop', {}]], s);
+  assert.equal(s.state, 'review');
+  let fresh = run('claude', 'f', [['UserPromptSubmit', { prompt: 'x' }], ['Stop', {}]]);
+  fresh = reduce(fresh, { ts: (clock += 1000), agent: 'claude', session_id: 'f', type: 'base.checked', data: { base: 'main', conflicts: ['a'], moved: false } });
+  assert.deepEqual([fresh.state, fresh.base_conflicts], ['review', ['a']], 'already conflicting when first seen: known, not raised');
+});

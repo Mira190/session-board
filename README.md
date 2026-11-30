@@ -194,8 +194,11 @@ The unit in your head is the task, while agents run sessions. The board groups s
 ![Task card and accepting by task](docs/task.png)
 
 - **How sessions are judged to be the same task**: the same opening instruction used in the same repository (a retry, or having Claude and Codex each make a version), or work on the same feature branch. Worktrees in different folders count if they belong to the same repository. Trunk branches like `main` and instructions too short to go on, like "continue", are not used as a basis.
+- **Author and reviewer**: when one session writes the change and another only reads it on the same branch (or was asked about that pull request by number, "PR #12"), they are one task even if they ran at the same time, and each is labelled. The roles come from what each did: the author edited files or ran `gh pr create`; the reviewer edited nothing and ran checks or finished a turn. Being asked to "review" counts only when nothing else says otherwise, and never outweighs edits. Hover the label to see why; if it is wrong, split the session off. Two sessions that both edited one branch at the same time stay apart, as parallel workers.
 - **Where the card goes**: in the column of the session that needs you most, and it lists each session's own state inside.
 - **Accept by task**: open any session and the top of the Workbench lists all sessions of the same task (branch, number of files changed, PR, cost); click a row to switch and compare. You can "Accept all", or "Adopt this one, archive the rest". Sessions still working are left alone. All of it can be undone.
+- **Side by side, file by file**: under "Compare the finished versions", open "Side by side, file by file" to see each version's changes since it started next to each other, one row per file. Files only some versions touched say so ("only in Codex"); a version that did not touch a file shows "Not touched". The diffs are fetched only when you open it, at most 40 files are listed and long files are cut short (the session's own review shows them whole). "Adopt this one" works from there too.
+- **The base moved and a branch now conflicts**: when the default branch moves (a pull request merged and pulled, or a session merged into it), the board dry-runs merging every other live branch of that repository into it again (`git merge-tree`, nothing is written). A branch that was clean and now conflicts gets a low-priority card, below finished work, naming the files, with "Ask it to rebase": the text is sent only when you click it. No conflict, no card; dismissed, it does not come back unless the branch becomes clean and conflicts again. For local sessions this reads your local copy of the default branch and never fetches, so a merge on github.com counts once something here has pulled it; cloud sessions are measured against the remote.
 - **Grouped wrongly**: click "Split this session off". You can also merge two sessions into one task manually through the API.
 
 This is inference, not fact: two sessions that happen to use the same instruction for different things will also be grouped together, and you have to split them.
@@ -428,7 +431,6 @@ For the design rationale see the [research report](reports/session-management-su
 1. Verify the whole Codex column with real Codex.
 2. Verify PR status against the real GitHub.
 3. Attribute changes made through the command line to sessions as well (one worktree per task).
-6. Side-by-side comparison of tasks: today you click a row to switch and look, and cannot yet put the changes of two versions side by side.
 
 ## Sources and disclaimers
 
