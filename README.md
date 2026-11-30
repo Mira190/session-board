@@ -28,6 +28,20 @@ In the Office, anyone at their own desk needs nothing from you. Those who need y
 
 After you handle one, the board jumps to the next one waiting. Keyboard: `N` next, `A` allow, `D` deny, `E` Accepted, `R` reply.
 
+## What leaves your machine
+
+No telemetry, no account, nothing that phones home. Everything the board knows is in `~/.session-board` (the event log `board.db`, the hub address, git caches; move it with `SESSION_BOARD_HOME`), and the board's own server listens on `127.0.0.1` only. This is the complete list of outbound connections the code can make:
+
+| What | To where | When | Turn off |
+|---|---|---|---|
+| `git ls-remote` / `git fetch` | Your repositories' own remotes, with your git credentials | Every minute, to find cloud sessions' branches | `SESSION_BOARD_CLOUD_GIT=off` |
+| `gh pr list`, `gh repo list` (or `https://api.github.com` when `gh` is not logged in) | GitHub, or `GITHUB_API_URL` | PR status at turn end and every two minutes; recent repositories every ten minutes | `SESSION_BOARD_GITHUB=off`, `SESSION_BOARD_CLOUD_DISCOVER=off` |
+| Phone push | The ntfy topic or webhook URL you set | Only if `SESSION_BOARD_NTFY` / `SESSION_BOARD_WEBHOOK` is set; no command text unless `SESSION_BOARD_NOTIFY_DETAIL=1` | Leave them unset |
+| The agents' own CLIs: `codex app-server`, `codex cloud list`, `claude -p`, `codex exec` / `codex queue` | Whatever those CLIs talk to (Anthropic, OpenAI), as they would anyway | Reading Codex's local server every 15 s; Codex cloud only with `SESSION_BOARD_CODEX_CLOUD=1`; the rest only when you reply, run triage, or ask to resume from the board | `SESSION_BOARD_CODEX_APP=off`; the rest only runs when you click |
+| `ssh -R` | The host you name | Only `session-board remote <ssh-host>`, to bring another machine's sessions here | Do not run it |
+
+`doctor` additionally checks a GitHub token against the GitHub API and, with `--push-test`, sends one test push. Everything else (hooks, the command bridge, the status line, MCP) only talks to the hub on this machine. MIT licensed.
+
 ## Quick start
 
 Requires Node 22.5 or later. No dependencies.
@@ -306,7 +320,8 @@ SESSION_BOARD_NTFY=https://ntfy.sh/your-topic node bin/session-board.js up
 - `SESSION_BOARD_NTFY`: the topic URL of [ntfy](https://ntfy.sh) (can be self-hosted). `SESSION_BOARD_WEBHOOK`: POST a piece of JSON to any URL.
 - By default only permissions, questions, errors, Lost sessions and PR problems are pushed; finished work awaiting review is not. Change this with `SESSION_BOARD_NOTIFY_ON`.
 - **The command text is not included by default**: it only says which session and what it needs. Commands and questions may contain code or secrets, and the push service is someone else's machine. If you really want it included, set `SESSION_BOARD_NOTIFY_DETAIL=1`.
-- Many arriving at the same time are merged into one; ones that resolve themselves within a few seconds are not pushed.
+- Many arriving at the same time are merged into one. Each waits a moment first (`SESSION_BOARD_NOTIFY_DELAY`, 4 seconds; permission requests `SESSION_BOARD_NOTIFY_DELAY_PERMISSION`, 10 seconds) and is checked against the session again just before sending: anything answered, resumed, snoozed or archived in the meantime is not pushed.
+- A session you just used in its own terminal (typed a prompt, answered a request there) is not pushed about for two minutes, since you are probably still in front of it; if the thing is still open after that, it is pushed then.
 - The link in the notification points to that session on the board. Your phone must be able to reach the board to open it; use `SESSION_BOARD_PUBLIC_URL` to specify an address reachable from the phone.
 
 Tested only against a local simulated server; nothing was actually pushed to ntfy.
@@ -336,7 +351,7 @@ It provides four tools: `whats_waiting` (who is waiting for a person), `list_ses
 The board can approve commands, so:
 
 - It listens only on `127.0.0.1` by default, and responds only to requests sent to a local address and not from a cross-site origin, so other web pages cannot control it.
-- To let other machines reach it, you must set `SESSION_BOARD_TOKEN` and then open it up with `--bind`, otherwise it refuses to start; with a token, open the board with `http://…/?token=…`.
+- To let other machines reach it, you must set `SESSION_BOARD_TOKEN` and then open it up with `--bind`, otherwise it refuses to start; with a token, open the board with `http://…/?token=…` once: the hub swaps it for an HttpOnly, SameSite=Strict cookie and redirects to the same address without the token, so it does not stay in browser history or proxy logs. Scripts send `Authorization: Bearer …`; the token is compared in constant time.
 - Hook content it cannot recognize always gets an empty object back, meaning "no opinion", and never decides anything on the agent's behalf.
 - **What it cannot prevent**: the board can stop other web pages, but not programs running on your machine as you. An agent that has already gained arbitrary command execution could in theory request the local board's API directly to approve its own requests, or edit the hooks config directly. So do not give agents unrestricted command execution and then count on the board to stand guard.
 
