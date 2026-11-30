@@ -128,6 +128,7 @@ export function createHub({
   fixes = null, // the one-click fixes the health panel offers; injectable for tests
   cli = 'session-board', // how the human runs this CLI here, for commands the page offers to copy
   boardUrl = '',
+  turnSnapshotMs = 1500, // how long a prompt hook waits for the working-tree snapshot before going without it
   ignoreCwds = [], // sessions running here are not shown (the triage runner's own)
   codexApp = null, // { poll: async () => ({ threads, limits, live }) | null, close? } reads Codex's own local server
   cloudGit = null, // { cacheRoot, dirs: () => [...] } turns on finding cloud sessions through git
@@ -556,7 +557,10 @@ export function createHub({
   async function snapTurn(s, at, turn, { wait = 0 } = {}) {
     if (!isLocal(s) || !s.cwd || !existsSync(s.cwd)) return;
     const taking = snapshotTree(s.cwd).catch(() => null);
-    const snap = wait ? await Promise.race([taking, new Promise((r) => setTimeout(() => r(null), wait))]) : await taking;
+    let timer;
+    const late = new Promise((r) => { timer = setTimeout(() => r(null), wait); timer.unref?.(); });
+    const snap = wait ? await Promise.race([taking, late]) : await taking;
+    clearTimeout(timer);
     if (snap) emit(store.get(s.key), 'tree.snapshot', { at, turn, ...snap });
   }
 
@@ -1289,7 +1293,7 @@ export function createHub({
       // Snapshot the working tree at both edges of a turn (see snapTurn). The
       // end is numbered now, before a queued reply below starts the next turn.
       if (s && events.some((e) => e.type === 'turn.completed' || e.type === 'turn.failed')) snapTurn(s, 'end', s.turns).catch(() => {});
-      if (s && events.some((e) => e.type === 'prompt.submitted')) await snapTurn(s, 'start', s.turns, { wait: 1500 }).catch(() => {});
+      if (s && events.some((e) => e.type === 'prompt.submitted')) await snapTurn(s, 'start', s.turns, { wait: turnSnapshotMs }).catch(() => {});
       // Hooks are a two-way street. The answer to one can tell the agent to
       // stop, or, when its turn has just ended, hand it what the human
       // queued so that it carries on. (Claude Code; verified on 2.1.330.)
