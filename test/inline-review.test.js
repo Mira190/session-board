@@ -11,7 +11,9 @@ import { numberLines, anchorOf, quoteOf, reanchor, formatReview, loadPending, sa
 const git = (cwd, ...a) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { encoding: 'utf8' }).trim();
 const until = async (fn) => { for (let i = 0; i < 300; i++) { const v = await fn(); if (v) return v; await new Promise((r) => setTimeout(r, 10)); } assert.fail('timed out'); };
 async function start(opts) {
-  const hub = createHub({ localHost: 'laptop', github: { findPr: async () => undefined }, ...opts });
+  // A loaded machine (the whole suite in parallel) can make git slow; these
+  // tests are about what the snapshots contain, not about the time limit.
+  const hub = createHub({ localHost: 'laptop', github: { findPr: async () => undefined }, turnSnapshotMs: 20_000, ...opts });
   const { port } = await hub.listen(0, '127.0.0.1');
   const base = `http://127.0.0.1:${port}`;
   const post = (path, body) => fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -67,6 +69,7 @@ test('the latest-turn diff shows what the turn changed and nothing from before i
   const { hub, get, hook } = await start();
   const key = encodeURIComponent('claude:t');
   await hook('t', dir, 'UserPromptSubmit', { prompt: 'turn one' });
+  await until(() => hub.store.get('claude:t').baseline); // the since-it-started snapshot is taken in the background
   writeFileSync(join(dir, 'a.txt'), 'changed in turn one\n');
   await hook('t', dir, 'Stop', { last_assistant_message: 'done' });
   await until(() => snaps(hub, 'claude:t').includes('end:1'));
@@ -205,5 +208,15 @@ test('a review sent to a session that can take a reply arrives as one message', 
   assert.equal((await res.json()).via, 'hook', 'mid-turn: handed over when the turn ends');
   const out = await (await hook('m', dir, 'Stop', { last_assistant_message: 'done' })).json();
   assert.equal(out.reason, text);
+  await hub.close();
+});
+
+test('a prompt snapshot that misses the time limit is dropped, not recorded mid-turn', async () => {
+  const dir = repo();
+  const { hub, hook } = await start({ turnSnapshotMs: 1 }); // no git process finishes in a millisecond
+  await hook('slow', dir, 'UserPromptSubmit', { prompt: 'go' });
+  await new Promise((r) => setTimeout(r, 300)); // long enough for the dropped snapshot to have finished
+  assert.deepEqual(snaps(hub, 'claude:slow'), [], 'taken too late, it could hold the agent’s first edits');
+  assert.equal(turnBase(hub.store.get('claude:slow')), null);
   await hub.close();
 });
