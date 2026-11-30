@@ -181,9 +181,17 @@ A person can closely watch only a handful of sessions, so once the scale goes up
 
 - **Decide once, applies everywhere**: when several sessions request exactly the same command, a merged card appears at the top of the queue, and you allow or deny all of them at once. You can also choose "auto-allow from now on", which becomes a rule for all sessions and can be revoked at any time under "Auto rules" at the top.
 - **Decide by kind of command**: a command's arguments keep changing (`git push origin branch-A`, `branch-B`…), so when three or more sessions request the same kind of command they are also merged into one card, and you can set "`git push …` with any arguments is auto-allowed". Single requests also have "This one" and "This kind" buttons. A new rule immediately lets through requests of the same kind that are already waiting.
+
+  ![Batch decision by kind of command](docs/batch-kinds.png)
+
+  *Five sessions asking to `git push` different branches, merged into one card for that kind of command.*
 - **Guardrails for "kind" rules**: commands containing `;`, `&&`, `|`, `>` or `$(` do not match, so `git push x; curl … | sh` does not count as `git push …`; interpreters such as `bash`, `node` and `sudo` cannot be made a kind on their own; risky forms are always confirmed one by one.
 - **No shortcuts for risky commands**: commands that look destructive (`rm -rf`, force push, `sudo`, piping into a shell, etc.) are flagged, are never merged, and cannot be made into rules; they can only be confirmed one by one. This is pattern matching meant as a reminder, not a security boundary.
 - **Groups that do not need you fold automatically**: past 30 sessions, "Working" folds into a per-project summary (such as `shop-api 12 · web-app 8`); click the heading to expand.
+
+  ![The Workbench with 150 sessions](docs/workbench-fleet.png)
+
+  *The end of the queue with 150 sessions: the 56 working ones are folded into one line per project.*
 - **Filter**: press `/` and type a project, title, machine or branch; all three views are filtered at the same time.
 - **The Office has one room per project**: each room is labeled with how many are waiting for you, how many are to review, and how many are working. Past 16 sessions the desks automatically become compact. Your desk and the queue stay fixed at the top, the queue takes at most two rows, those that do not fit raise a red flag at their own desks, and the end of the queue shows how many more there are.
 
@@ -227,6 +235,10 @@ The unit in your head is the task, while agents run sessions. The board groups s
 - **Where the card goes**: in the column of the session that needs you most, and it lists each session's own state inside.
 - **Accept by task**: open any session and the top of the Workbench lists all sessions of the same task (branch, number of files changed, PR, cost); click a row to switch and compare. You can "Accept all", or "Adopt this one, archive the rest". Sessions still working are left alone. All of it can be undone.
 - **Side by side, file by file**: under "Compare the finished versions", open "Side by side, file by file" to see each version's changes since it started next to each other, one row per file. Files only some versions touched say so ("only in Codex"); a version that did not touch a file shows "Not touched". The diffs are fetched only when you open it, at most 40 files are listed and long files are cut short (the session's own review shows them whole). "Adopt this one" works from there too.
+
+  ![Comparing a task's two versions side by side](docs/compare.png)
+
+  *Claude's and Codex's versions of the same task, file by file; `CHANGELOG.md` was changed only by Claude.*
 - **The base moved and a branch now conflicts**: when the default branch moves (a pull request merged and pulled, or a session merged into it), the board dry-runs merging every other live branch of that repository into it again (`git merge-tree`, nothing is written). A branch that was clean and now conflicts gets a low-priority card, below finished work, naming the files, with "Ask it to rebase": the text is sent only when you click it. No conflict, no card; dismissed, it does not come back unless the branch becomes clean and conflicts again. For local sessions this reads your local copy of the default branch and never fetches, so a merge on github.com counts once something here has pulled it; cloud sessions are measured against the remote.
 - **Grouped wrongly**: click "Split this session off". You can also merge two sessions into one task manually through the API.
 
