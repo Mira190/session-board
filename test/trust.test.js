@@ -8,6 +8,7 @@ import { fromHook } from '../src/adapters/hooks.js';
 import { claudeTail, transcriptTail } from '../src/transcripts.js';
 import { VERIFIED, parseVersion, checkVersion, versionNotice, detectVersions } from '../src/versions.js';
 import { createHub, SETTLE_MS } from '../src/hub.js';
+import { checkCliVersions, LOCAL_CHECKS } from '../src/doctor.js';
 
 const FIXTURES = new URL('./fixtures/', import.meta.url);
 const recorded = (name) => readFileSync(new URL(name, FIXTURES), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
@@ -215,9 +216,19 @@ test('agent CLI versions: parsed, compared with the verified list, and shown by 
 
   const { hub, get } = await start({ versions: async () => found });
   await hub.checkVersions();
-  assert.equal((await get('/api/sessions')).cli.claude.ok, false);
+  assert.equal((await get('/api/sessions')).cli_versions.claude.ok, false);
   await hub.close();
   const off = await start({});
-  assert.equal((await off.get('/api/sessions')).cli, null, 'off unless asked for');
+  assert.equal((await off.get('/api/sessions')).cli_versions, null, 'off unless asked for');
   await off.hub.close();
+});
+
+test('health panel: the installed agent CLI versions are a row in the agents section', async () => {
+  assert.ok(LOCAL_CHECKS.includes(checkCliVersions));
+  const run = async (cmd) => (cmd === 'claude' ? { ok: true, out: '2.2.0 (Claude Code)' } : { ok: true, out: 'codex-cli 0.171.0' });
+  const rows = await checkCliVersions({ run });
+  assert.deepEqual(rows.map((r) => [r.id, r.section, r.status, r.vars.version]), [['version:claude', 'agents', 'note', '2.2.0'], ['version:codex', 'agents', 'note', '0.171.0']]);
+  assert.equal(rows[0].vars.verified, '2.1.330');
+  const same = await checkCliVersions({ run: async (cmd) => (cmd === 'claude' ? { ok: true, out: '2.1.330 (Claude Code)' } : { ok: false, out: '' }) });
+  assert.deepEqual(same.map((r) => [r.id, r.status]), [['version:claude', 'ok']], 'a CLI that is not installed has no row');
 });

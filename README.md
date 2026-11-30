@@ -36,11 +36,11 @@ No telemetry, no account, nothing that phones home. Everything the board knows i
 |---|---|---|---|
 | `git ls-remote` / `git fetch` | Your repositories' own remotes, with your git credentials | Every minute, to find cloud sessions' branches | `SESSION_BOARD_CLOUD_GIT=off` |
 | `gh pr list`, `gh repo list` (or `https://api.github.com` when `gh` is not logged in) | GitHub, or `GITHUB_API_URL` | PR status at turn end and every two minutes; recent repositories every ten minutes | `SESSION_BOARD_GITHUB=off`, `SESSION_BOARD_CLOUD_DISCOVER=off` |
-| Phone push | The ntfy topic or webhook URL you set | Only if `SESSION_BOARD_NTFY` / `SESSION_BOARD_WEBHOOK` is set; no command text unless `SESSION_BOARD_NOTIFY_DETAIL=1` | Leave them unset |
+| Phone push | The ntfy topic or webhook URL you set | Only if a push target is set (in Settings, or `SESSION_BOARD_NTFY` / `SESSION_BOARD_WEBHOOK`); no command text unless `SESSION_BOARD_NOTIFY_DETAIL=1` | Leave them unset |
 | The agents' own CLIs: `codex app-server`, `codex cloud list`, `claude -p`, `codex exec` / `codex queue` | Whatever those CLIs talk to (Anthropic, OpenAI), as they would anyway | Reading Codex's local server every 15 s; Codex cloud only with `SESSION_BOARD_CODEX_CLOUD=1`; the rest only when you reply, run triage, or ask to resume from the board | `SESSION_BOARD_CODEX_APP=off`; the rest only runs when you click |
 | `ssh -R` | The host you name | Only `session-board remote <ssh-host>`, to bring another machine's sessions here | Do not run it |
 
-`doctor` additionally checks a GitHub token against the GitHub API and, with `--push-test`, sends one test push. Everything else (hooks, the command bridge, the status line, MCP) only talks to the hub on this machine. MIT licensed.
+`doctor` additionally checks a GitHub token against the GitHub API and, with `--push-test`, sends one test push (as does the test button in Settings). Everything else (hooks, the command bridge, the status line, MCP) only talks to the hub on this machine. MIT licensed.
 
 ## Quick start
 
@@ -75,8 +75,10 @@ npx session-board doctor
 
 It checks the Node version, whether the hub can detect crashed sessions on this platform, that the hub is reachable, that a hook event reaches the board, that a decision made on the board gets back to the agent, that the command bridge finds the hub, that each agent's hooks are installed and point at the hub, whether each agent CLI is a verified version, whether tmux is present, the GitHub login, and whether phone push is configured (`--push-test` sends a real one).
 
+The checks that only look are also on the board, under Settings (⚙) → Health: each with its status, a button for the fixes that are safe to do from there (installing an agent's hooks, the status line bridge), and the command to copy for the rest. Nothing in an agent's config changes until you click. The ⚙ button carries a red dot while a check fails. Until the first session arrives, the empty Workbench shows the same checks as a short getting-started list (hooks installed, agents found, past sessions imported; optional extras folded), and the list goes away by itself.
+
 - To see it in action first: run `npx session-board demo` while the hub is running.
-- Sessions that existed before the hooks were installed: click "Import history", or run `npx session-board backfill`.
+- Sessions from before the hooks were installed: the first time the hub starts with an empty board it imports the last 7 days by itself. To import again: Settings → Advanced → Import history, or `npx session-board backfill`.
 - Check the installation: `npx session-board status`.
 - **Start agents inside tmux** if you want to send messages from the board straight into their terminals.
 
@@ -163,7 +165,7 @@ Only the last 64 KB of a Claude Code transcript is read, for local sessions in t
 - **PR status has not been verified against the real GitHub**: the development environment cannot reach GitHub, so it was tested only with a simulated API and simulated `gh` output.
 - **Rebase merges where the PR was deleted afterwards** are not detected; squash merges with no PR, pushed straight to the trunk, are not detected either.
 - **Cloud sessions need a hub the cloud can reach.** Both routes for Claude cloud sessions (below) post from the cloud to your hub; a hub on `127.0.0.1` cannot be reached. There is no way to list them from your own machine: the Claude Code CLI lists only local sessions.
-- **Quota windows need the status line bridge** (below), and only subscribers have that data; Codex's limits are not visible.
+- **Claude Code's quota windows need the status line bridge** (below), and only subscribers have that data. Codex's windows come from its local server, for the account in the hub's own `CODEX_HOME` only.
 - Session file formats are each vendor's internal formats and can change at any time; content that cannot be understood is skipped without an error, but cost and history import may stop working because of it.
 
 ## Dozens to hundreds of sessions
@@ -202,7 +204,9 @@ Limits: when several sessions share one folder, "Since it started" also contains
 
 ## When the usage limit hits
 
-Several sessions stopping at the usage limit become one card, not a row of failures. Acknowledge them all at once, or, once the limit has reset, tell the ones the board can reach to continue. The header shows what the sessions report having spent over the last five hours: that is what was used, not what is left; the board does not know your limits.
+Several sessions stopping at the usage limit become one card, not a row of failures. Acknowledge them all at once, or, once the limit has reset, tell the ones the board can reach to continue.
+
+When the board knows an account has used up a window (it reports 100% and a reset time), that account's stopped, waiting and working sessions fold into one card that says when the limit resets. They leave the queue, raise one alert for the account instead of one each, and are not pushed to your phone; when the window resets they come back on their own. The board only reads: it never switches accounts or sends anything for you. The header shows what the sessions report having spent over the last five hours: that is what was used, not what is left; the board does not know your limits.
 
 Note: replying to an exited session from the board, and triage, both run headless. Users report that this draws down subscription limits faster, which I cannot check. I did run one comparison: the same one-line prompt cost $0.0445 headless and $0.1604 interactive, so nothing suggests headless costs more in tokens, but that was a single run and the headless one happened to hit the cache.
 
@@ -246,6 +250,14 @@ With it, the header shows the 5-hour and weekly windows with their reset times (
 - Your own status line is kept: the bridge passes the data on, then runs your original command with the same input and shows its output. `uninstall claude --statusline` puts it back.
 - Only claude.ai subscribers get limit data; with an API key there is only context fill.
 - Verified with a real session: in this development environment it reported "week 27% used" with its reset time.
+
+### Several accounts
+
+If you run more than one Claude Code or Codex account side by side (separate `CLAUDE_CONFIG_DIR` or `CODEX_HOME` directories), the board keeps their windows apart:
+
+- **How a session is matched to an account**: by the config directory its transcript lives in, which the hooks and the status line already report. For a Claude Code directory on this machine, the login recorded in its `.claude.json` is reduced to a short one-way hash, so two directories signed in to the same account count as one. Codex's `auth.json` holds tokens and is never read. None of this leaves the machine.
+- **What you see**: the header shows each account's windows, named by its directory (`~/.claude-work`) once a vendor has more than one; each card carries its account's name then. A session with nothing to go on (a cloud session, or one from another machine with no transcript path) is shown as "unknown account".
+- **Limits**: Claude Code windows are known only for accounts whose status line has run lately. Codex windows are known only for the account the hub's own `codex app-server` runs under. Logging a directory in to another account is picked up within a minute.
 
 ## Claude Code cloud sessions
 
@@ -366,6 +378,8 @@ SESSION_BOARD_NTFY=https://ntfy.sh/your-topic node bin/session-board.js up
 ```
 
 - `SESSION_BOARD_NTFY`: the topic URL of [ntfy](https://ntfy.sh) (can be self-hosted). `SESSION_BOARD_WEBHOOK`: POST a piece of JSON to any URL.
+- **Or set it all in the board**: Settings (⚙) → Phone notifications has the target, which kinds to push, quiet hours, the delays and whether to include the text, plus a button that sends one test notification. It is saved in `~/.session-board/config.json` (readable only by you) and applies without a restart. An environment variable that is set always wins: the dialog shows that field as "set by SESSION_BOARD_…" and does not change it. A saved push URL is never shown back in full, only its host and last two characters. `doctor` reads the same file.
+- Quiet hours (`SESSION_BOARD_QUIET=22:00-08:00`): nothing is pushed in that window; it all stays on the board.
 - By default only permissions, questions, errors, Lost sessions and PR problems are pushed; finished work awaiting review is not. Change this with `SESSION_BOARD_NOTIFY_ON`.
 - **The command text is not included by default**: it only says which session and what it needs. Commands and questions may contain code or secrets, and the push service is someone else's machine. If you really want it included, set `SESSION_BOARD_NOTIFY_DETAIL=1`.
 - Many arriving at the same time are merged into one. Each waits a moment first (`SESSION_BOARD_NOTIFY_DELAY`, 4 seconds; permission requests `SESSION_BOARD_NOTIFY_DELAY_PERMISSION`, 10 seconds) and is checked against the session again just before sending: anything answered, resumed, snoozed or archived in the meantime is not pushed.

@@ -14,7 +14,12 @@ import { liveAgents, orphanReason, livenessOf } from './reconcile.js';
 import { scanHistory, usageFor, transcriptTail } from './transcripts.js';
 import { createGitHub } from './github.js';
 import { ruleMatches, ruleProblem, stemOf } from './rules.js';
-import { createNotifier } from './notify.js';
+import { createNotifier, testPush } from './notify.js';
+import { createSettings } from './settings.js';
+import { localChecks } from './doctor.js';
+import { install as installHooks, installStatusline } from './install.js';
+import { rememberOriginal, forgetOriginal, originalCommand } from './statusline.js';
+import { createAccounts } from './accounts.js';
 import { groupTasks } from './tasks.js';
 import { lsRemote, readRemote, branchFiles, branchConflicts, branchDiff, remoteOf } from './cloudgit.js';
 import { parseRemote } from './github.js';
@@ -117,11 +122,17 @@ export function createHub({
   history = scanHistory,
   github = createGitHub(),
   notifier = null, // injectable; built from the environment by default
+  settings = createSettings({ file: null }), // the board's own settings (config.json); in memory unless given a file
+  hubUrl = null, // the address this machine's hooks should post to (offered fixes install hooks pointing here)
+  health = {}, // overrides for the health checks (tests)
+  fixes = null, // the one-click fixes the health panel offers; injectable for tests
+  cli = 'session-board', // how the human runs this CLI here, for commands the page offers to copy
   boardUrl = '',
   ignoreCwds = [], // sessions running here are not shown (the triage runner's own)
   codexApp = null, // { poll: async () => ({ threads, limits }) | null } reads Codex's own local server
   cloudGit = null, // { cacheRoot, dirs: () => [...] } turns on finding cloud sessions through git
   versions = null, // async () => installed agent CLI versions (versions.js detectVersions); off by default
+  accounts = createAccounts(), // which subscription account each session runs under
   launch = (cmd, args, cwd) => {
     // An agent CLI that cannot be started (not on PATH; on Windows, an npm
     // .cmd shim) must not take the hub down with it.
@@ -194,6 +205,7 @@ export function createHub({
     // Which task this belongs to, when it shares one with other sessions.
     task: tasks.get(s.key)?.size > 1 ? { id: tasks.get(s.key).id, size: tasks.get(s.key).size, why: tasks.get(s.key).why } : null,
     context_pct: contextPct.get(s.key) ?? null,
+    account: accounts.of(s, isLocal(s)),
     overlap: overlaps.has(s.key) ? {
       files: overlaps.get(s.key).count, file: overlaps.get(s.key).file.split('/').pop(),
       with: [...overlaps.get(s.key).others.values()].slice(0, 2), sessions: overlaps.get(s.key).others.size,
@@ -210,6 +222,9 @@ export function createHub({
     const heard = s.last_work_ts || s.last_event_ts;
     const tail = tails.get(s.key);
     const { trust, doubt } = trustOf(s, now(), { alive: aliveAt.get(s.key) >= heard ? true : null, tail: tail?.at >= heard ? tail : null });
+    // Held by its account's usage limit: it is expected to be silent until the
+    // reset, and the board already says why. The hold wins over the doubt.
+    if (trust === 'unconfirmed' && heldByLimit(s)) return { trust: 'confirmed', doubt: null, quiet: false };
     return { trust, doubt, quiet: trust === 'unconfirmed' };
   };
   // What a triage note is about: this state of this session, since this moment.
@@ -293,8 +308,39 @@ export function createHub({
     return burnCache.value;
   }
   // Usage-limit windows, as the agent itself reports them to its status line
-  // (Claude Code, subscribers only). One account, so one value for the fleet.
+  // (Claude Code, subscribers only) or Codex's local server reads them. Kept
+  // per account; `quota` is the latest Claude report, for the plain header.
   let quota = null; // { five_hour: { used, resets_at }, seven_day: {...}, at }
+  const limits = new Map(); // account id -> { kind: { used, resets_at, minutes } }
+  const MINUTES = { five_hour: 300, seven_day: 10_080 };
+  function noteLimits(id, windows) {
+    const next = {};
+    for (const [kind, w] of Object.entries(windows)) if (w) next[kind] = { used: w.used, resets_at: w.resets_at, minutes: w.minutes ?? MINUTES[kind] ?? null };
+    if (JSON.stringify(next) === JSON.stringify(limits.get(id))) return false;
+    limits.set(id, next);
+    return true;
+  }
+  const liveWindows = (id) => Object.entries(limits.get(id) || {})
+    .filter(([, w]) => !w.resets_at || w.resets_at > now()).map(([kind, w]) => ({ kind, ...w }));
+  // An account with a window used up: when the last such window resets.
+  const exhaustedUntil = (id) => {
+    const out = id ? liveWindows(id).filter((w) => w.used >= 100 && w.resets_at).map((w) => w.resets_at) : [];
+    return out.length ? Math.max(...out) : null;
+  };
+  // Sessions that cannot get anywhere until their account's limit resets:
+  // folded into one group on the board, and not pushed one by one.
+  const heldBy = (id, s, snoozed) => !s.archived && !snoozed &&
+    (s.state === 'working' || s.state === 'needs_input' || (s.state === 'failed' && s.rate_limited)) && !!exhaustedUntil(id);
+  const heldByLimit = (s) => heldBy(accounts.of(s, isLocal(s)), s, !!s.snoozed_until && now() < s.snoozed_until);
+  // The queue of what needs the human, without what is on hold (board rows).
+  const queueOf = (rows) => attentionQueue(rows.filter((r) => !heldBy(r.account, r, r.snoozed)), now()).map((x) => x.key);
+  // The accounts in use, with their windows, for the header.
+  const accountsView = (rows) => {
+    const ids = new Set(limits.keys());
+    for (const r of rows) if (r.account) ids.add(r.account);
+    return [...ids].map((id) => ({ id, agent: id.slice(0, id.indexOf(':')), label: accounts.label(id), windows: liveWindows(id), exhausted_until: exhaustedUntil(id) }))
+      .sort((a, b) => a.agent.localeCompare(b.agent) || String(a.label).localeCompare(String(b.label)));
+  };
   const contextPct = new Map(); // session key -> % of the context window in use
   function noteStatus(agent, p) {
     const key = p.session_id ? `${agent}:${p.session_id}` : null;
@@ -308,7 +354,10 @@ export function createHub({
     if (!next.five_hour && !next.seven_day) return;
     const same = JSON.stringify(next) === JSON.stringify({ five_hour: quota?.five_hour || null, seven_day: quota?.seven_day || null });
     quota = { ...next, at: now() };
-    if (!same) { dirty.add('__quota__'); broadcast({}); }
+    // The status line runs on this machine, inside the session it reports for.
+    const id = accounts.of({ agent, transcript: p.transcript_path || null, host: localHost, runtime: 'local' }, true);
+    const moved = id ? noteLimits(id, next) : false;
+    if (!same || moved) { dirty.add('__quota__'); broadcast({}); }
   }
   // A window whose reset time has passed is no longer true.
   const liveQuota = () => {
@@ -328,12 +377,12 @@ export function createHub({
   let lookedAt = 0;
   const present = () => now() - lookedAt < 75_000;
   // Before anything is pushed it is checked against the session as stored now.
-  const push = notifier || createNotifier({ boardUrl, isPresent: present, current: (key) => store.get(key), clock: () => new Date(now()) });
+  const push = notifier || createNotifier({ env: () => settings.env(), boardUrl, isPresent: present, held: heldByLimit, current: (key) => store.get(key), clock: () => new Date(now()) });
   store.onChange((s) => push.consider(s));
   const snapshot = () => {
     refreshTasks();
     const sessions = store.list().filter((s) => !s.archived).map(view);
-    return { now: now(), sessions, queue: attentionQueue(sessions, now()).map((s) => s.key), rules: rules.length, burn: burn(), quota: allQuota(), liveness: livenessView(), cli };
+    return { now: now(), sessions, queue: queueOf(sessions), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(sessions), liveness: livenessView(), cli_versions: cliVersions };
   };
 
   // Live updates are deltas: a client gets the full picture once, then only
@@ -370,7 +419,7 @@ export function createHub({
       dirty.clear();
       if (!clients.size || (!changed.length && !removed.length && !quotaChanged)) return;
       const live = store.list().filter((x) => !x.archived).map(view);
-      const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: attentionQueue(live, now()).map((x) => x.key), rules: rules.length, burn: burn(), quota: allQuota(), liveness: livenessView(), cli })}\n\n`;
+      const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: queueOf(live), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(live), liveness: livenessView(), cli_versions: cliVersions })}\n\n`;
       for (const res of clients) res.write(msg);
     }, TICK_MS);
   };
@@ -856,6 +905,9 @@ export function createHub({
     }
     if (snap.limits && JSON.stringify(snap.limits) !== JSON.stringify(codexLimits)) {
       codexLimits = snap.limits;
+      // The local server runs with this hub's CODEX_HOME, so these are that account's.
+      const id = accounts.of({ agent: 'codex', host: localHost, runtime: 'local' }, true);
+      if (id) noteLimits(id, snap.limits);
       dirty.add('__quota__');
       broadcast({});
     }
@@ -978,16 +1030,16 @@ export function createHub({
     return read;
   }
   // Installed agent CLI versions against the ones the board was verified with.
-  let cli = null;
+  let cliVersions = null;
   async function checkVersions() {
     if (!versions) return null;
     const next = await versions().catch(() => null);
-    if (next && JSON.stringify(next) !== JSON.stringify(cli)) {
-      cli = next;
+    if (next && JSON.stringify(next) !== JSON.stringify(cliVersions)) {
+      cliVersions = next;
       dirty.add('__quota__'); // re-sends the top-level fields
       broadcast({});
     }
-    return cli;
+    return cliVersions;
   }
   checkVersions();
 
@@ -1013,6 +1065,39 @@ export function createHub({
     }
     return { scanned: found.length, imported };
   }
+
+  // First run: a board with nothing on it imports the last week of history by
+  // itself, so the human does not have to find a button for it.
+  let firstRun = null;
+  async function importIfEmpty({ days = 7 } = {}) {
+    if (store.list().length) return null;
+    firstRun = { days, ...(await backfill({ days })) };
+    return firstRun;
+  }
+
+  // --- health: doctor's read-only checks, for the Settings dialog ---------
+  // Running them starts a few short processes (agent --version, tmux, gh), so
+  // a result is reused for a little while.
+  let healthCache = null;
+  const healthCtx = () => ({ url: hubUrl, env: settings.env(), agents, verify: false, ...health });
+  async function healthReport({ fresh = false } = {}) {
+    if (!fresh && healthCache && now() - healthCache.at < 15_000) return healthCache;
+    const checks = (await localChecks(healthCtx(), health.checks))
+      .map((c) => (c.command?.startsWith('session-board ') ? { ...c, command: cli + c.command.slice('session-board'.length) } : c));
+    if (firstRun) {
+      checks.push(firstRun.imported
+        ? { id: 'history', section: 'history', status: 'ok', text: 'imported {n} past sessions from the last {days} days', vars: { n: firstRun.imported, days: firstRun.days } }
+        : { id: 'history', section: 'history', status: 'note', text: 'no past sessions from the last {days} days were found', vars: { days: firstRun.days }, fix: 'sessions appear here as soon as an agent with hooks installed starts' });
+    }
+    healthCache = { at: now(), cli, checks, failed: checks.filter((c) => c.status === 'fail').length };
+    return healthCache;
+  }
+  // Each one changes an agent's own config, so it runs only on an explicit click.
+  const doFix = fixes || {
+    'hooks:claude': () => installHooks('claude', { url: hubUrl, host: localHost || undefined, token }),
+    'hooks:codex': () => installHooks('codex', { url: hubUrl, host: localHost || undefined, token }),
+    statusline: () => installStatusline({ remember: rememberOriginal, forget: forgetOriginal, original: originalCommand }),
+  };
 
   // --- http -----------------------------------------------------------------
   function json(res, status, body) {
@@ -1265,6 +1350,22 @@ export function createHub({
       const { days } = await body();
       return json(res, 200, await backfill({ days: Number(days) > 0 ? Number(days) : 7 }));
     }
+    if (path === '/api/health' && req.method === 'GET') return json(res, 200, await healthReport({ fresh: url.searchParams.has('fresh') }));
+    if (path === '/api/health/fix' && req.method === 'POST') {
+      const { action } = await body();
+      if (!Object.hasOwn(doFix, action)) return json(res, 400, { error: 'unknown fix' });
+      if (action.startsWith('hooks:') && !hubUrl) return json(res, 409, { error: 'the hub does not know its own address; run the command instead' });
+      const out = await doFix[action]();
+      healthCache = null;
+      return json(res, 200, { ok: true, path: out?.path || null, changed: !!out?.changed });
+    }
+    if (path === '/api/health/push-test' && req.method === 'POST') return json(res, 200, await testPush(settings.env()));
+    if (path === '/api/settings' && req.method === 'GET') return json(res, 200, settings.view());
+    if (path === '/api/settings' && req.method === 'POST') {
+      const view = settings.update(await body());
+      healthCache = null;
+      return json(res, 200, view);
+    }
     if (path === '/api/cloud-scan' && req.method === 'POST') return json(res, 200, await scanCloudBranches());
     if (path === '/api/reconcile' && req.method === 'POST') {
       return json(res, 200, { lost: await reconcile(), settled: await settle() });
@@ -1477,6 +1578,8 @@ export function createHub({
     settle,
     refreshPr: (key, opts) => refreshPr(store.get(key), opts),
     backfill,
+    importIfEmpty,
+    healthReport,
     decide,
     listen: (port, host) => new Promise((ok) => server.listen(port, host, () => ok(server.address()))),
     listenDropBox,

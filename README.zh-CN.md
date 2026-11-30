@@ -36,11 +36,11 @@
 |---|---|---|---|
 | `git ls-remote` / `git fetch` | 你仓库自己的 remote，用你自己的 git 凭据 | 每分钟一次，用来找云端会话的分支 | `SESSION_BOARD_CLOUD_GIT=off` |
 | `gh pr list`、`gh repo list`（`gh` 未登录时改用 `https://api.github.com`） | GitHub，或 `GITHUB_API_URL` | 每轮结束时和每两分钟查 PR 状态；每十分钟查最近推送过的仓库 | `SESSION_BOARD_GITHUB=off`、`SESSION_BOARD_CLOUD_DISCOVER=off` |
-| 手机推送 | 你设置的 ntfy 主题或 webhook 地址 | 只有设置了 `SESSION_BOARD_NTFY` / `SESSION_BOARD_WEBHOOK` 才会发；默认不含命令文本，除非 `SESSION_BOARD_NOTIFY_DETAIL=1` | 不设置即可 |
+| 手机推送 | 你设置的 ntfy 主题或 webhook 地址 | 只有设置了推送目标（在设置里，或 `SESSION_BOARD_NTFY` / `SESSION_BOARD_WEBHOOK`）才会发；默认不含命令文本，除非 `SESSION_BOARD_NOTIFY_DETAIL=1` | 不设置即可 |
 | agent 自己的 CLI：`codex app-server`、`codex cloud list`、`claude -p`、`codex exec` / `codex queue` | 这些 CLI 本来就会连的地方（Anthropic、OpenAI） | 每 15 秒读一次 Codex 本机服务；Codex 云端任务只在 `SESSION_BOARD_CODEX_CLOUD=1` 时读；其余只在你从看板回复、运行分诊或要求恢复会话时才运行 | `SESSION_BOARD_CODEX_APP=off`；其余只在你点击时运行 |
 | `ssh -R` | 你指定的主机 | 只有运行 `session-board remote <ssh-host>` 把另一台机器的会话接过来时 | 不运行它 |
 
-另外，`doctor` 会拿 GitHub token 去 GitHub API 验证一次，加 `--push-test` 时会发一条测试推送。其余部分（hooks、命令桥、状态栏、MCP）都只和本机的 hub 通信。MIT 许可证。
+另外，`doctor` 会拿 GitHub token 去 GitHub API 验证一次，加 `--push-test` 时会发一条测试推送（设置里的测试按钮也一样）。其余部分（hooks、命令桥、状态栏、MCP）都只和本机的 hub 通信。MIT 许可证。
 
 ## 快速开始
 
@@ -75,8 +75,10 @@ npx session-board doctor
 
 它检查：Node 版本、hub 在当前平台上能否发现崩溃的会话、hub 是否可达、hook 事件能否到达看板、在看板做的决定能否回到 agent、命令桥能否找到 hub、两家 agent 的 hooks 是否装好且指向正确、各个 agent CLI 是不是验证过的版本、有没有 tmux、GitHub 登录状态、手机推送是否配置（加 `--push-test` 真发一条）。
 
+其中只看不改的检查也放进了看板：设置（⚙）→ 体检。每项显示状态；能在那里安全完成的修复（安装某个 agent 的 hooks、状态栏桥）有一个按钮，其余给出可复制的命令。不点按钮，agent 的配置一个字都不会改。有检查失败时，⚙ 按钮上会有一个红点。在第一个会话出现之前，空的处理台会把这些检查显示成一份简短的入门清单（hooks 装好没有、找到了哪些 agent、历史会话导入了没有；可选项折叠起来），之后清单自动消失。
+
 - 想先看效果：hub 运行时执行 `npx session-board demo`。
-- 装 hooks 之前就存在的会话：点“导入历史”，或执行 `npx session-board backfill`。
+- 装 hooks 之前就存在的会话：hub 第一次在空看板上启动时，会自动导入最近 7 天的会话。要再导入一次：设置 → 高级 → 导入历史，或执行 `npx session-board backfill`。
 - 检查安装情况：`npx session-board status`。
 - **在 tmux 里启动 agent**，才能从看板直接往它的终端里发消息。
 
@@ -163,7 +165,7 @@ hook 报告 agent 做了什么，但不一定是全部：hook 不触发的客户
 - **PR 状态没有对着真实 GitHub 验证过**：开发环境连不上 GitHub，只用模拟的接口和模拟的 `gh` 输出测过。
 - **rebase 合并且之后删了 PR 的情况**检测不到；没有 PR、直接推主干的 squash 也检测不到。
 - **云端会话需要一个云端访问得到的 hub。** Claude 云端会话的两条途径（见下）都是从云端往你的 hub 发；只监听 `127.0.0.1` 的 hub 云端够不着。从你自己的机器上没法列出云端会话：Claude Code 命令行只列本地会话。
-- **额度窗口要装状态栏转发才看得到**（见下），而且只有订阅用户才有这份数据；Codex 的额度看不到。
+- **Claude Code 的额度窗口要装状态栏转发才看得到**（见下），而且只有订阅用户才有这份数据。Codex 的窗口来自它的本机服务，只限 hub 自己的 `CODEX_HOME` 对应的账号。
 - 会话文件格式是各家的内部格式，随时可能变；读不懂的内容会被跳过，不会报错，但花费和历史导入可能因此失效。
 
 ## 几十到上百个会话
@@ -202,7 +204,9 @@ hook 报告 agent 做了什么，但不一定是全部：hook 不触发的客户
 
 ## 被限流时
 
-多个会话因用量上限停下，会合并成一张卡片，而不是一排失败。可以一次全部知悉，或者等额度恢复后一键让看板联系得上的那些“继续”。顶部显示近 5 小时各会话自己报告的花费总和：这是已经用掉的，不是还剩多少，看板不知道你的额度上限。
+多个会话因用量上限停下，会合并成一张卡片，而不是一排失败。可以一次全部知悉，或者等额度恢复后一键让看板联系得上的那些“继续”。
+
+当看板知道某个账号的某个窗口已经用完（报告 100% 并给出重置时间），这个账号下停下的、在等你的和在工作的会话会收进一张卡片，写明额度何时重置。它们离开待办队列，整个账号只提醒一次而不是每个会话各提醒一次，也不推送到手机；窗口重置后它们自己回到原处。看板只读：它从不切换账号，也不替你发送任何东西。顶部显示近 5 小时各会话自己报告的花费总和：这是已经用掉的，不是还剩多少，看板不知道你的额度上限。
 
 注意：从看板回复已退出的会话、以及分诊，走的都是无界面运行。有用户报告这种方式扣订阅额度更快，这一点我验证不了。我做过一次对照：同一句话，无界面花费 $0.0445，交互式 $0.1604，没有看出无界面在 token 上更贵，但只测了一次，而且无界面那次碰巧用上了缓存。
 
@@ -246,6 +250,14 @@ node bin/session-board.js install claude --statusline
 - 你原来的状态栏不会丢：转发器收到数据后，会用同样的输入运行你原来的命令并显示它的输出。`uninstall claude --statusline` 原样恢复。
 - 只有 claude.ai 订阅用户才有额度数据；用 API key 时只有上下文占用。
 - 用真实会话验证过：这个开发环境里拿到了“本周已用 27%”和重置时间。
+
+### 多个账号
+
+如果你同时用多个 Claude Code 或 Codex 账号（各自的 `CLAUDE_CONFIG_DIR` 或 `CODEX_HOME` 目录），看板会把它们的窗口分开：
+
+- **会话怎样对应到账号**：按它的对话记录所在的配置目录，hooks 和状态栏本来就会报告这个路径。对这台机器上的 Claude Code 目录，`.claude.json` 里记录的登录会被缩成一个简短的单向哈希，所以两个目录登录的是同一个账号时算作一个。Codex 的 `auth.json` 里有令牌，从不读取。这些都不会离开本机。
+- **你会看到**：顶部按账号显示各自的窗口；同一厂商有不止一个账号时，用目录名（`~/.claude-work`）区分，卡片上也会标出所属账号。没有依据可判断的会话（云端会话，或来自别的机器、没有记录路径的会话）显示为“未知账号”。
+- **局限**：Claude Code 的窗口只对最近跑过状态栏的账号可知。Codex 的窗口只对 hub 自己启动的 `codex app-server` 所用的账号可知。一个目录换登录到别的账号，一分钟内会被识别。
 
 ## Claude Code 云端会话
 
@@ -366,6 +378,8 @@ SESSION_BOARD_NTFY=https://ntfy.sh/你的主题 node bin/session-board.js up
 ```
 
 - `SESSION_BOARD_NTFY`：[ntfy](https://ntfy.sh) 的主题地址（可自建）。`SESSION_BOARD_WEBHOOK`：向任意地址 POST 一段 JSON。
+- **也可以全部在看板里设置**：设置（⚙）→ 手机推送，可以填推送目标、选推哪些情况、免打扰时段、等待时间、是否附带原文，还有一个发送测试推送的按钮。保存在 `~/.session-board/config.json`（只有你能读），不用重启就生效。已设置的环境变量永远优先：对话框里那一项会显示“由 SESSION_BOARD_… 设定”，不能在这里改。保存过的推送地址不会完整显示回页面，只显示主机和最后两个字符。`doctor` 读的是同一个文件。
+- 免打扰时段（`SESSION_BOARD_QUIET=22:00-08:00`）：这段时间里什么都不推，所有内容都留在看板上。
 - 默认只推权限、提问、出错、失联和 PR 问题；做完待验收不推。用 `SESSION_BOARD_NOTIFY_ON` 改。
 - **默认不带命令原文**：只说哪个会话、需要什么。命令和问题里可能有代码或密钥，而推送服务是别人的机器。确实想带上，设 `SESSION_BOARD_NOTIFY_DETAIL=1`。
 - 同时来很多个会合并成一条。每条都先等一会儿（`SESSION_BOARD_NOTIFY_DELAY`，4 秒；权限请求用 `SESSION_BOARD_NOTIFY_DELAY_PERMISSION`，10 秒），发出前再按会话的当前状态核对一遍：这期间已经答复、恢复运行、稍后处理或归档的，都不推。

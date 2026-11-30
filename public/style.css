@@ -313,6 +313,10 @@ button.mini { font-size: 11px; padding: 0 8px; margin-left: 8px; font-weight: 40
 .quota .q.warm { color: var(--accent); }
 .quota .q.hot { color: var(--urgent); font-weight: 600; }
 .quota, .quota .q { color: var(--muted); }
+/* accounts: the label on a card, the name before its windows, the group held at the limit */
+.quota .acct { color: var(--ink); }
+.account { padding: 0 6px; border: 1px solid var(--line); border-radius: 999px; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.card.batch.hold { border-color: var(--line); border-style: dashed; background: var(--card); }
 .compare { margin-top: 8px; }
 .compare .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin-top: 6px; }
 .compare .col { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; display: grid; gap: 6px; align-content: start; font-size: 13px; }
@@ -332,3 +336,31 @@ select.join { font: inherit; font-size: 12px; color: var(--ink); background: var
 .legend-tones [data-tone="working"] .swatch { background: var(--work); }
 .unsure-count { color: var(--unsure); }
 .cli-notice { font-size: 12px; color: var(--unsure); cursor: help; }
+/* ---- settings: health, phone push, first-run checklist ---- */
+#settings.attn { position: relative; border-color: var(--urgent); }
+#settings.attn::after { content: ''; position: absolute; top: -3px; right: -3px; width: 8px; height: 8px; border-radius: 50%; background: var(--urgent); }
+.settings-part { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 12px; }
+.settings-part h4 { margin: 0 0 6px; font-size: 14px; display: flex; align-items: center; gap: 4px; }
+details.settings-part > summary { font-size: 13px; }
+details.settings-part h4 { margin-top: 14px; }
+.setting.col { flex-direction: column; align-items: stretch; gap: 4px; }
+.setting.wrap, .row.wrap { flex-wrap: wrap; }
+.setting .row { display: flex; gap: 8px; align-items: center; }
+.setting input[type="url"] { flex: 1 1 auto; min-width: 0; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+.setting input[type="time"], .setting input.num { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; }
+.setting input.num { width: 6em; }
+.pick { display: inline-flex; align-items: center; gap: 6px; margin-right: 12px; }
+.envtag { font-size: 11px; color: var(--work); border: 1px solid var(--work); border-radius: 999px; padding: 0 8px; white-space: nowrap; }
+ul.health { list-style: none; margin: 6px 0; padding: 0; font-size: 13px; }
+ul.health .hsec { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; margin-top: 8px; }
+ul.health .hc { display: flex; gap: 8px; padding: 3px 0; }
+ul.health .hc > div { min-width: 0; overflow-wrap: anywhere; }
+ul.health .mark { width: 1em; flex: none; text-align: center; font-weight: 700; }
+ul.health .is-ok .mark { color: var(--ok); }
+ul.health .is-note .mark { color: var(--muted); }
+ul.health .is-fail .mark, ul.health .is-fail > div > span:first-child { color: var(--urgent); }
+.fixes { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 4px; }
+.fixes code { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; overflow-wrap: anywhere; }
+.fixes button.mini { margin-left: 0; }
+.firstrun { text-align: left; max-width: 60ch; margin: 18px auto 0; color: var(--ink); }
+.firstrun h4 { margin: 0 0 4px; font-size: 14px; }
