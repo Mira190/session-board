@@ -330,3 +330,30 @@ test('the board will not type into a terminal that is showing a permission or qu
   assert.deepEqual([(await row()).reply, (await row()).reply_blocked], ['tmux', false], 'typing is allowed again once the prompt is gone');
   await hub.close();
 });
+
+test('a request held before the hub restarted says so, instead of looking answerable or like any other', async () => {
+  const dbPath = join(mkdtempSync(join(tmpdir(), 'sb-')), 'board.db');
+  let { hub, post, get } = await start({ dbPath });
+  const ask = (command) => post('/ingest/claude', { session_id: 'h', cwd: '/nowhere', hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command } });
+  await post('/ingest/claude', { session_id: 'h', cwd: '/nowhere', hook_event_name: 'UserPromptSubmit', prompt: 'go' });
+  const before = ask('ls');
+  await until(async () => (await get('/api/sessions')).sessions[0].waiting?.decidable);
+  await hub.close(); // the old process hands its hook back on the way out
+  assert.deepEqual(await (await before).json(), {});
+
+  await new Promise((r) => setTimeout(r, 5)); // the new process starts strictly later
+  ({ hub, post, get } = await start({ dbPath }));
+  let s = (await get('/api/sessions')).sessions[0];
+  assert.equal(s.state, 'needs_input', 'still waiting in its terminal');
+  assert.equal(s.waiting.decidable, false);
+  assert.equal(s.waiting.capability, 'restarted');
+
+  // One asked of this process and handed back is just "terminal".
+  const again = ask('pwd');
+  const id = await until(async () => (await get('/api/sessions')).sessions[0].requests.find((r) => r.capability === 'live')?.id);
+  await post(`/api/requests/${id}`, { decision: 'terminal' });
+  await again;
+  s = (await get('/api/sessions')).sessions[0];
+  assert.deepEqual(s.requests.map((r) => r.capability), ['restarted', 'terminal']);
+  await hub.close();
+});

@@ -1005,6 +1005,8 @@ function nowBlock(s, d) {
       el('button', { className: 'primary', textContent: t('Answer'), onclick: () => answer(s) }),
       el('button', { textContent: t('Hand back to terminal'), title: t('Do not answer here; let it ask in its own terminal'), onclick: () => decide(s, 'terminal') }),
     );
+  } else if (s.state === 'needs_input' && s.waiting.capability === 'restarted') {
+    actions.append(el('span', { className: 'note', textContent: t('It was waiting before the hub restarted, so the board can no longer answer it: answer it in its own terminal (if it is still waiting there).') }));
   } else if (asking) {
     actions.append(el('span', { className: 'note', textContent: t('This question can only be answered in its own terminal right now.') }));
   } else if (s.state === 'needs_input' && s.waiting.kind === 'permission') {

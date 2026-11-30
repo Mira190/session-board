@@ -230,6 +230,8 @@ const ZH = {
   'Have it fix this': '让它去修', 'Open PR': '打开 PR', 'Got it (E)': '知道了 (E)', 'Leave it for now; the same problem will not remind you again': '先不管；同一个问题不会再提醒',
   'Answer': '回答', 'Hand back to terminal': '交回终端', 'Do not answer here; let it ask in its own terminal': '不在这里回答，让它在自己的终端里问你',
   'This question can only be answered in its own terminal right now.': '这个提问现在只能在它自己的终端里回答。',
+  'It was waiting before the hub restarted, so the board can no longer answer it: answer it in its own terminal (if it is still waiting there).':
+    '它在 hub 重启之前就在等你，看板已经没法替你回答：请到它自己的终端里回答（如果它还在那里等）。',
   'Allow (A)': '允许 (A)', 'Deny (D)': '拒绝 (D)', 'Allow {tool} for this session': '本会话都允许 {tool}',
   'Do not decide here; let it ask in its own terminal': '不在这里决定，让它在自己的终端里问你',
   '{label} will be allowed automatically in every session from now on.': '以后所有会话里{label}都自动允许。', 'this command': '这条命令',

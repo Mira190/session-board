@@ -126,6 +126,11 @@ export function createHub({
   const store = new Store(dbPath);
   const clients = new Set();
   const held = new Map(); // request id -> { res, key, tool, timer }
+  // Request ids this process handed out. A held request lives only in the
+  // process that holds it: one opened before a restart is still in the log,
+  // but its hook was answered (or cut off) when the old process went away.
+  const issued = new Set();
+  const bootTs = now();
   const hostNames = new Set([...LOCAL_NAMES, ...allowedHosts]);
 
   const isLocal = (s) => s.runtime !== 'cloud' && !!localHost && s.host === localHost;
@@ -153,9 +158,12 @@ export function createHub({
   const hookRoute = (s) => (s.agent === 'claude' && s.hooked && !s.exited && (s.state === 'working' || s.state === 'needs_input') ? 'hook' : null);
 
   // How an open request can still be answered: 'live' (its hook is waiting on
-  // us), 'message' (only by sending the session a message), or 'terminal'
-  // (only in the agent's own UI).
-  const capability = (s, r) => (r.id && held.has(r.id) ? 'live' : r.kind === 'pr' && replyRoute(s) ? 'message' : 'terminal');
+  // us), 'message' (only by sending the session a message), 'terminal' (only
+  // in the agent's own UI), or 'restarted' (it was held by the hub before it
+  // restarted, so only the agent's own UI can answer it now).
+  const capability = (s, r) => (r.id && held.has(r.id) ? 'live'
+    : r.id && !issued.has(r.id) && (r.ts ?? s.since) <= bootTs ? 'restarted'
+      : r.kind === 'pr' && replyRoute(s) ? 'message' : 'terminal');
   const ATTENTION = new Set(['needs_input', 'review', 'failed', 'unknown']);
   const full = (s) => ({
     ...s,
@@ -514,6 +522,7 @@ export function createHub({
   }
   function holdPermission(req, res, event, input) {
     const id = randomUUID().slice(0, 8);
+    issued.add(id);
     event.data.request_id = id;
     const s = ingest([event]);
     if (!s) return json(res, 200, {});
