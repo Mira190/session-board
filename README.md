@@ -15,7 +15,7 @@ When you run several agents in parallel, the bottleneck is your own attention. T
 | Not knowing who is waiting for you | State is scattered across terminals and web pages | Hooks push every session's events to one place, ordered into a single queue by "who should be handled first" |
 | Having to jump over to handle it | Management tools are read-only; actions can only be taken where the session lives | Approve or deny permissions here, answer multiple-choice questions here, reply to messages here, review changes here, click Accept here |
 | Re-loading the context after you jump over | The context is not in front of you when you switch sessions | The Workbench on the right shows it directly: what it is waiting for, what you said last, what it said last, what changed in the workspace |
-| Thinking it is working when it died long ago | A crashed process sends no event | Processes are checked periodically; if one cannot be found it is marked "Lost" and no longer shown as "Working" |
+| Thinking it is working when it died long ago | A crashed process sends no event | Processes are checked periodically; if one cannot be found it is marked "Lost" and no longer shown as "Working". One whose hooks went silent is shown as "Not confirmed", not as "Working" |
 | You become the messenger between sessions | Sessions cannot see each other | A read-only MCP server: any agent can check the board itself and wait for another session to finish |
 | Deciding the same thing dozens of times | Every session asks on its own | Identical requests are merged into one decision, which can become a rule that auto-allows them from now on |
 | Having to click on things already settled | Status only recognizes manual confirmation | A merged PR (squash merges included) counts as Accepted automatically; sessions untouched for a week after finishing are archived automatically |
@@ -73,7 +73,7 @@ Once it is running, run the self-check. It exercises each path on your machine a
 npx session-board doctor
 ```
 
-It checks the Node version, whether the hub can detect crashed sessions on this platform, that the hub is reachable, that a hook event reaches the board, that a decision made on the board gets back to the agent, that the command bridge finds the hub, that each agent's hooks are installed and point at the hub, whether tmux is present, the GitHub login, and whether phone push is configured (`--push-test` sends a real one).
+It checks the Node version, whether the hub can detect crashed sessions on this platform, that the hub is reachable, that a hook event reaches the board, that a decision made on the board gets back to the agent, that the command bridge finds the hub, that each agent's hooks are installed and point at the hub, whether each agent CLI is a verified version, whether tmux is present, the GitHub login, and whether phone push is configured (`--push-test` sends a real one).
 
 The checks that only look are also on the board, under Settings (⚙) → Health: each with its status, a button for the fixes that are safe to do from there (installing an agent's hooks, the status line bridge), and the command to copy for the rest. Nothing in an agent's config changes until you click. The ⚙ button carries a red dot while a check fails. Until the first session arrives, the empty Workbench shows the same checks as a short getting-started list (hooks installed, agents found, past sessions imported; optional extras folded), and the list goes away by itself.
 
@@ -106,18 +106,18 @@ Text the hub itself produces (phone pushes and the triage agent's notes) follows
 
 | | Claude Code local | Codex local | Cloud sessions |
 |---|---|---|---|
-| Automatic discovery, live status | ✅ Verified with real sessions | ⚠️ Implemented from the official docs, untested | ⚠️ The cloud environment must be able to reach your hub |
-| Approve / deny permissions in the board | ✅ Verified with real sessions | ⚠️ Untested | ❌ |
+| Automatic discovery, live status | ✅ Verified with real sessions | ✅ Verified with Codex 0.172 (see below) | ⚠️ The cloud environment must be able to reach your hub |
+| Approve / deny permissions in the board | ✅ Verified with real sessions | ✅ Verified with Codex 0.172: allow, deny with a reason, hand back to the terminal | ❌ |
 | Answer the agent's multiple-choice questions in the board | ✅ Verified with real sessions (single and multiple choice) | ❌ Unclear whether Codex has an equivalent mechanism | ❌ |
 | Agent reads the board through MCP | ✅ Verified with real sessions | ⚠️ Untested | ⚠️ Must be able to reach your hub |
-| Reply from the board (sessions in tmux) | ✅ Verified with real sessions | ⚠️ Untested | ❌ |
-| Reply from the board (exited sessions, continued in the background) | ✅ Verified with real sessions | ⚠️ Untested | ❌ |
+| Reply from the board (sessions in tmux) | ✅ Verified with real sessions | ✅ Verified with Codex 0.172 through `codex queue`; no tmux needed | ❌ |
+| Reply from the board (exited sessions, continued in the background) | ✅ Verified with real sessions | ⚠️ `codex queue` keeps the message until the session is next opened (verified); not continued in the background | ❌ |
 | See changes (shell-made ones too), mark files reviewed, test evidence | ✅ test evidence confirmed with a real session | ⚠️ Untested | ❌ |
 | Cost and tokens | ✅ Uses the numbers Claude Code records itself | ⚠️ Tokens only, format untested | ❌ |
 | Lost detection, history import | ✅ | ⚠️ Untested | ❌ |
 | PR status, auto-accept after merge | ⚠️ Tested against a simulated GitHub, not the real one | ⚠️ Same as left | ⚠️ The reporter must provide the repository and branch |
 
-"Verified with real sessions" means it was actually run with Claude Code 2.1.330. This development machine has no Codex, so the whole Codex column is written from the docs.
+"Verified with real sessions" means it was actually run with Claude Code 2.1.330. For Codex, "verified" means the real Codex 0.172.0 CLI (from npm) was run here: its terminal UI in tmux, `codex exec`, `codex queue` and its shared background server, with real hooks firing into a real hub. There was no OpenAI login, so its model calls were answered by a local stand-in server; what needs an account (usage windows, real model output, token counts) is not verified. The rest of the Codex column is untested. The verified versions are listed in one place, `src/versions.js` (see [States](#states-colours-and-how-sure-the-board-is)).
 
 A few behaviors worth knowing:
 
@@ -134,6 +134,29 @@ A few behaviors worth knowing:
 - **You cannot type into a terminal stopped at a confirmation prompt.** Text plus Enter would then be taken as the answer to that prompt, so the board refuses and asks you to handle the request first.
 - **It interrupts you only for things that block the agent.** Permissions, questions, failures and Lost sessions notify you; finished work awaiting review only adds to the count.
 
+## States, colours, and how sure the board is
+
+Every session is in one of five tones, drawn with the same colour and name in the Workbench, the Board and the Office, and explained by the legend at the bottom of the page. These meanings are kept stable from release to release; a new kind of state gets a new name, never an old colour with a new meaning.
+
+| Tone | Colour | Means | Where it goes |
+|---|---|---|---|
+| **Needs you** | red | Waiting on your answer (permission, question, PR problem), stopped on an error, or **Lost** (its process is gone) | The queue, in that order |
+| **Not confirmed** | amber, dashed | Shown as working, but its hooks have been silent for 3 minutes. It may be on a long command, or waiting for you on something the hooks did not report | The end of the queue, after everything certain; counted apart in the header, never notified |
+| **To review** | green | The agent says it is done; you have not accepted it | The queue, after what blocks an agent |
+| **Working** | blue | Its hooks confirm it is working | Not in the queue |
+| **Idle / ended** | grey | Waiting for a new job, snoozed, or exited | Not in the queue |
+
+Hooks report what the agent does, but not always everything: a client where hooks do not fire, a hook that failed, or a prompt raised where hooks are not told about it (such as a subagent's permission request) all look the same from the board: silence. Silence only means something while a session is shown as working, because a working agent reports every tool call; a session waiting on you, finished or idle is expected to be quiet. So the board keeps the time of each session's last hook and, after 3 minutes of silence while working, stops claiming "working" and says **"May be waiting for you — not confirmed by hooks"**, with what it knows:
+
+- which tool call has had no result, and for how long (from the hooks, or from the end of the session's transcript);
+- whether the transcript shows the turn actually finished (the end-of-turn hook was lost);
+- whether the transcript is still being written while no hooks arrive (its hooks are not reaching the board);
+- whether the lost-session check still sees its process running in its folder.
+
+Only the last 64 KB of a Claude Code transcript is read, for local sessions in that state, at most once a minute. None of it changes the session's state: the next hook clears the doubt, and what to do is your call. A session whose process is gone is **Lost**, not "Not confirmed". The API carries this as `trust` (`confirmed`, `unconfirmed`, `lost`, or `null` for sessions known only from a listing or git) and `doubt`; the MCP server as `state_confirmed`.
+
+**Agent CLI versions.** The versions the board was verified with are listed in one place, `src/versions.js` (today: Claude Code 2.1.330 and Codex 0.172.0). At start the hub runs each CLI's `--version` (then at most once an hour), and `doctor` does the same. When the installed version is not on the list, the hub's start-up output, `doctor` and the board's header say so. It never blocks anything: the hook format is usually stable, but if a state looks wrong, that is the first place to look. Each verified version has a recorded hook sequence in `test/fixtures/` with the states it must produce, replayed by the tests; the tests fail if the list and the recordings disagree.
+
 ## Known limitations
 
 - **For live sessions not in tmux, the board cannot type into them.** Such sessions can only be watched and have permissions approved; replies have to go back to the terminal.
@@ -142,7 +165,8 @@ A few behaviors worth knowing:
 - **PR status has not been verified against the real GitHub**: the development environment cannot reach GitHub, so it was tested only with a simulated API and simulated `gh` output.
 - **Rebase merges where the PR was deleted afterwards** are not detected; squash merges with no PR, pushed straight to the trunk, are not detected either.
 - **Cloud sessions need a hub the cloud can reach.** Both routes for Claude cloud sessions (below) post from the cloud to your hub; a hub on `127.0.0.1` cannot be reached. There is no way to list them from your own machine: the Claude Code CLI lists only local sessions.
-- **Claude Code's quota windows need the status line bridge** (below), and only subscribers have that data. Codex's windows come from its local server, for the account in the hub's own `CODEX_HOME` only.
+- **Claude Code's quota windows need the status line bridge** (below), and only subscribers have that data. Codex's windows come from its local server when Codex is logged in, for the account in the hub's own `CODEX_HOME` only; without a login here, only the "login required" answer was verified, so the Codex numbers themselves have not been seen.
+- **Codex sessions are never typed into through tmux.** Codex runs every hook in a shared background server whose environment belongs to the terminal that started it, so a hook cannot tell which terminal a session is in. Codex sessions are identified only by the ids in the hook payload, and replies go through `codex queue`.
 - Session file formats are each vendor's internal formats and can change at any time; content that cannot be understood is skipped without an error, but cost and history import may stop working because of it.
 
 ## Dozens to hundreds of sessions
@@ -326,12 +350,15 @@ What was verified, and what was not:
 
 ## Codex
 
-Most of this column is still checked against the documentation and the program itself, not against a logged-in real session. Installing Codex 0.171 here confirmed:
+Verified with Codex 0.172.0 (`npm i -g @openai/codex`, linux x64), run for real here with no OpenAI login: two terminal UIs in tmux, `codex exec`, `codex queue` and the shared background server, with session-board's own hooks and hub. Model calls went to a local stand-in for the model API, so turns, tool calls and approvals were real Codex behaviour while the model's words were scripted. The recorded answers and hook payloads are kept in `test/fixtures/codex-0.172/` and replayed by the tests.
 
-- its binary contains the hook event and field names we rely on, and `codex resume` / `codex exec resume` exist;
-- **replying needs no tmux**: Codex has an official `codex queue`, which the board uses to hand a message to an existing session;
-- **it has no "command failed" event**: so test evidence for Codex sessions is shown only when its response carries an explicit exit status, and a failure is never shown as a pass;
-- **Sessions read from Codex's own local server (on by default)**: Codex's desktop app and IDE extension sit on the same local server (`codex app-server`), whose protocol Codex generates itself. The hub asks it every 15 seconds and gets **every** Codex session on this machine, whether it was started from the terminal, the IDE or the desktop app, with its status, including "waiting on approval" and "waiting on user input"; it can also read the account's **usage windows**. No hooks are needed for this. The handshake, the thread listing and the "login required" answer for usage were verified against real Codex 0.171; a populated thread list was not (no login here), and the field names come from its generated protocol definition. The protocol is marked experimental. Turn it off with `SESSION_BOARD_CODEX_APP=off`.
+- **Hooks**: Codex accepts the `hooks.json` that `install codex` writes; it lists all 11 events with no warnings. They do not run until you trust them with `/hooks` in Codex; `doctor` asks Codex whether it has. Seen firing: SessionStart, UserPromptSubmit, PreToolUse, PermissionRequest, PostToolUse, Stop, Interrupt, SessionEnd. Not seen: PreCompact, SubagentStart, SubagentStop.
+- **Approvals from the board**: while the PermissionRequest hook is waiting, the Codex terminal shows "Running hooks" and no prompt of its own, so the board only holds a request while a board page is open. Allow, deny with a reason (Codex shows "Blocked by hook" and the reason) and "answer in the terminal" (Codex then shows its own prompt) all work.
+- **Codex runs hooks in a shared background server.** The terminal UI starts it once and runs every later session in it, so every hook carries the environment of the first terminal (a session in tmux pane %2 reported pane %1). The board therefore ignores terminal information in Codex hooks and never types into a Codex session through tmux. Quitting the terminal UI does not end the session: it keeps running in that server, and no SessionEnd is sent.
+- **Replying**: `codex queue --thread <id> --message <text> --resume` delivers into an open session at once. When no background server is running it still queues but cannot start the session; Codex keeps the message and runs it when the session is next opened (`codex resume`), and the board says so instead of "sent".
+- **No "command failed" event**: a failed command arrives as an ordinary PostToolUse whose response is the plain output, with no exit status. So test evidence for Codex sessions stays "unknown"; a failure is never shown as a pass.
+- **Sessions read from Codex's own local server (on by default)**: the hub asks Codex every 15 seconds for **every** Codex session on this machine, whichever client started it, with "waiting on approval" and "waiting on user input", and for the account's usage windows. Only the background server knows which sessions are running: a separate `codex app-server` reads the same sessions from disk and reports all of them as not loaded. So the hub reads from the background server when one is running (through `codex app-server proxy`) and falls back to a separate `codex app-server` otherwise; it never starts the background server itself. It only calls read-only methods (list sessions, read usage, list hooks), so it never resumes a session or holds its writer lock, and it is just one more client next to the terminals. Usage windows answered "login required" here; with a login they are read but have not been seen. The protocol is marked experimental. Turn it off with `SESSION_BOARD_CODEX_APP=off`.
+- **Not verified**: anything that needs a logged-in account (usage numbers, token counts), the IDE extension and the desktop app as clients, multiple-choice questions, MCP, compaction and subagent hooks, history import, Windows and macOS.
 - **Codex cloud tasks (optional, off by default)**: with `SESSION_BOARD_CODEX_CLOUD=1` the hub lists cloud tasks every two minutes through the official `codex cloud list --json`. That is the sanctioned route; no private API. But the shape of that JSON is undocumented and could not be checked here without a login, so it is read tolerantly by common field names; run `node bin/session-board.js codex-cloud` first to see what it makes of your real data.
 
 ## Sessions on another machine
@@ -461,7 +488,7 @@ For the design rationale see the [research report](reports/session-management-su
 
 ## What's next
 
-1. Verify the whole Codex column with real Codex.
+1. Verify the rest of the Codex column with a logged-in Codex: usage windows, token counts, MCP, questions, the IDE and desktop app.
 2. Verify PR status against the real GitHub.
 3. Attribute changes made through the command line to sessions as well (one worktree per task).
 6. Side-by-side comparison of tasks: today you click a row to switch and look, and cannot yet put the changes of two versions side by side.

@@ -80,10 +80,20 @@ test('per-account windows; an exhausted account\'s sessions leave the queue unti
   assert.equal(snap.accounts.find((a) => a.label === '~/.claude').exhausted_until, null);
   assert.deepEqual(snap.queue, ['claude:p2'], 'the exhausted account\'s waiting and stopped sessions are on hold, the other account\'s are not');
 
+  // Silent for a while: the held one is expected to be (its limit says why), the other is not confirmed any more.
+  t += 4 * 60 * 1000;
+  snap = await get();
+  const w1 = snap.sessions.find((x) => x.session_id === 'w1');
+  assert.deepEqual([w1.trust, w1.doubt], ['confirmed', null], 'the hold wins over the doubt');
+  assert.equal(snap.sessions.find((x) => x.session_id === 'p').trust, 'unconfirmed');
+  assert.deepEqual(snap.queue, ['claude:p2', 'claude:p'], 'held sessions stay out of the queue; the unconfirmed one comes last');
+
   t = reset * 1000 + 1;
   snap = await get();
   assert.equal(snap.accounts.find((a) => a.label === '~/.claude-work').exhausted_until, null, 'after the reset the hold lifts by itself');
-  assert.deepEqual(snap.queue.sort(), ['claude:p2', 'claude:w2', 'claude:w3']);
+  assert.deepEqual(snap.queue.slice(0, 3).sort(), ['claude:p2', 'claude:w2', 'claude:w3']);
+  // An hour without hooks: the two "working" ones are no longer confirmed, and come last.
+  assert.deepEqual(snap.queue.slice(3).sort(), ['claude:p', 'claude:w1']);
   await hub.close();
 });
 

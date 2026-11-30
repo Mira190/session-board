@@ -9,9 +9,9 @@ import { basename, extname, isAbsolute, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.js';
 import { fromHook } from './adapters/hooks.js';
-import { attentionQueue, prAlertKey } from './reduce.js';
+import { attentionQueue, prAlertKey, trustOf, SILENT_MS } from './reduce.js';
 import { liveAgents, orphanReason, livenessOf } from './reconcile.js';
-import { scanHistory, usageFor } from './transcripts.js';
+import { scanHistory, usageFor, transcriptTail } from './transcripts.js';
 import { createGitHub } from './github.js';
 import { ruleMatches, ruleProblem, stemOf } from './rules.js';
 import { createNotifier, testPush } from './notify.js';
@@ -130,8 +130,9 @@ export function createHub({
   cli = 'session-board', // how the human runs this CLI here, for commands the page offers to copy
   boardUrl = '',
   ignoreCwds = [], // sessions running here are not shown (the triage runner's own)
-  codexApp = null, // { poll: async () => ({ threads, limits }) | null } reads Codex's own local server
+  codexApp = null, // { poll: async () => ({ threads, limits, live }) | null, close? } reads Codex's own local server
   cloudGit = null, // { cacheRoot, dirs: () => [...] } turns on finding cloud sessions through git
+  versions = null, // async () => installed agent CLI versions (versions.js detectVersions); off by default
   accounts = createAccounts(), // which subscription account each session runs under
   launch = (cmd, args, cwd) => {
     // An agent CLI that cannot be started (not on PATH; on Windows, an npm
@@ -192,7 +193,7 @@ export function createHub({
       // The kind of command this is, when a rule for the whole kind is possible.
       stem: s.waiting.kind === 'permission' ? stemOf(s.waiting.detail) : null,
     },
-    quiet: s.state === 'working' && now() - s.last_event_ts > QUIET_MS,
+    ...trustView(s),
     local: isLocal(s),
     reply: replyRoute(s),
     reply_blocked: isLocal(s) && !!s.tmux?.pane && promptOpen(s),
@@ -249,6 +250,20 @@ export function createHub({
     }
     throw fail(502, 'tmux refused to open a window');
   }
+  // How far its state can be trusted (reduce.js trustOf), with the evidence the
+  // hub has gathered since its hooks went silent. `quiet` is kept for readers
+  // of the API: it is the "unconfirmed" case.
+  const tails = new Map(); // key -> { at, mtime, pending, ended } transcript ends read while it was silent
+  const aliveAt = new Map(); // key -> when the process check last found its process (folder known)
+  const trustView = (s) => {
+    const heard = s.last_work_ts || s.last_event_ts;
+    const tail = tails.get(s.key);
+    const { trust, doubt } = trustOf(s, now(), { alive: aliveAt.get(s.key) >= heard ? true : null, tail: tail?.at >= heard ? tail : null });
+    // Held by its account's usage limit: it is expected to be silent until the
+    // reset, and the board already says why. The hold wins over the doubt.
+    if (trust === 'unconfirmed' && heldByLimit(s)) return { trust: 'confirmed', doubt: null, quiet: false };
+    return { trust, doubt, quiet: trust === 'unconfirmed' };
+  };
   // What a triage note is about: this state of this session, since this moment.
   const itemId = (s) => `${s.key}@${s.waiting?.kind || s.state}@${s.since}`;
   // The board row: everything a card, the queue and the office need, and
@@ -404,7 +419,7 @@ export function createHub({
   const snapshot = () => {
     refreshTasks();
     const sessions = store.list().filter((s) => !s.archived).map(view);
-    return { now: now(), sessions, queue: queueOf(sessions), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(sessions), liveness: livenessView() };
+    return { now: now(), sessions, queue: queueOf(sessions), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(sessions), liveness: livenessView(), cli_versions: cliVersions };
   };
 
   // Live updates are deltas: a client gets the full picture once, then only
@@ -441,7 +456,7 @@ export function createHub({
       dirty.clear();
       if (!clients.size || (!changed.length && !removed.length && !quotaChanged)) return;
       const live = store.list().filter((x) => !x.archived).map(view);
-      const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: queueOf(live), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(live), liveness: livenessView() })}\n\n`;
+      const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: queueOf(live), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(live), liveness: livenessView(), cli_versions: cliVersions })}\n\n`;
       for (const res of clients) res.write(msg);
     }, TICK_MS);
   };
@@ -699,7 +714,10 @@ export function createHub({
       const out = await new Promise((resolve) => execFile('codex', ['queue', '--thread', s.session_id, '--message', text, '--resume'],
         { cwd: s.cwd && existsSync(s.cwd) ? s.cwd : undefined, timeout: 20_000 }, (err, stdout, stderr) => resolve({ err, text: `${stdout || ''}${stderr || ''}`.trim() })));
       if (out.err) throw Object.assign(new Error(`codex queue failed: ${out.text.split('\n').pop() || out.err.message}`), { status: 502 });
-      return done({ via: 'queue' });
+      // Queued, but no Codex server has the session open to run it (no
+      // daemon). Codex keeps it and runs it when the session is next opened
+      // (verified on 0.172); the board says so rather than "sent".
+      return done({ via: /could not resume/i.test(out.text) ? 'queue-held' : 'queue' });
     }
     if (route === 'headless') {
       if (!s.cwd || !existsSync(s.cwd)) throw Object.assign(new Error('the session directory no longer exists'), { status: 409 });
@@ -933,7 +951,7 @@ export function createHub({
       dirty.add('__quota__');
       broadcast({});
     }
-    return { threads: snap.threads.length, limits: !!snap.limits };
+    return { threads: snap.threads.length, limits: !!snap.limits, live: !!snap.live };
   }
   let codexLimits = null;
   const codexScanner = codexApp ? setInterval(() => scanCodex().catch(() => {}), 15_000) : null;
@@ -964,6 +982,8 @@ export function createHub({
     let lost = 0;
     for (const s of suspects) {
       const reason = orphanReason(s, procs);
+      // Seen running, in its own folder: its silence is not a crash.
+      if (!reason && mode === 'full') aliveAt.set(s.key, now());
       if (!reason) continue;
       emit(s, 'session.lost', { reason });
       lost += 1;
@@ -1026,9 +1046,47 @@ export function createHub({
     return settled;
   }
 
+  // Sessions shown as working whose hooks went silent: read the end of their
+  // transcript (local ones only, 64 KB at most, a few per minute) for what
+  // the hooks did not say. Evidence for the human, never a state change.
+  async function probeSilent({ max = 20 } = {}) {
+    let read = 0;
+    for (const s of store.list()) {
+      const silent = !s.archived && s.hooked && s.state === 'working' && now() - (s.last_work_ts || s.last_event_ts) >= SILENT_MS;
+      if (!silent) {
+        tails.delete(s.key);
+        aliveAt.delete(s.key);
+        continue;
+      }
+      if (!isLocal(s) || !s.transcript || read >= max) continue;
+      read += 1;
+      const tail = await transcriptTail(s.agent, s.transcript).catch(() => null);
+      const was = tails.get(s.key);
+      if (tail) tails.set(s.key, { at: now(), ...tail });
+      else tails.delete(s.key);
+      const sig = (x) => (x ? JSON.stringify([x.mtime, x.pending, x.ended]) : '');
+      if (sig(tail) !== sig(was)) broadcast({ key: s.key });
+    }
+    return read;
+  }
+  // Installed agent CLI versions against the ones the board was verified with.
+  let cliVersions = null;
+  async function checkVersions() {
+    if (!versions) return null;
+    const next = await versions().catch(() => null);
+    if (next && JSON.stringify(next) !== JSON.stringify(cliVersions)) {
+      cliVersions = next;
+      dirty.add('__quota__'); // re-sends the top-level fields
+      broadcast({});
+    }
+    return cliVersions;
+  }
+  checkVersions();
+
   const reconciler = setInterval(() => {
-    reconcile().catch(() => {});
+    reconcile().catch(() => {}).then(() => probeSilent()).catch(() => {});
     settle().catch(() => {});
+    checkVersions();
   }, 60_000);
   reconciler.unref();
 
@@ -1160,7 +1218,10 @@ export function createHub({
       // The triage runner is itself an agent session; it stays off the board.
       if (payload.cwd && ignoreCwds.includes(payload.cwd)) return json(res, 200, {});
       const q = url.searchParams;
-      const tmux = q.get('tmux_pane') && q.get('tmux_socket')
+      // Codex runs hooks in a shared background server, so a terminal named
+      // in a Codex hook's environment belongs to whichever terminal started
+      // that server, not to this session. Never target it.
+      const tmux = hook[1] === 'claude' && q.get('tmux_pane') && q.get('tmux_socket')
         ? { socket: q.get('tmux_socket'), pane: q.get('tmux_pane') }
         : null;
       // A hook running inside a Claude Code cloud container names its cloud
@@ -1561,6 +1622,8 @@ export function createHub({
     snapshot,
     ingest,
     reconcile,
+    probeSilent,
+    checkVersions,
     scanCodex,
     scanCloudBranches,
     settle,
@@ -1577,6 +1640,7 @@ export function createHub({
         clearInterval(reconciler);
         clearInterval(cloudScanner);
         clearInterval(codexScanner);
+        codexApp?.close?.();
         clearTimeout(pending);
         clearTimeout(orphanTimer);
         for (const id of [...held.keys()]) release(id);

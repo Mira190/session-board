@@ -1,0 +1,13 @@
+{
+  "agent": "claude",
+  "version": "2.1.330",
+  "about": "Recorded from a real session: AskUserQuestion answered in the terminal while the board held the permission request.",
+  "states": [
+    "UserPromptSubmit:working",
+    "PreToolUse:needs_input(question)",
+    "PermissionRequest:needs_input(question)",
+    "Notification:needs_input(question)",
+    "PostToolUse:working",
+    "Stop:review"
+  ]
+}

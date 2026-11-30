@@ -84,6 +84,56 @@ export async function usageFor(agent, path) {
   return agent === 'claude' ? claudeUsage(lines) : codexUsage(lines);
 }
 
+// What a Claude Code transcript ends with, from its last few entries: the
+// tool call still waiting for its result, if any (the agent may be running it,
+// or showing a prompt hooks did not report), or whether its last word was a
+// reply (the turn is over, whatever the hooks said). Subagent entries are
+// skipped: only the main conversation decides whether it is blocked.
+export function claudeTail(lines) {
+  const pending = new Map(); // tool_use id -> { tool, ts }
+  let last = null; // 'tool' | 'reply' | 'user'
+  for (const l of lines) {
+    if (l.isSidechain || (l.type !== 'assistant' && l.type !== 'user')) continue;
+    const content = Array.isArray(l.message?.content) ? l.message.content : null;
+    const ts = Date.parse(l.timestamp) || null;
+    if (l.type === 'assistant' && content) {
+      const uses = content.filter((c) => c?.type === 'tool_use' && c.id);
+      for (const u of uses) pending.set(u.id, { tool: typeof u.name === 'string' ? u.name : null, ts });
+      if (uses.length) last = 'tool';
+      else if (content.some((c) => c?.type === 'text' && typeof c.text === 'string' && c.text.trim())) last = 'reply';
+    } else if (l.type === 'user') {
+      for (const c of content || []) if (c?.type === 'tool_result') pending.delete(c.tool_use_id);
+      last = 'user';
+    }
+  }
+  return { pending: [...pending.values()][0] || null, ended: last === 'reply' && !pending.size };
+}
+
+// Reads only the end of the file, so it stays cheap however long the session
+// has run. -> { mtime, pending, ended } or null (unreadable, or a format this
+// does not know: only Claude Code's has been checked against real files).
+const PEEK = 64 << 10;
+export async function transcriptTail(agent, path, { bytes = PEEK } = {}) {
+  if (agent !== 'claude' || !path) return null;
+  const fh = await open(path, 'r');
+  try {
+    const { size, mtimeMs } = await fh.stat();
+    const start = Math.max(0, size - bytes);
+    const buf = Buffer.alloc(size - start);
+    await fh.read(buf, 0, buf.length, start);
+    const lines = [];
+    const raw = buf.toString('utf8').split('\n');
+    if (start > 0) raw.shift(); // partial first line
+    for (const line of raw) {
+      if (!line) continue;
+      try { lines.push(JSON.parse(line)); } catch { /* torn write */ }
+    }
+    return { mtime: Math.round(mtimeMs), ...claudeTail(lines) };
+  } finally {
+    await fh.close();
+  }
+}
+
 const textOf = (content) => {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content) || content.some((c) => c?.type === 'tool_result')) return null;
