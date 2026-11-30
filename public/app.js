@@ -173,10 +173,6 @@ function describeState(s) {
 const CLIENT = { vscode: 'IDE', appServer: 'desktop app', exec: 'headless' };
 const where = (s) => [s.client && CLIENT[s.client] ? t(CLIENT[s.client]) : null, s.host, s.repo || (s.cwd || '').split('/').pop(), s.branch].filter(Boolean).join(' · ');
 const agentName = (s) => (s.agent === 'claude' ? 'Claude' : s.agent === 'codex' ? 'Codex' : s.agent);
-const resumeCommand = (s) => {
-  const cd = s.cwd ? `cd ${JSON.stringify(s.cwd)} && ` : '';
-  return s.agent === 'claude' ? `${cd}claude --resume ${s.session_id}` : `${cd}codex resume ${s.session_id}`;
-};
 const prWhat = (problem) => ({
   checks: t('PR checks failing'), review: t('PR changes requested'), 'checks+review': t('PR checks failing and changes requested'),
 }[problem] || t('PR needs attention'));
@@ -225,6 +221,7 @@ function advance(fromKey) {
   const rest = snap.queue.filter((k) => k !== fromKey);
   pinned = false;
   if (rest.length) select(rest[0], false);
+  else if (cardOpen) closeCard(); // phone: nothing else waiting, back to the inbox
 }
 
 async function act(s, fn, { thenNext = true } = {}) {
@@ -292,11 +289,19 @@ async function send(s) {
 }
 
 function copy(text, button) {
-  navigator.clipboard?.writeText(text).then(() => {
+  const done = () => {
     const old = button.textContent;
     button.textContent = t('Copied');
     setTimeout(() => (button.textContent = old), 1200);
-  });
+  };
+  // The clipboard API exists only on https or localhost; a phone reaching the
+  // hub over plain http on your own network gets the older way.
+  if (navigator.clipboard && isSecureContext) return navigator.clipboard.writeText(text).then(done, () => {});
+  const area = el('textarea', { value: text, readOnly: true, style: 'position:fixed;opacity:0' });
+  document.body.append(area);
+  area.select();
+  try { if (document.execCommand('copy')) done(); } catch { /* the command stays on screen to copy by hand */ }
+  area.remove();
 }
 
 // ------------------------------------------------------------------ lists --
@@ -1110,20 +1115,16 @@ function diffView(diff) {
 
 function replyBox(s) {
   if (!s.reply) {
-    if (s.reply_blocked) return el('p', { className: 'note', textContent: t('Its terminal is stopped on the request above: anything typed there now would be taken as the answer to it. Handle the request first, then reply.') });
-    if (s.runtime === 'cloud' || !s.local) return el('p', { className: 'note', textContent: t('This session is not on this machine; reply from its own interface.') });
-    return el('div', {},
-      el('p', { className: 'note', textContent: t('It runs in a terminal the board cannot type into (not tmux). Sessions started inside tmux can be replied to from here.') }),
-      el('div', { className: 'actions' },
-        el('button', { textContent: t('Copy attach command'), title: resumeCommand(s), onclick: (e) => copy(resumeCommand(s), e.currentTarget) })),
-    );
+    if (s.reply_blocked) return el('p', { className: 'note reply-part', textContent: t('Its terminal is stopped on the request above: anything typed there now would be taken as the answer to it. Handle the request first, then reply.') });
+    if (s.runtime === 'cloud' || !s.local) return el('p', { className: 'note reply-part', textContent: t('This session is not on this machine; reply from its own interface.') });
+    return el('p', { className: 'note reply-part', textContent: t('It runs in a terminal the board cannot type into (not tmux). Sessions started inside tmux can be replied to from here.') });
   }
   const area = el('textarea', {
     id: 'reply', placeholder: t('Tell it what to do next…'), value: drafts.get(s.key) || '',
     oninput: (e) => drafts.set(s.key, e.target.value),
     onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(s); } },
   });
-  return el('div', { className: 'reply' }, area,
+  return el('div', { className: 'reply reply-part' }, area,
     el('div', { className: 'actions' },
       el('button', { className: 'primary', textContent: pendingOf(s.key).length ? t('Send with {n} review comment(s)', { n: pendingOf(s.key).length }) : t('Send'), onclick: () => send(s) }),
       el('span', { className: 'note', textContent: (s.reply === 'tmux' ? t('Goes straight into its tmux window.')
@@ -1436,18 +1437,18 @@ function renderBench() {
     taskStrip(s),
     nowBlock(s, d),
 
-    s.last_prompt && el('h3', { textContent: t('What you said last') }),
-    s.last_prompt && el('div', { className: 'prose', textContent: s.last_prompt }),
-    s.last_message && s.state !== 'review' && s.last_message !== d.detail && el('h3', { textContent: t('What it said last') }),
-    s.last_message && s.state !== 'review' && s.last_message !== d.detail && el('div', { className: 'prose', textContent: s.last_message }),
+    s.last_prompt && el('h3', { className: 'said', textContent: t('What you said last') }),
+    s.last_prompt && el('div', { className: 'prose said', textContent: s.last_prompt }),
+    s.last_message && s.state !== 'review' && s.last_message !== d.detail && el('h3', { className: 'said', textContent: t('What it said last') }),
+    s.last_message && s.state !== 'review' && s.last_message !== d.detail && el('div', { className: 'prose said', textContent: s.last_message }),
 
     branchBlock(s, detail),
     briefBlock(s, detail.brief),
     conflictBlock(s, detail.conflicts),
     reviewPanel(s, diff, scope),
 
-    el('h3', { textContent: t('Reply') }),
-    s.outgoing && el('div', { className: s.undelivered ? 'warn' : 'note' },
+    el('h3', { className: 'reply-part', textContent: t('Reply') }),
+    s.outgoing && el('div', { className: `${s.undelivered ? 'warn' : 'note'} reply-part` },
       s.outgoing.via === 'hook' ? t('Waiting for its turn to end, then it gets:')
       : s.outgoing.via === 'queue-held' ? t('Codex is holding this: no Codex process has the session open, so it runs when the session is next opened (codex resume):')
       : s.undelivered
@@ -1455,6 +1456,7 @@ function renderBench() {
         : t('Sent, waiting for it to receive:'),
       el('span', { className: 'prose', textContent: ` ${s.outgoing.text}` })),
     replyBox(s),
+    takeoverBlock(s),
 
     s.auto_allow.length > 0 && el('h3', { textContent: t('Tools auto-allowed in this session') }),
     s.auto_allow.length > 0 && el('div', {}, s.auto_allow.map((tool) =>
@@ -1471,6 +1473,7 @@ function renderBench() {
           el('span', { textContent: [e.type, x.tool, x.kind, x.decision, x.by, x.source, x.reason, x.error, e.late && t('(late, not used)')].filter(Boolean).join(' · ') }));
       }))),
   ].filter(Boolean));
+  if (narrow.matches && cardOpen) phoneCard(bench, s);
 
   if (typing) {
     const field = document.getElementById(typing.id);
@@ -1525,9 +1528,85 @@ function select(key, byHuman) {
   if (byHuman) {
     pinned = true;
     if ($('#app').dataset.view === 'board') setView('inbox'); // the board has no workbench
+    openCard();
   }
+  if (cardOpen) scrollTo(0, 0);
   render();
   $(`.card[data-key="${CSS.escape(key)}"]`)?.scrollIntoView({ block: 'nearest' });
+}
+
+// ------------------------------------------------------------------ phone --
+// On a narrow screen the board is an inbox: the list, or one card at a time
+// with its decision on top (allow or deny, the question's options, a short
+// reply, acknowledge). Its changes, review and history fold away below. The
+// phone's own Back gesture returns from a card to the list.
+const narrow = matchMedia('(max-width: 640px)');
+let cardOpen = false;
+const moreOpen = new Set(); // keys whose folded part is open
+function openCard() {
+  if (!narrow.matches) return;
+  if (!cardOpen) history.pushState({ sbCard: true }, '');
+  cardOpen = true;
+  paint.bench = null;
+  render();
+}
+function closeCard() {
+  if (history.state?.sbCard) return history.back(); // popstate does the rest
+  cardOpen = false;
+  paint.bench = null;
+  render();
+}
+addEventListener('popstate', () => { if (cardOpen) { cardOpen = false; paint.bench = null; render(); } });
+narrow.addEventListener('change', () => { paint.bench = null; render(); });
+const nextWaiting = (key) => {
+  const q = snap.queue;
+  return q.length ? q[(q.indexOf(key) + 1) % q.length] : null;
+};
+function phoneCard(bench, s) {
+  const kids = [...bench.children];
+  const now = kids.findIndex((n) => n.classList.contains('now'));
+  const after = kids.slice(now + 1);
+  const is = (cls) => (n) => n.classList.contains(cls);
+  const rest = [...kids.filter((n) => is('taskstrip')(n) || is('taskjoin')(n)), ...after.filter((n) => !is('reply-part')(n) && !is('said')(n))];
+  const next = nextWaiting(s.key);
+  bench.prepend(el('div', { className: 'phonebar' },
+    el('button', { className: 'back', textContent: t('‹ Inbox'), onclick: closeCard }),
+    next && next !== s.key && el('button', { textContent: t('Next waiting ›'), onclick: () => select(next, true) })));
+  bench.append(...after.filter(is('reply-part')), ...after.filter(is('said')));
+  if (rest.length) {
+    bench.append(el('details', {
+      className: 'phone-more', open: moreOpen.has(s.key),
+      ontoggle: (e) => (e.currentTarget.open ? moreOpen.add(s.key) : moreOpen.delete(s.key)),
+    }, el('summary', { textContent: t('Changes, review, history') }), ...rest));
+  }
+}
+
+// Continue a session in its agent's own CLI: the exact command to paste and,
+// when the hub can, a new tmux window opened in the session's folder. The hub
+// builds both from what it recorded; nothing typed here reaches a shell.
+function takeoverBlock(s) {
+  const tk = s.takeover;
+  if (!tk) return null;
+  const open = async (button) => {
+    if (tk.running && !confirm(t('It still looks active in another terminal. Resuming starts a second copy of the same conversation. Open it anyway?'))) return;
+    button.disabled = true;
+    try {
+      const r = await call(`/api/sessions/${encodeURIComponent(s.key)}/terminal`, { anyway: tk.running });
+      toast(t('Opened in tmux window {w}. To see it: {attach}', { w: r.window || '?', attach: r.attach }));
+    } catch (err) {
+      say(s.key, err.message);
+    } finally {
+      button.disabled = false;
+    }
+  };
+  return el('div', { className: 'takeover' },
+    el('h3', { textContent: t('Resume in terminal') }),
+    el('code', { className: 'cmd', textContent: tk.command }),
+    el('div', { className: 'actions' },
+      el('button', { textContent: t('Copy command'), onclick: (e) => copy(tk.command, e.currentTarget) }),
+      tk.tmux && el('button', { textContent: t('Open in a new tmux window'), title: t('Runs this command in a new tmux window, in the session’s folder'), onclick: (e) => open(e.currentTarget) }),
+      el('span', { className: 'note', textContent: !s.local ? t('Run it on {host}.', { host: s.host || '?' })
+        : tk.running ? t('It still looks active in another terminal: resuming starts a second copy.') : '' })));
 }
 
 // Usage-limit windows, when the status line bridge reports them.
@@ -1592,6 +1671,7 @@ function paint() {
     wanted = null;
     history.replaceState(null, '', location.pathname + location.search);
     if ($('#app').dataset.view === 'board') setView('inbox');
+    openCard(); // on a phone, straight to that card
   }
   // Follow the queue until the human picks something; never yank a session
   // they chose out from under them.
@@ -1600,8 +1680,9 @@ function paint() {
     selected = snap.queue[0] || (current ? selected : snap.sessions[0]?.key) || null;
     if (!current) pinned = false;
   }
+  $('#app').dataset.phone = !narrow.matches ? '' : cardOpen && byKey(selected) ? 'card' : 'list';
   const groups = grouped();
-  const office = $('#app').dataset.view === 'office';
+  const office = $('#app').dataset.view === 'office' && !narrow.matches;
   if (office) renderOffice(); else renderLists(groups);
   const s = byKey(selected);
   // The workbench is rebuilt only when what it shows has changed.
@@ -1724,7 +1805,9 @@ addEventListener('resize', render);
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && e.target.id === 'filter') { e.target.value = ''; filter = ''; e.target.blur(); return render(); }
-  if (e.target.matches('input[type="text"], input[type="search"], textarea') || e.metaKey || e.ctrlKey || e.altKey) return;
+  // Single-key shortcuts act only on the page itself: not from any form field
+  // (a phone's on-screen keyboard types there), not in a dialog, not mid-IME.
+  if (e.target.closest('input, textarea, select, [contenteditable], dialog') || e.isComposing || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
   const s = byKey(selected);
   const k = e.key.toLowerCase();
   if (k === '/') { e.preventDefault(); return $('#filter').focus(); }

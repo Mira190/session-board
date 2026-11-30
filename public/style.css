@@ -406,3 +406,43 @@ ul.health .is-fail .mark, ul.health .is-fail > div > span:first-child { color: v
 .fixes button.mini { margin-left: 0; }
 .firstrun { text-align: left; max-width: 60ch; margin: 18px auto 0; color: var(--ink); }
 .firstrun h4 { margin: 0 0 4px; font-size: 14px; }
+
+/* ---- resume in a terminal ---- */
+.takeover .cmd { display: block; margin-top: 4px; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--bg);
+  border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; overflow-wrap: anywhere; user-select: all; max-width: 78ch; }
+
+/* ---- phone: an inbox, one card at a time ---- */
+.phonebar { display: none; }
+@media (max-width: 640px) {
+  header { gap: 6px 10px; padding: 10px 16px; }
+  h1 { font-size: 16px; }
+  #summary { flex-basis: 100%; order: 3; font-size: 13px; }
+  #summary .burn, #summary .quota { display: none; }
+  .tools { width: 100%; gap: 8px; }
+  .tools .seg, .tools label, footer { display: none; }
+  #filter { flex: 1 1 120px; width: auto; min-width: 0; min-height: 40px; font-size: 16px; }
+  .tools button { min-height: 40px; }
+  main, main[data-view] { display: block; }
+  main[data-phone] #office { display: none; }
+  main[data-phone="list"] #lists { display: flex; flex-direction: column; }
+  main[data-phone="list"] #bench { display: none; }
+  main[data-phone="card"] #lists { display: none; }
+  main[data-phone="card"] #bench { display: block; border-top: 0; padding: 0 16px 32px; }
+  .hint { display: none; }
+  .card { padding: 10px 12px; }
+  .phonebar { display: flex; justify-content: space-between; gap: 8px; position: sticky; top: 0; z-index: 5;
+    margin: 0 -16px; padding: 8px 16px; background: var(--card); border-bottom: 1px solid var(--line); }
+  .phonebar button, #bench .actions button { min-height: 44px; padding: 8px 14px; }
+  /* the decision first; standing rules for the command after it */
+  #bench .now { display: flex; flex-direction: column; }
+  #bench .now .rules-row { order: 2; }
+  #bench .now .rules-row button { min-height: 36px; padding: 4px 10px; }
+  #bench .now .actions button.primary, #bench .now .actions button.danger { flex: 1 1 40%; font-size: 16px; }
+  .option { width: 100%; min-height: 44px; }
+  /* 16px text keeps mobile browsers from zooming in on focus */
+  .questions input, .reply textarea { width: 100%; font-size: 16px; }
+  .reply { max-width: none; }
+  .phone-more { margin-top: 24px; border-top: 1px solid var(--line); }
+  .phone-more > summary { font-size: 14px; padding: 12px 0; }
+  pre.diff { max-height: 60vh; }
+}

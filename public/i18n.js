@@ -283,7 +283,7 @@ const ZH = {
   'This session is not on this machine; reply from its own interface.': '这个会话不在本机上，只能在它自己的界面里回复。',
   'It runs in a terminal the board cannot type into (not tmux). Sessions started inside tmux can be replied to from here.':
     '它开在一个看板没法输入的终端里（不是 tmux）。在 tmux 里启动的会话可以直接从这里回复。',
-  'Copy attach command': '复制接入命令', 'Tell it what to do next…': '告诉它下一步做什么…', 'Send': '发送',
+  'Tell it what to do next…': '告诉它下一步做什么…', 'Send': '发送',
   'Goes straight into its tmux window.': '会直接打进它所在的 tmux 窗口。',
   'Its process has exited: this resumes the same session for another round in the background.': '它的进程已退出：会在后台接着同一个会话再跑一轮。',
   ' Ctrl/⌘ + Enter to send': ' Ctrl/⌘ + Enter 发送',
@@ -403,6 +403,14 @@ const ZH = {
   'configured': '已配置', 'send a test notification to check it arrives': '发一条测试推送，确认能收到', 'a check could not run: {error}': '有一项检查没能运行：{error}',
   'imported {n} past sessions from the last {days} days': '已导入最近 {days} 天的 {n} 个历史会话', 'no past sessions from the last {days} days were found': '最近 {days} 天没有找到历史会话',
   'sessions appear here as soon as an agent with hooks installed starts': '装好 hooks 的 agent 一启动，会话就会出现在这里',
+  // ---- phone inbox and resuming in a terminal
+  '‹ Inbox': '‹ 收件箱', 'Next waiting ›': '下一个等待 ›', 'Changes, review, history': '改动、审阅与历史',
+  'Resume in terminal': '在终端恢复', 'Copy command': '复制命令', 'Open in a new tmux window': '在新的 tmux 窗口中打开',
+  'Runs this command in a new tmux window, in the session’s folder': '在新的 tmux 窗口里、会话所在的目录中运行这条命令',
+  'Run it on {host}.': '请在 {host} 上运行。',
+  'It still looks active in another terminal: resuming starts a second copy.': '它在另一个终端里似乎仍在运行：恢复会再开一份副本。',
+  'It still looks active in another terminal. Resuming starts a second copy of the same conversation. Open it anyway?': '它在另一个终端里似乎仍在运行。恢复会为同一段对话再开一份副本。仍然打开吗？',
+  'Opened in tmux window {w}. To see it: {attach}': '已在 tmux 窗口 {w} 中打开。查看：{attach}',
   // ---- tasks: author and reviewer, rebasing after the base moved, side-by-side compare
   'author': '作者', 'reviewer': '评审',
   'it edited files': '它改了文件', 'it opened the pull request': '它开了这个 PR', 'it edited nothing and ran checks': '它没改文件，跑了检查',

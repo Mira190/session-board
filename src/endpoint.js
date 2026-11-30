@@ -22,3 +22,13 @@ export function writeEndpoint(endpoint) {
   mkdirSync(home(), { recursive: true });
   writeFileSync(file(), JSON.stringify(endpoint, null, 2) + '\n', { mode: 0o600 });
 }
+
+// The address this machine uses to reach a hub listening on `bind`: loopback
+// when it listens there or on every interface, otherwise that address itself
+// (a hub bound to a tailnet IP does not answer on 127.0.0.1).
+export function selfAddress(bind) {
+  const b = String(bind || '').replace(/^\[|\]$/g, '');
+  if (!b || b === 'localhost' || b === '0.0.0.0' || b === '::') return '127.0.0.1';
+  if (b === '::1') return '[::1]';
+  return b.includes(':') ? `[${b}]` : b;
+}

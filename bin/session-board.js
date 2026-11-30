@@ -138,7 +138,8 @@ async function main() {
     const { install, configPath } = await import('../src/install.js');
     const { existsSync } = await import('node:fs');
     const { dirname } = await import('node:path');
-    const url = `http://127.0.0.1:${opt.port}`;
+    const { selfAddress } = await import('../src/endpoint.js');
+    const url = `http://${selfAddress(opt.bind)}:${opt.port}`;
     for (const agent of ['claude', 'codex']) {
       if (!existsSync(dirname(configPath(agent)))) { console.log(`${agent}: not found on this machine, skipped`); continue; }
       const { changed, path } = install(agent, { url, host: opt.host, token: process.env.SESSION_BOARD_TOKEN || null });
@@ -154,7 +155,7 @@ async function main() {
   }
   if (cmd === 'serve' || cmd === 'up') {
     const { createHub } = await import('../src/hub.js');
-    const { writeEndpoint, home } = await import('../src/endpoint.js');
+    const { writeEndpoint, home, selfAddress } = await import('../src/endpoint.js');
     const { install, status } = await import('../src/install.js');
     const token = process.env.SESSION_BOARD_TOKEN || null;
     const local = opt.bind === '127.0.0.1' || opt.bind === 'localhost';
@@ -163,7 +164,9 @@ async function main() {
       process.exit(1);
     }
     const db = opt.db || process.env.SESSION_BOARD_DB || join(home(), 'board.db');
-    const url = `http://127.0.0.1:${opt.port}`;
+    // Where this machine's hooks and CLI reach the hub. Bound to one address
+    // (a tailnet or LAN IP), nothing listens on 127.0.0.1, so use that one.
+    const url = `http://${selfAddress(opt.bind)}:${opt.port}`;
     // Links in phone notifications must point somewhere the phone can reach.
     const boardUrl = (process.env.SESSION_BOARD_PUBLIC_URL || url).replace(/\/$/, '');
     const { triageDir } = await import('../src/triage.js');

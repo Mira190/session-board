@@ -392,9 +392,45 @@ SESSION_BOARD_NTFY=https://ntfy.sh/你的主题 node bin/session-board.js up
 - **默认不带命令原文**：只说哪个会话、需要什么。命令和问题里可能有代码或密钥，而推送服务是别人的机器。确实想带上，设 `SESSION_BOARD_NOTIFY_DETAIL=1`。
 - 同时来很多个会合并成一条。每条都先等一会儿（`SESSION_BOARD_NOTIFY_DELAY`，4 秒；权限请求用 `SESSION_BOARD_NOTIFY_DELAY_PERMISSION`，10 秒），发出前再按会话的当前状态核对一遍：这期间已经答复、恢复运行、稍后处理或归档的，都不推。
 - 你刚在某个会话自己的终端里操作过（输入了提示词、在那里答复了请求），两分钟内不为它推送，因为你多半还在它跟前；过了两分钟还没处理的，再推。
-- 通知里的链接指向看板上的那个会话。手机要能访问到看板才点得开，用 `SESSION_BOARD_PUBLIC_URL` 指定手机可达的地址。
+- 通知里的链接指向看板上的那个会话。手机要能访问到看板才点得开，见[在手机上用看板](#在手机上用看板走你自己的网络)（或用 `SESSION_BOARD_PUBLIC_URL` 指定手机可达的地址）。
 
 只用本地的模拟服务测过，没有真的推到 ntfy。
+
+## 在手机上用看板：走你自己的网络
+
+本项目不运行中继，没有账号，也没有自己的服务器。要在手机上打开看板，手机必须经由你自己控制的网络连到你的电脑：比如 [Tailscale](https://tailscale.com) 这类私有 VPN，或者直接用 WireGuard。数据不离开这个网络，网络之外的人也连不到看板。
+
+1. 让电脑和手机加入同一个 tailnet（或 WireGuard 网络），查到电脑在其中的地址，例如 `tailscale ip -4` → `100.101.102.103`。
+2. 只在这个地址上启动 hub，并设置 token：
+
+   ```bash
+   export SESSION_BOARD_TOKEN="$(openssl rand -hex 24)"
+   npx session-board up --bind 100.101.102.103
+   ```
+
+   没有 token 时它拒绝监听 localhost 以外的地址。绑定在 tailnet 地址上，它就不会出现在你的 Wi-Fi 或局域网里。电脑上的 hooks 和命令行会自动跟到这个地址（写在 `~/.session-board/endpoint.json`），手机推送里的链接也指向它，除非用 `SESSION_BOARD_PUBLIC_URL` 另行指定（例如 MagicDNS 名字：`http://my-laptop.your-tailnet.ts.net:4590`；有 token 时任何主机名都可以）。
+3. 在手机上打开一次 `http://100.101.102.103:4590/?token=<你的 token>`。hub 会设置一个有效期一年的 HttpOnly、SameSite=Strict cookie，并跳转到去掉 token 的同一地址，token 不会留在历史记录里。把这个地址加入书签或添加到主屏幕。
+
+在窄屏上，看板是一个收件箱，只为离开电脑时真正要做的决定而设计：谁在等你的列表，以及一次一张卡片，决定放在最上面（批准或拒绝、问题的选项、简短回复、确认）。点推送会直接打开那张卡片。改动、审阅、事件记录和恢复命令都收在“改动、审阅与历史”下面；返回键回到列表。单键快捷键不会从文本框、对话框或屏幕键盘触发。
+
+- tailnet 或 WireGuard 隧道里的流量由隧道加密，所以那里用普通 `http` 没问题。不要把看板的主端口放到公网隧道或端口转发后面：见[先说安全](#先说安全不要把看板本身暴露出去)。
+- 在普通 `http` 下，手机浏览器不给页面剪贴板 API；“复制”会退回旧的复制命令，文字也显示在屏幕上，可以手动复制。
+- 这里验证过：带 token 绑定到非回环地址（看板在那里响应，没有 token 时拒绝，`?token=` 交换会设置 cookie 并去掉 token，本机 hooks 和 `status` 跟随这个地址），以及 400 像素宽浏览器里的手机布局。没有用真实的 Tailscale 或 WireGuard 试过。
+
+## 在终端里恢复会话
+
+每个在电脑上运行过的会话（云端会话除外），在工作台里都有**在终端恢复**：对应 agent 的确切命令，可以直接复制。
+
+```bash
+cd /work/shop-api && claude --resume 6f0c…   # Claude Code
+cd /work/shop-api && codex resume 019a…      # Codex
+```
+
+目录会按 shell 规则加引号（目录名永远不会被展开），不像会话 id 的 id 根本不提供命令。另一台机器上的会话，请在那台机器上运行。
+
+装了 tmux 且会话就在本机运行过时，**在新的 tmux 窗口中打开**会在新窗口里、会话所在的目录中启动同样的命令。hub 交给 tmux 的是参数列表（`tmux new-window -c <目录> -- claude --resume <id>`），只由 agent、记录下的会话 id 和目录组成，不经过任何 shell 解析，看板上输入的文字也不会被执行。它会在会话上次运行的 tmux 服务器里打开，否则用默认服务器；没有任何 tmux 服务器在运行时，它会启动一个名为 `session-board` 的后台会话，并提示 `tmux attach -t session-board`。如果会话在另一个终端里似乎仍在运行，会先问你，因为那会为同一段对话再开一份副本。agent 退出后窗口随之关闭。
+
+验证过：`claude --resume <session-id>` 对照了 `claude --help`；tmux 运行多参数命令时不经过 shell（tmux 3.4）。`codex resume` 是 Codex 0.171 的子命令（见 [Codex](#codex)）；把 id 作为参数传入依据的是 Codex 的文档，这里没有实际运行。
 
 ## PR 状态和自动验收
 
