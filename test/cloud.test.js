@@ -92,7 +92,7 @@ test('the drop box takes deliveries and nothing else: nothing can be read or dec
 
   // With a valid token, everything that reads or acts still does not exist on this door.
   for (const [method, path] of [['GET', '/'], ['GET', '/api/sessions'], ['GET', '/api/stream'], ['GET', `/api/sessions/${key}/detail`], ['GET', `/api/sessions/${key}/diff`],
-    ['POST', `/api/sessions/${key}/ack`], ['POST', `/api/sessions/${key}/message`], ['POST', '/api/rules'], ['POST', '/api/requests/batch'], ['POST', '/api/requests/abc'], ['POST', '/api/backfill'], ['GET', '/api/triage'], ['POST', '/ingest/../api/sessions']]) {
+    ['POST', `/api/sessions/${key}/ack`], ['POST', `/api/sessions/${key}/message`], ['POST', '/api/rules'], ['POST', '/api/requests/batch'], ['POST', '/api/requests/abc'], ['POST', '/api/backfill'], ['GET', '/api/settings'], ['POST', '/api/settings'], ['POST', '/api/health/fix'], ['GET', '/api/triage'], ['POST', '/ingest/../api/sessions']]) {
     assert.equal((await send(path, {}, auth, method)).status, 404, `${method} ${path}`);
   }
   // The delivery arrived on the board, which is only reachable through the main door.
