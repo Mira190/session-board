@@ -91,11 +91,18 @@ async function hook(agent) {
       // a newer one from this bridge.
       seq: String(Math.round((performance.timeOrigin + performance.now()) * 1000)),
     });
-    // Inside a Claude Code cloud container: say which cloud session this is.
-    if (process.env.CLAUDE_CODE_REMOTE_SESSION_ID) q.set('cloud', process.env.CLAUDE_CODE_REMOTE_SESSION_ID);
-    if (process.env.TMUX && process.env.TMUX_PANE) {
-      q.set('tmux_socket', process.env.TMUX.split(',')[0]);
-      q.set('tmux_pane', process.env.TMUX_PANE);
+    // Only Claude Code runs a hook in the session's own process, so only
+    // there does this environment describe the session. Codex runs hooks in a
+    // shared background server whose environment is that of whichever
+    // terminal started it (verified on 0.172: a TUI in tmux pane %2 reports
+    // pane %1). A Codex session is identified by the ids in its payload alone.
+    if (agent === 'claude') {
+      // Inside a Claude Code cloud container: say which cloud session this is.
+      if (process.env.CLAUDE_CODE_REMOTE_SESSION_ID) q.set('cloud', process.env.CLAUDE_CODE_REMOTE_SESSION_ID);
+      if (process.env.TMUX && process.env.TMUX_PANE) {
+        q.set('tmux_socket', process.env.TMUX.split(',')[0]);
+        q.set('tmux_pane', process.env.TMUX_PANE);
+      }
     }
     // A permission request waits for the human's answer; the rest must not.
     const waits = /"hook_event_name"\s*:\s*"PermissionRequest"/.test(body);
@@ -174,14 +181,8 @@ async function main() {
     // extension use): on when Codex is installed, unless switched off.
     let codexApp = null;
     if (process.env.SESSION_BOARD_CODEX_APP !== 'off') {
-      const { connect, snapshot } = await import('../src/codexapp.js');
-      let conn = null;
-      codexApp = { poll: async () => {
-        if (!conn || conn.closed) conn = connect();
-        const snap = await snapshot(conn);
-        if (!snap) { conn.close(); conn = null; }
-        return snap;
-      } };
+      const { poller } = await import('../src/codexapp.js');
+      codexApp = poller();
     }
     const { createSettings } = await import('../src/settings.js');
     const settings = createSettings({ file: join(home(), 'config.json') });
@@ -236,7 +237,8 @@ async function main() {
     if (cloudGit) {
       hub.scanCloudBranches().then((r) => r.sessions && console.log(`cloud sessions found through git: ${r.sessions} across ${r.remotes} repositor${r.remotes === 1 ? 'y' : 'ies'}`)).catch(() => {});
     }
-    hub.scanCodex().then((r) => r && console.log(`Codex local server: ${r.threads} thread(s)${r.limits ? ', usage windows available' : ''}`)).catch(() => {});
+    hub.scanCodex().then((r) => r && console.log(`Codex local server: ${r.threads} thread(s)${r.limits ? ', usage windows available' : ''}` +
+      (r.live ? ', live from the Codex daemon' : '; no Codex daemon running, so these are saved threads (live state comes from hooks)'))).catch(() => {});
     const lost = await hub.reconcile().catch(() => 0);
     if (lost) console.log(`${lost} session(s) had no agent process left and were marked unknown`);
     const settled = await hub.settle().catch(() => 0);

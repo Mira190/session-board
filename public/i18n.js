@@ -33,6 +33,8 @@ const ZH = {
   // ---- control through hooks
   'It is mid-turn: this is handed to it when the turn ends, and it carries on from there.': '它这一轮还没结束：这条消息会在这一轮结束时交给它，它会接着做。',
   'Waiting for its turn to end, then it gets:': '等它这一轮结束后交给它：',
+  'Codex is holding this: no Codex process has the session open, so it runs when the session is next opened (codex resume):':
+    'Codex 先替你存着：现在没有 Codex 进程打开这个会话，下次打开它（codex resume）时就会执行：',
   'Stopping…': '正在叫停…',
   'Stop it': '让它停下',
   'Tells it to stop at its next step. What it has already done stays done.': '在它的下一步动作时叫停。已经做完的不会撤销。',
@@ -324,6 +326,11 @@ const ZH = {
   '{bin}: hooks are missing newer events ({events})': '{bin}：hooks 缺少新版本的事件（{events}）',
   'restart the hub (it adds them) or install again': '重启 hub（它会自动补上）或重新安装',
   '{bin} {version}: hooks installed': '{bin} {version}：hooks 已安装', 'run /hooks inside Codex once to trust them': '在 Codex 里运行一次 /hooks 来信任它们',
+  '{bin} {version}: Codex does not list the session-board hooks': '{bin} {version}：Codex 没有列出 session-board 的 hooks',
+  'they are in {path}; is CODEX_HOME the same for Codex and for session-board?': '它们在 {path}；Codex 和 session-board 用的是同一个 CODEX_HOME 吗？',
+  '{bin} {version}: Codex has not trusted {n} of the session-board hooks, so it skips them': '{bin} {version}：Codex 还没有信任 session-board 的 {n} 个 hook，所以会跳过它们',
+  'open Codex and run /hooks to review and trust them': '打开 Codex，运行 /hooks 查看并信任它们',
+  '{bin} {version}: hooks installed and trusted': '{bin} {version}：hooks 已安装并已信任',
   'the status line reports usage-limit windows to the board': '状态栏会把额度窗口报告给看板', 'usage-limit windows are not reported': '没有报告额度窗口',
   'optional, for subscribers: route Claude Code’s status line through the board (your own status line keeps showing)': '可选，订阅用户适用：让 Claude Code 的状态栏经过看板（你自己的状态栏照常显示）',
   'tmux does not run on native Windows': '原生 Windows 上不能运行 tmux',

@@ -129,7 +129,7 @@ export function createHub({
   cli = 'session-board', // how the human runs this CLI here, for commands the page offers to copy
   boardUrl = '',
   ignoreCwds = [], // sessions running here are not shown (the triage runner's own)
-  codexApp = null, // { poll: async () => ({ threads, limits }) | null } reads Codex's own local server
+  codexApp = null, // { poll: async () => ({ threads, limits, live }) | null, close? } reads Codex's own local server
   cloudGit = null, // { cacheRoot, dirs: () => [...] } turns on finding cloud sessions through git
   accounts = createAccounts(), // which subscription account each session runs under
   launch = (cmd, args, cwd) => {
@@ -662,7 +662,10 @@ export function createHub({
       const out = await new Promise((resolve) => execFile('codex', ['queue', '--thread', s.session_id, '--message', text, '--resume'],
         { cwd: s.cwd && existsSync(s.cwd) ? s.cwd : undefined, timeout: 20_000 }, (err, stdout, stderr) => resolve({ err, text: `${stdout || ''}${stderr || ''}`.trim() })));
       if (out.err) throw Object.assign(new Error(`codex queue failed: ${out.text.split('\n').pop() || out.err.message}`), { status: 502 });
-      return done({ via: 'queue' });
+      // Queued, but no Codex server has the session open to run it (no
+      // daemon). Codex keeps it and runs it when the session is next opened
+      // (verified on 0.172); the board says so rather than "sent".
+      return done({ via: /could not resume/i.test(out.text) ? 'queue-held' : 'queue' });
     }
     if (route === 'headless') {
       if (!s.cwd || !existsSync(s.cwd)) throw Object.assign(new Error('the session directory no longer exists'), { status: 409 });
@@ -896,7 +899,7 @@ export function createHub({
       dirty.add('__quota__');
       broadcast({});
     }
-    return { threads: snap.threads.length, limits: !!snap.limits };
+    return { threads: snap.threads.length, limits: !!snap.limits, live: !!snap.live };
   }
   let codexLimits = null;
   const codexScanner = codexApp ? setInterval(() => scanCodex().catch(() => {}), 15_000) : null;
@@ -1123,7 +1126,10 @@ export function createHub({
       // The triage runner is itself an agent session; it stays off the board.
       if (payload.cwd && ignoreCwds.includes(payload.cwd)) return json(res, 200, {});
       const q = url.searchParams;
-      const tmux = q.get('tmux_pane') && q.get('tmux_socket')
+      // Codex runs hooks in a shared background server, so a terminal named
+      // in a Codex hook's environment belongs to whichever terminal started
+      // that server, not to this session. Never target it.
+      const tmux = hook[1] === 'claude' && q.get('tmux_pane') && q.get('tmux_socket')
         ? { socket: q.get('tmux_socket'), pane: q.get('tmux_pane') }
         : null;
       // A hook running inside a Claude Code cloud container names its cloud
@@ -1532,6 +1538,7 @@ export function createHub({
         clearInterval(reconciler);
         clearInterval(cloudScanner);
         clearInterval(codexScanner);
+        codexApp?.close?.();
         clearTimeout(pending);
         clearTimeout(orphanTimer);
         for (const id of [...held.keys()]) release(id);

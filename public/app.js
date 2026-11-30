@@ -1184,6 +1184,7 @@ function renderBench() {
     el('h3', { textContent: t('Reply') }),
     s.outgoing && el('div', { className: s.undelivered ? 'warn' : 'note' },
       s.outgoing.via === 'hook' ? t('Waiting for its turn to end, then it gets:')
+      : s.outgoing.via === 'queue-held' ? t('Codex is holding this: no Codex process has the session open, so it runs when the session is next opened (codex resume):')
       : s.undelivered
         ? t('The message you sent has not been received yet ({why}):', { why: s.outgoing.via === 'tmux' ? t('its terminal may be stopped on another prompt, take a look') : t('the background process may not have started') })
         : t('Sent, waiting for it to receive:'),
