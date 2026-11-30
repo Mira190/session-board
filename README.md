@@ -355,7 +355,7 @@ Codex hooks ───────┼─▶ hub: event log ─▶ state machine �
 
 ## What was learned from T3 Code
 
-T3 Code is good not because it has many features, but because of a few disciplines (see the [teardown notes](research_notes/AI%20编码%20agent%20会话管理调研/t3code_teardown.md); what was read is its source code). What was carried over:
+T3 Code is good not because it has many features, but because of a few disciplines (see the [teardown notes](research_notes/session-management-survey/products.md#7-source-teardown-of-one-desktop-app-november-2026); what was read is its source code). What was carried over:
 
 - The list is an inbox: groups that do not need you are folded by default, and only those that need you are expanded.
 - State and archiving are separate: read, snoozed and archived are records independent of state, kept by the hub.
@@ -367,7 +367,7 @@ T3 Code is good not because it has many features, but because of a few disciplin
 
 What was not carried over: driving agents through the SDK (that would leave us unable to see external sessions too), an event log kept for only one day, and checkpoints and rollback based on hidden git refs.
 
-For the design rationale see the [research report](reports/AI%20编码%20agent%20会话管理调研.md) and the [supplementary research on six similar tools](research_notes/AI%20编码%20agent%20会话管理调研/named_tools_followup.md).
+For the design rationale see the [research report](reports/session-management-survey.md) and the [supplementary research on six similar tools](research_notes/session-management-survey/products.md#6-follow-up-on-six-named-tools-2026-11-22).
 
 ## What's next
 

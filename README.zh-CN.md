@@ -355,7 +355,7 @@ Codex hooks ───────┼─▶ hub：事件日志 ─▶ 状态机 �
 
 ## 从 T3 Code 学到的
 
-T3 Code 好用，靠的不是功能多，而是几条纪律（详见[拆解笔记](research_notes/AI%20编码%20agent%20会话管理调研/t3code_teardown.md)，读的是它的源码）。搬过来的：
+T3 Code 好用，靠的不是功能多，而是几条纪律（详见[拆解笔记](research_notes/session-management-survey/products.md#7-source-teardown-of-one-desktop-app-november-2026)，读的是它的源码）。搬过来的：
 
 - 列表是收件箱：不需要你的分组默认折叠，只有需要你的才展开。
 - 状态和归档分开：已读、稍后处理、归档是独立于状态的记录，由 hub 保存。
@@ -367,7 +367,7 @@ T3 Code 好用，靠的不是功能多，而是几条纪律（详见[拆解笔�
 
 没搬的：通过 SDK 驱动 agent（那会让我们也看不到外部会话）、只保留一天的事件日志、基于隐藏 git 引用的检查点和回滚。
 
-设计依据见[调研报告](reports/AI%20编码%20agent%20会话管理调研.md)和[六个同类工具的补充调研](research_notes/AI%20编码%20agent%20会话管理调研/named_tools_followup.md)。
+设计依据见[调研报告](reports/session-management-survey.md)和[六个同类工具的补充调研](research_notes/session-management-survey/products.md#6-follow-up-on-six-named-tools-2026-11-22)。
 
 ## 接下来
 
