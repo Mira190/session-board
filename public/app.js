@@ -62,6 +62,7 @@ const tokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Ma
 
 function rawColumn(s) {
   if (s.snoozed) return 'rest'; // filed away until later, whatever its state
+  if (s.state === 'needs_input' && s.waiting?.kind === 'rebase') return 'review'; // low priority: nothing is broken yet
   if (s.state === 'needs_input' || s.state === 'failed' || s.state === 'unknown') return 'attention';
   if (s.state === 'review') return 'review';
   if (s.state === 'working') return 'working';
@@ -132,6 +133,9 @@ function describeState(s) {
       if (s.waiting?.kind === 'pr') {
         return { tone: 'urgent', what: prWhat(s.waiting.detail), detail: s.pr ? `PR #${s.pr.number}　${s.pr.title || ''}` : null, verb: '{age}' };
       }
+      if (s.waiting?.kind === 'rebase') {
+        return { tone: 'review', what: t('{base} moved on; its branch now conflicts', { base: s.base_branch || t('the default branch') }), detail: (s.base_conflicts || []).join(', '), verb: '{age}' };
+      }
       return s.waiting?.kind === 'permission'
         ? { tone: 'urgent', what: s.waiting.tool ? t('Needs permission: {tool}', { tool: s.waiting.tool }) : t('Needs permission'), detail: s.waiting.detail, code: true, verb: 'waiting {age}' }
         : { tone: 'urgent', what: t('Asking you'), detail: s.waiting?.detail, verb: 'waiting {age}' };
@@ -180,6 +184,9 @@ const prFixText = (s) => {
     default: return t('PR #{n} needs attention. Take a look, fix it, and push.', { n });
   }
 };
+// What "Ask it to rebase" sends: only on that click, never by itself.
+const rebaseText = (s) => t('{base} has moved on and your branch now conflicts with it ({files}). Rebase onto the latest {base}, resolve the conflicts, run the tests, and push.', {
+  base: s.base_branch || t('the default branch'), files: (s.base_conflicts || []).join(', ') || '?' });
 const PR_STATE = { open: t('Open'), merged: t('Merged'), closed: t('Closed (not merged)') };
 const PR_CHECKS = { passing: t('Checks passing'), failing: t('Checks failing'), pending: t('Checks running') };
 const PR_REVIEW = { approved: t('Approved'), changes_requested: t('Changes requested'), review_required: t('Review required') };
@@ -390,11 +397,20 @@ function taskCard(entry) {
         },
         m.unseen && el('span', { className: 'dot' }),
         el('span', { className: `badge ${m.agent}`, textContent: agentName(m) }),
+        roleTag(m),
         el('span', { className: 'what', textContent: d.what }),
         m.triage && SUGGEST[m.triage.suggestion] && el('span', { className: `chip-s ${m.triage.suggestion}`, textContent: SUGGEST[m.triage.suggestion] }),
         ageSpan(m, d));
     })));
 }
+
+// Author or reviewer, when the board paired two sessions that way, and why.
+const ROLE = { author: t('author'), reviewer: t('reviewer') };
+const roleWhy = (r) => ({
+  edited: t('it edited files'), opened_pr: t('it opened the pull request'), checks: t('it edited nothing and ran checks'),
+  read: t('it edited nothing and read the work'), asked: t('it edited nothing and was asked to review'), pr_ref: t('it edited nothing and was asked about this pull request'),
+}[r.why] || '');
+const roleTag = (m) => m.task?.role && el('span', { className: `role ${m.task.role.role}`, textContent: ROLE[m.task.role.role], title: roleWhy(m.task.role) });
 
 // On a finished session's card: was the work checked, in one glance.
 function checkLine(s) {
@@ -410,7 +426,7 @@ const cardSig = (s) => JSON.stringify([
   s.waiting && [s.waiting.kind, s.waiting.tool, s.waiting.detail, s.waiting.risky],
   s.current_tool, s.background, s.trust, s.doubt, s.pr, s.error, s.exited, s.settled, s.imported, s.rate_limited,
   s.state === 'working' ? s.last_prompt?.slice(0, 90) : s.last_message?.slice(0, 90), s.key === selected,
-  s.unseen, s.snoozed && s.snoozed_until, column(s), s.triage, s.overlap, s.checks, s.last_edit_ts, s.activity, s.hooked, s.listed, s.base_conflicts?.length, s.ahead, s.behind, s.context_pct >= 85 && s.context_pct, s.task?.why, multiAccount.has(s.agent) && accountName(s.account),
+  s.unseen, s.snoozed && s.snoozed_until, column(s), s.triage, s.overlap, s.checks, s.last_edit_ts, s.activity, s.hooked, s.listed, s.base_conflicts?.length, s.ahead, s.behind, s.context_pct >= 85 && s.context_pct, s.task?.why, s.task?.role, multiAccount.has(s.agent) && accountName(s.account),
 ]);
 
 function card(s) {
@@ -683,6 +699,7 @@ const QUEUE_ROWS = 2; // the queue never takes more rows than this
 const agentNodes = new Map();
 
 const bubbleFor = (s) => {
+  if (s.state === 'needs_input' && s.waiting?.kind === 'rebase') return null; // low priority: no speech bubble
   if (s.state === 'needs_input') return s.waiting?.kind === 'permission' ? t('Needs permission') : s.waiting?.kind === 'pr' ? prWhat(s.waiting.detail) : t('Asking you');
   if (s.state === 'failed') return s.rate_limited ? t('Rate limited') : t('Stopped on an error');
   if (s.state === 'unknown') return t('Lost');
@@ -1033,7 +1050,81 @@ function compareGrid(group) {
       evidence(m),
       el('div', { className: 'facts', textContent: [m.files_count ? t('{n} files changed', { n: m.files_count }) : t('no files edited'), m.usage?.cost_usd != null ? `$${m.usage.cost_usd.toFixed(2)}` : null, m.pr && prLine(m.pr)].filter(Boolean).join(' · ') }),
       el('div', { className: 'prose', textContent: m.last_message || '' }),
-      el('button', { className: 'mini', textContent: t('Open'), onclick: () => select(m.key, true) })))));
+      el('button', { className: 'mini', textContent: t('Open'), onclick: () => select(m.key, true) })))),
+    sideBySide(group[0].task.id, done.slice(0, 4)));
+}
+
+// The versions' changes file by file, next to each other. Each session's diff
+// since it started is fetched only when this is opened, and long files are cut
+// short here (the session's own review shows them whole).
+const sbs = new Map(); // task id -> { open, sig, diffs: [diff | null] }
+let compareTick = 0; // bumped when diffs arrive, to repaint the workbench
+const SBS_FILES = 40;
+const SBS_LINES = 160;
+function fileBlocks(text) {
+  const blocks = new Map();
+  for (const part of (text || '').split(/^(?=diff --git )/m)) {
+    const m = /^diff --git a\/.* b\/(.*)$/m.exec(part);
+    if (m) blocks.set(m[1], part);
+  }
+  return blocks;
+}
+function sideBySide(taskId, done) {
+  const st = sbs.get(taskId) || sbs.set(taskId, { open: false }).get(taskId);
+  const sig = done.map((m) => `${m.key}:${m.last_event_ts}`).join('|');
+  // Attempts in one folder cannot be told apart by "since it started": use their own edits.
+  const scope = done.every((m) => m.cwd && m.cwd === done[0].cwd && m.host === done[0].host) ? 'session' : 'since';
+  const load = () => {
+    if (st.sig === sig) return;
+    st.sig = sig;
+    st.diffs = null;
+    Promise.all(done.map((m) => call(`/api/sessions/${encodeURIComponent(m.key)}/diff?scope=${scope}`).catch(() => null))).then((diffs) => {
+      if (st.sig !== sig) return;
+      st.diffs = diffs;
+      compareTick += 1;
+      render();
+    });
+  };
+  if (st.open) load();
+  const body = () => {
+    if (!st.diffs) return el('p', { className: 'note', textContent: t('Loading the changes…') });
+    const per = done.map((m, i) => {
+      const d = st.diffs[i];
+      return { m, d, ok: !!d?.available, paths: new Set((d?.files || []).map((f) => f.path)), blocks: fileBlocks(d?.diff) };
+    });
+    const counts = new Map();
+    for (const p of per) for (const f of p.paths) counts.set(f, (counts.get(f) || 0) + 1);
+    // Files every version touched first, then the ones only some did.
+    const files = [...counts.keys()].sort((a, b) => counts.get(b) - counts.get(a) || a.localeCompare(b));
+    if (!files.length) return el('p', { className: 'note', textContent: t('None of the versions has changes to show.') });
+    const cell = (p, f) => {
+      if (!p.ok) return el('p', { className: 'note', textContent: t('Its changes are not available here.') });
+      if (!p.paths.has(f)) return el('p', { className: 'note untouched', textContent: t('Not touched') });
+      const block = p.blocks.get(f);
+      if (!block) return el('p', { className: 'note', textContent: t('(binary or too large to show)') });
+      const lines = block.split('\n');
+      return el('div', {}, diffView(lines.slice(0, SBS_LINES).join('\n')),
+        lines.length > SBS_LINES && el('p', { className: 'note', textContent: t('{n} more lines: open the session to see the whole file.', { n: lines.length - SBS_LINES }) }));
+    };
+    return el('div', {},
+      el('div', { className: 'sbs-head', style: `--n:${per.length}` }, per.map((p) => el('div', {},
+        el('span', { className: `badge ${p.m.agent}`, textContent: agentName(p.m) }), roleTag(p.m),
+        el('span', { className: 'facts', textContent: p.ok ? t('{n} files changed', { n: p.paths.size }) : t('changes not available') }),
+        p.d?.truncated && el('span', { className: 'note', textContent: t('cut off: too long') }),
+        p.m.state === 'review' && el('button', { className: 'mini', textContent: t('Adopt this one'), title: t('Accept this session and archive the task’s other stopped sessions; ones still working are left alone'), onclick: () => ackTask(p.m, p.m.key) })))),
+      files.slice(0, SBS_FILES).map((f) => {
+        const only = per.filter((p) => p.paths.has(f));
+        return el('details', { className: 'sbs-file', open: files.length <= 6 },
+          el('summary', {}, el('code', { textContent: f }),
+            only.length < per.length && el('span', { className: 'chip-s only', textContent: t('only in {who}', { who: only.map((p) => agentName(p.m)).join(', ') }) })),
+          el('div', { className: 'sbs-row', style: `--n:${per.length}` }, per.map((p) => el('div', { className: 'sbs-cell' },
+            el('div', { className: 'sbs-label' }, el('span', { className: `badge ${p.m.agent}`, textContent: agentName(p.m) })), cell(p, f)))));
+      }),
+      files.length > SBS_FILES && el('p', { className: 'note', textContent: t('{n} more files not shown: open each session to see them.', { n: files.length - SBS_FILES }) }));
+  };
+  return el('details', { className: 'sidebyside', open: st.open, ontoggle: (e) => { st.open = e.target.open; if (st.open) load(); } },
+    el('summary', { textContent: t('Side by side, file by file') }),
+    st.open && body());
 }
 
 // Put a session into another session's task by hand, when the guess missed.
@@ -1052,11 +1143,13 @@ function taskStrip(s) {
   const reviewable = group.filter((m) => ['review', 'failed', 'unknown'].includes(m.state));
   return el('div', { className: 'taskstrip' },
     el('div', { className: 'note', textContent: t('{n} sessions of one task, grouped because {why}. Click a row to switch between them, then accept by task.', {
-      n: group.length, why: (s.task.why || []).map((w) => ({ prompt: t('they were given the same instruction'), branch: t('one picked up the same branch after another'), manual: t('you joined them'), parent: t('one session started the others') }[w])).filter(Boolean).join(t(' and ')) || t('they look like the same work') }) }),
+      n: group.length, why: (s.task.why || []).map((w) => ({ prompt: t('they were given the same instruction'), branch: t('one picked up the same branch after another'), review: t('one wrote the change and another only reviewed it, on the same branch or pull request'), manual: t('you joined them'), parent: t('one session started the others') }[w])).filter(Boolean).join(t(' and ')) || t('they look like the same work') }) }),
+    s.task.role && el('div', { className: 'note', textContent: t('This one is the {role}: {why}. If that is wrong, split it off.', { role: ROLE[s.task.role.role], why: roleWhy(s.task.role) }) }),
     el('div', { className: 'members' }, group.map((m) => {
       const d = describe(m);
       return el('button', { className: 'member wide', type: 'button', dataset: { tone: d.tone }, ariaCurrent: String(m.key === s.key), onclick: () => select(m.key, true) },
         el('span', { className: `badge ${m.agent}`, textContent: agentName(m) }),
+        roleTag(m),
         el('span', { className: 'what', textContent: d.what }),
         el('span', { className: 'facts', textContent: [m.branch, m.files_count ? t('{n} files changed', { n: m.files_count }) : null, m.pr && prLine(m.pr), m.usage?.cost_usd != null ? `$${m.usage.cost_usd.toFixed(2)}` : null].filter(Boolean).join(' · ') }));
     })),
@@ -1091,6 +1184,14 @@ function nowBlock(s, d) {
       }),
       s.pr && el('button', { textContent: t('Open PR'), onclick: () => window.open(s.pr.url, '_blank', 'noreferrer') }),
       el('button', { textContent: t('Got it (E)'), title: t('Leave it for now; the same problem will not remind you again'), onclick: () => ack(s) }),
+    ].filter(Boolean));
+  } else if (s.state === 'needs_input' && s.waiting.kind === 'rebase') {
+    actions.append(...[
+      s.reply && el('button', {
+        className: 'primary', textContent: t('Ask it to rebase'), title: rebaseText(s),
+        onclick: () => { drafts.set(s.key, rebaseText(s)); send(s); },
+      }),
+      el('button', { textContent: t('Got it (E)'), title: t('Leave it for now; it will not remind you again unless it becomes clean and then conflicts again'), onclick: () => ack(s) }),
     ].filter(Boolean));
   } else if (form) {
     actions.append(
@@ -1131,7 +1232,7 @@ function nowBlock(s, d) {
     actions.append(el('button', { textContent: t('Archive'), onclick: () => archive(s) }));
   }
   // Not now: out of the queue until later, back early if it needs you.
-  const deferrable = !s.snoozed && (s.state === 'review' || s.state === 'failed' || s.state === 'unknown' || s.waiting?.kind === 'pr');
+  const deferrable = !s.snoozed && (s.state === 'review' || s.state === 'failed' || s.state === 'unknown' || s.waiting?.kind === 'pr' || s.waiting?.kind === 'rebase');
   if (deferrable) {
     actions.append(
       el('button', { textContent: t('In 1 hour'), onclick: () => snooze(s, { minutes: 60 }, t('1 hour from now')) }),
@@ -1446,7 +1547,7 @@ function paint() {
   const s = byKey(selected);
   // The workbench is rebuilt only when what it shows has changed.
   const more = extra.get(selected) || {};
-  const benchSig = JSON.stringify([s, reviewTick, more.diff?.files, more.full?.brief, more.full?.conflicts, more.full?.commits?.length, s && siblings(s).map((m) => [m.key, m.state, m.since, m.files_count, m.pr]), more.sig, !!more.diff, !!more.events, !!more.full, notice, scopes.get(selected), snap.sessions.length > 0]);
+  const benchSig = JSON.stringify([s, reviewTick, compareTick, more.diff?.files, more.full?.brief, more.full?.conflicts, more.full?.commits?.length, s && siblings(s).map((m) => [m.key, m.state, m.since, m.files_count, m.pr, m.task?.role]), more.sig, !!more.diff, !!more.events, !!more.full, notice, scopes.get(selected), snap.sessions.length > 0]);
   if (benchSig !== paint.bench) { paint.bench = benchSig; renderBench(); }
   if (s) loadExtra(s);
   noteReading();
@@ -1578,7 +1679,7 @@ document.addEventListener('keydown', (e) => {
     return;
   } else if (k === 'a' && s.waiting?.decidable) decide(s, 'allow');
   else if (k === 'd' && s.waiting?.decidable) decide(s, 'deny');
-  else if (k === 'e' && (['review', 'failed', 'unknown'].includes(s.state) || s.waiting?.kind === 'pr')) ack(s);
+  else if (k === 'e' && (['review', 'failed', 'unknown'].includes(s.state) || s.waiting?.kind === 'pr' || s.waiting?.kind === 'rebase')) ack(s);
   else if (k === 'r' && $('#reply')) { e.preventDefault(); $('#reply').focus(); }
 });
 

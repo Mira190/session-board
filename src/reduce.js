@@ -55,6 +55,9 @@ function blank(ev) {
     ahead: null, behind: null, // commits it has that the default branch lacks, and the reverse
     base_branch: null, // the repository's default branch
     base_conflicts: null, // files that would conflict merging into the default branch ([] = clean, null = unknown)
+    rebase_alert: null, // 'due' | 'open' | 'dismissed': the default branch moved and its branch now conflicts
+    rebase_ts: 0, // when that was first noticed
+    opened_pr: false, // it ran the command that opens a pull request
     git_recent: false, // committed within the "recently active" window
     listed: false, // seen in the vendor's session list (which knows its state better than git does)
     last_commit_ts: 0, // newest commit on its branch, for sessions known through git
@@ -162,6 +165,19 @@ export function prProblem(pr) {
 }
 export const prAlertKey = (pr) => (prProblem(pr) ? `${pr.number}:${pr.head_sha || ''}:${prProblem(pr)}` : null);
 
+// A fresh answer to "would its branch merge cleanly into the default branch?".
+// Raised once, when the default branch moved under it and a branch that was
+// clean (or not yet checked) now conflicts; cleared when it is clean again.
+function noteBase(s, conflicts, moved, ts) {
+  const was = s.base_conflicts;
+  s.base_conflicts = Array.isArray(conflicts) ? conflicts.slice(0, 12) : null;
+  if (!s.base_conflicts?.length) s.rebase_alert = null;
+  else if (moved && !was?.length) {
+    s.rebase_alert = 'due';
+    s.rebase_ts = ts;
+  }
+}
+
 function derive(s) {
   const first = s.requests[0];
   if (first) {
@@ -245,7 +261,7 @@ export function reduce(prev, ev) {
   }
   if (ev.runtime) s.runtime = ev.runtime;
   // Any sign of life un-archives a session, except the human's own actions.
-  if (!ev.type.startsWith('human.') && !['session.ended', 'session.lost', 'session.imported', 'session.settled', 'meta.updated', 'usage.updated', 'pr.updated', 'rule.added', 'rule.removed', 'request.resolved', 'reply.sent', 'task.assigned', 'triage.noted', 'cloud.snapshot', 'cloud.branch', 'cloud.branch.gone', 'codex.thread', 'files.attributed', 'context.compacted'].includes(ev.type)) s.archived = false;
+  if (!ev.type.startsWith('human.') && !['session.ended', 'session.lost', 'session.imported', 'session.settled', 'meta.updated', 'usage.updated', 'pr.updated', 'rule.added', 'rule.removed', 'request.resolved', 'reply.sent', 'task.assigned', 'triage.noted', 'cloud.snapshot', 'cloud.branch', 'cloud.branch.gone', 'codex.thread', 'files.attributed', 'context.compacted', 'base.checked'].includes(ev.type)) s.archived = false;
 
   const working = () => enter(s, 'working', ts);
 
@@ -286,6 +302,7 @@ export function reduce(prev, ev) {
       s.settled = null;
       s.open_tool = null;
       s.requests = []; // the human is at the keyboard: nothing is pending
+      if (s.rebase_alert) s.rebase_alert = 'dismissed';
       working();
       break;
     }
@@ -303,6 +320,19 @@ export function reduce(prev, ev) {
         const file = d.input?.file_path || d.input?.notebook_path;
         if (typeof file === 'string' && !s.files.includes(file) && s.files.length < MAX_FILES) s.files.push(file);
         s.last_edit_ts = ts;
+      } else {
+        // Codex edits through apply_patch, as a tool of its own or a shell command.
+        const text = typeof d.input === 'string' ? d.input : typeof d.input?.command === 'string' ? d.input.command
+          : Array.isArray(d.input?.command) ? d.input.command.join(' ') : typeof d.input?.input === 'string' ? d.input.input : '';
+        if (d.tool === 'apply_patch' || /^\s*apply_patch\b/.test(text)) {
+          for (const m of text.matchAll(/^\*\*\* (?:Update|Add|Delete) File: (.+)$/gm)) {
+            const f = m[1].trim();
+            const file = f.startsWith('/') || !s.cwd ? f : `${s.cwd}/${f}`;
+            if (!s.files.includes(file) && s.files.length < MAX_FILES) s.files.push(file);
+          }
+          s.last_edit_ts = ts;
+        }
+        if (/\bgh\s+pr\s+create\b/.test(text)) s.opened_pr = true;
       }
       working();
       break;
@@ -424,8 +454,10 @@ export function reduce(prev, ev) {
 
     case 'human.acknowledged':
       // Dismissing a PR alert is its own act: the work itself stays in review.
-      if (s.requests.some((r) => r.kind === 'pr')) s.requests = s.requests.filter((r) => r.kind !== 'pr');
-      else if (['review', 'failed', 'unknown'].includes(s.phase)) {
+      if (s.requests.some((r) => r.kind === 'pr' || r.kind === 'rebase')) {
+        s.requests = s.requests.filter((r) => r.kind !== 'pr' && r.kind !== 'rebase');
+        if (s.rebase_alert) s.rebase_alert = 'dismissed';
+      } else if (['review', 'failed', 'unknown'].includes(s.phase)) {
         s.acked = { phase: s.phase, since: s.phase_since, error: s.error };
         s.reviewed_tip = s.tip || null;
         enter(s, s.exited ? 'ended' : 'idle', ts);
@@ -484,7 +516,7 @@ export function reduce(prev, ev) {
       s.ahead = d.ahead ?? null;
       s.behind = d.behind ?? null;
       s.base_branch = d.base || s.base_branch;
-      s.base_conflicts = d.conflicts ?? null;
+      noteBase(s, d.conflicts, !!d.base_moved, ts);
       s.git_recent = !!d.recent;
       // The branch is the record of what it changed: better than anything else we have for a cloud session.
       if (Array.isArray(d.files) && !s.cwd) s.files = d.files.slice(0, MAX_FILES);
@@ -500,6 +532,7 @@ export function reduce(prev, ev) {
       s.git_recent = false;
       if (s.hooked || s.listed) break;
       s.requests = s.requests.filter((r) => r.kind !== 'pr');
+      s.rebase_alert = null;
       if (s.pr?.state === 'merged') { enter(s, 'idle', ts); s.settled = 'merged'; } else enter(s, 'ended', ts);
       s.activity = 'gone';
       break;
@@ -561,7 +594,7 @@ export function reduce(prev, ev) {
         if (s.phase !== 'idle') enter(s, 'idle', ts);
         s.seen_ts = ts;
       }
-      if (d.bucket !== 'blocked') s.requests = s.requests.filter((r) => r.kind === 'pr');
+      if (d.bucket !== 'blocked') s.requests = s.requests.filter((r) => r.kind === 'pr' || r.kind === 'rebase');
       break;
     }
 
@@ -654,10 +687,16 @@ export function reduce(prev, ev) {
       s.usage = { ...s.usage, ...d };
       break;
 
+    case 'base.checked':
+      // The hub dry-ran merging its branch into the default branch again.
+      if (d.base) s.base_branch = d.base;
+      noteBase(s, d.conflicts, !!d.moved, ts);
+      break;
+
     default:
       break; // unknown event types are kept in the log but do not move state
   }
-  const passive = ['session.ended', 'session.lost', 'session.imported', 'session.settled', 'meta.updated', 'usage.updated', 'pr.updated', 'rule.added', 'rule.removed', 'request.resolved', 'reply.sent', 'task.assigned', 'triage.noted', 'context.compacted', 'files.attributed', 'cloud.snapshot', 'cloud.branch', 'cloud.branch.gone', 'reply.queued', 'reply.delivered', 'codex.thread'];
+  const passive = ['session.ended', 'session.lost', 'session.imported', 'session.settled', 'meta.updated', 'usage.updated', 'pr.updated', 'rule.added', 'rule.removed', 'request.resolved', 'reply.sent', 'task.assigned', 'triage.noted', 'context.compacted', 'files.attributed', 'cloud.snapshot', 'cloud.branch', 'cloud.branch.gone', 'reply.queued', 'reply.delivered', 'codex.thread', 'base.checked'];
   if (!passive.includes(ev.type) && !ev.type.startsWith('human.')) {
     s.last_work_ts = ts;
     if (ev.type !== 'heartbeat' && ev.type !== 'notification') s.hooked = true;
@@ -665,6 +704,14 @@ export function reduce(prev, ev) {
     s.imported = false;
   }
   if (s.phase !== 'failed') s.rate_limited = false;
+  // "The base moved and it now conflicts" is a request of its own, put to the
+  // human: not while the agent is mid-turn, and only until it is dismissed,
+  // answered or resolved. Whatever cleared the requests above, it stands.
+  s.requests = s.requests.filter((r) => r.kind !== 'rebase');
+  if ((s.rebase_alert === 'due' || s.rebase_alert === 'open') && s.phase !== 'working' && s.phase !== 'ended') {
+    s.rebase_alert = 'open';
+    s.requests.push({ id: null, kind: 'rebase', tool: null, detail: s.base_branch, ts: s.rebase_ts, questions: null });
+  }
   derive(s);
   // Snoozing covers what was on the table when the human snoozed. Anything
   // new (a request, a failure, a fresh result) brings the session back early.
@@ -715,7 +762,9 @@ export function attentionTier(s, now = 0) {
   if (s.snoozed_until && now < s.snoozed_until) return null;
   // Blocked agents first (a permission is the cheapest to clear), then broken
   // ones, then pull requests that need attention, then finished work.
-  if (s.state === 'needs_input') return s.waiting?.kind === 'permission' ? 0 : s.waiting?.kind === 'pr' ? 3 : 1;
+  // A branch that needs rebasing comes last of all, after the sessions that
+  // may be waiting: it is certain, but nothing is broken or blocked yet.
+  if (s.state === 'needs_input') return s.waiting?.kind === 'permission' ? 0 : s.waiting?.kind === 'pr' ? 3 : s.waiting?.kind === 'rebase' ? 6 : 1;
   if (s.state === 'failed' || s.state === 'unknown') return 2;
   if (s.state === 'review') return 4;
   // Possibly waiting, not known to be: after everything that certainly needs
