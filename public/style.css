@@ -194,6 +194,8 @@ main[data-view="office"] #office { display: block; }
   font-size: 11px; font-weight: 600; line-height: 1.3; padding: 2px 7px; border-radius: 8px; background: var(--card); border: 1px solid var(--urgent); color: var(--urgent); box-shadow: var(--shadow); }
 .agent .bubble small { display: block; font-weight: 400; color: var(--muted); }
 .agent .bubble:empty { display: none; }
+/* In the queue the bubble may be no wider than its standing place: long labels wrap instead of covering the neighbours'. */
+.agent[data-queued="true"] .bubble { white-space: normal; width: max-content; max-width: 80px; text-align: center; overflow-wrap: anywhere; }
 .agent .tag { position: absolute; top: 100%; left: 50%; transform: translateX(-50%); margin-top: 6px; font-size: 10px; color: var(--muted); white-space: nowrap; max-width: 78px; overflow: hidden; text-overflow: ellipsis; }
 .agent:not([data-queued="true"]) .tag { display: none; }
 

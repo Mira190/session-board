@@ -531,7 +531,8 @@ const accountName = (id) => accountOf(id)?.label || t('unknown account');
 const accountTag = (s) => multiAccount.has(s.agent) && el('span', { className: 'account', title: t('The account this session runs under, from its config directory'), textContent: accountName(s.account) });
 function noteAccounts() {
   const by = new Map();
-  for (const s of snap.sessions) (by.get(s.agent) || by.set(s.agent, new Set()).get(s.agent)).add(s.account || null);
+  // Only known accounts count: a cloud session or one on another machine has none, and is not a second account.
+  for (const s of snap.sessions) if (s.account) (by.get(s.agent) || by.set(s.agent, new Set()).get(s.agent)).add(s.account);
   multiAccount = new Set([...by].filter(([, ids]) => ids.size > 1).map(([agent]) => agent));
 }
 // Held until this time (hub clock), or null.

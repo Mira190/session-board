@@ -8,26 +8,34 @@ const fill = (s, vars = {}) => s.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? St
 // in the old and the new version of the file (null where it has none).
 export function numberLines(diff) {
   const out = [];
-  let inHunk = false;
+  // A hunk header says how many old and new lines follow; counting them is the
+  // only reliable way to know where the hunk ends (a trailing newline or the
+  // gap before the next file is not a context line).
+  let oldLeft = 0;
+  let newLeft = 0;
   let oldN = 0;
   let newN = 0;
   for (const text of String(diff || '').split('\n')) {
-    const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text);
+    const h = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(text);
+    const inHunk = oldLeft > 0 || newLeft > 0;
     if (h) {
-      inHunk = true;
       oldN = Number(h[1]);
-      newN = Number(h[2]);
+      newN = Number(h[3]);
+      oldLeft = h[2] === undefined ? 1 : Number(h[2]);
+      newLeft = h[4] === undefined ? 1 : Number(h[4]);
       out.push({ text, kind: 'hunk', old: null, new: null });
-    } else if (text.startsWith('diff --git ')) {
-      inHunk = false;
-      out.push({ text, kind: 'file', old: null, new: null });
     } else if (!inHunk || text.startsWith('\\')) {
-      out.push({ text, kind: 'meta', old: null, new: null });
+      if (text.startsWith('diff --git ')) out.push({ text, kind: 'file', old: null, new: null });
+      else out.push({ text, kind: 'meta', old: null, new: null });
     } else if (text.startsWith('+')) {
+      newLeft--;
       out.push({ text, kind: 'add', old: null, new: newN++ });
     } else if (text.startsWith('-')) {
+      oldLeft--;
       out.push({ text, kind: 'del', old: oldN++, new: null });
     } else {
+      oldLeft--;
+      newLeft--;
       out.push({ text, kind: 'ctx', old: oldN++, new: newN++ });
     }
   }

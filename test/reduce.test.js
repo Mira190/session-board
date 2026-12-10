@@ -199,3 +199,12 @@ test('the base moved and the branch now conflicts: a low-priority request, raise
   fresh = reduce(fresh, { ts: (clock += 1000), agent: 'claude', session_id: 'f', type: 'base.checked', data: { base: 'main', conflicts: ['a'], moved: false } });
   assert.deepEqual([fresh.state, fresh.base_conflicts], ['review', ['a']], 'already conflicting when first seen: known, not raised');
 });
+
+test('a cloud session named by a PR that arrived before its branch keeps that name', () => {
+  const e = (type, data, ts) => ({ ts, agent: 'claude', session_id: 'c1', runtime: 'cloud', type, data });
+  let s = reduce(undefined, e('pr.updated', { pr: { number: 7, title: 'Speed up search', state: 'open' } }, 1000));
+  s = reduce(s, e('cloud.branch', { branch: 'claude/search', tip: 'abc', subject: 'wip', ts: 1100 }, 1100));
+  assert.equal(s.title, 'Speed up search');
+  s = reduce(undefined, e('cloud.branch', { branch: 'claude/x', tip: 'def', subject: 'Add retries', ts: 1200 }, 1200));
+  assert.equal(s.title, 'Add retries', 'without a PR the commit subject names it');
+});

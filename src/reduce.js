@@ -525,7 +525,8 @@ export function reduce(prev, ev) {
       s.git_recent = !!d.recent;
       // The branch is the record of what it changed: better than anything else we have for a cloud session.
       if (Array.isArray(d.files) && !s.cwd) s.files = d.files.slice(0, MAX_FILES);
-      if (!s.title_manual && !s.listed && !s.hooked && d.subject && !s.pr?.title) s.title = clip(d.subject, 120);
+      // Its name: the PR title when there is one (it may have arrived before the branch was found), else the commit subject.
+      if (!s.title_manual && !s.listed && !s.hooked && (s.pr?.title || d.subject)) s.title = clip(s.pr?.title || d.subject, 120);
       if (s.hooked || s.listed) break; // better sources decide its state
       s.last_message = clip(d.subject, 1200);
       gitState(s, ts);

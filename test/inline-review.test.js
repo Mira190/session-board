@@ -220,3 +220,9 @@ test('a prompt snapshot that misses the time limit is dropped, not recorded mid-
   assert.equal(turnBase(hub.store.get('claude:slow')), null);
   await hub.close();
 });
+
+test('diff line numbers stop where the hunk ends', () => {
+  const lines = numberLines('diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n');
+  assert.deepEqual(lines.filter((l) => l.new != null || l.old != null).map((l) => [l.kind, l.old, l.new]),
+    [['ctx', 1, 1], ['del', 2, null], ['add', null, 2], ['ctx', 3, 3]], 'the trailing newline is not a numbered line');
+});
