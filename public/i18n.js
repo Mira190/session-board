@@ -136,7 +136,7 @@ const ZH = {
 
   // ---- static page
   'View': '视图', 'Workbench': '处理台', 'Board': '看板', 'Office': '办公室',
-  'Filter sessions… (/)': '筛选：项目、标题、机器…（/）', 'Filter sessions': '筛选会话',
+  'Filter sessions… (/)': '筛选：项目、标题、对话内容…（/）', 'Filter sessions': '筛选会话',
   'Auto rules {n}': '自动规则 {n}', 'Commands that are auto-allowed in every session': '在所有会话里自动允许的命令',
   'Import history': '导入历史', 'Import sessions that existed before the hooks were installed, from their history files': '把装 hooks 之前就存在的会话从历史文件里导入进来',
   'Desktop notifications': '桌面通知', 'Sound': '提示音', 'Connecting…': '连接中…', 'Live': '实时', 'Disconnected, reconnecting…': '断开，重连中…',
@@ -265,6 +265,13 @@ const ZH = {
   'Commands that match are allowed automatically whenever any session asks. A rule is either one exact command or a kind of command with any arguments. Commands joined with ; | && never match a “kind” rule, and anything that looks risky is always confirmed one by one.':
     '任何会话请求匹配的命令时自动允许。规则可以是完全相同的一条命令，或一类命令加任意参数。带 ; | && 这类连接符的命令不会匹配“一类”规则，看起来高风险的命令永远逐个确认。',
   ' … (any arguments)': ' …（任意参数）', 'No rules yet.': '还没有规则。',
+  'Auto-accepts edits': '自动接受编辑', 'Auto mode': '自动模式', 'Does not ask': '不询问', 'Approves everything itself': '全部自行批准',
+  'Permission mode: {mode}': '权限模式：{mode}', 'Project muted: no push or sound': '项目已静音：不推送、不响铃', 'Muted: no push or sound': '已静音：不推送、不响铃',
+  'Unmute project {project}': '取消静音项目 {project}', 'Unmute': '取消静音', 'Mute': '静音', 'Mute project': '静音整个项目',
+  'No push or sound for this session; it still shows in the queue': '这个会话不再推送或响铃，但仍留在队列里',
+  'No push or sound for any session in {project}, including new ones': '{project} 里的所有会话（包括以后新开的）都不再推送或响铃',
+  'It runs in “{mode}” mode: it can run commands without asking, so nothing reaches this board to approve.': '它以“{mode}”模式运行：执行命令不会先问，所以看板上不会出现要你批准的请求。',
+  'Its turn ended, but {n} subagents are still running: it counts as done when they finish.': '它这一轮结束了，但还有 {n} 个子 agent 在跑：等它们跑完才算做完。',
 };
 
 export function t(key, vars) {

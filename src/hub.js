@@ -179,6 +179,10 @@ export function createHub({
     // Which task this belongs to, when it shares one with other sessions.
     task: tasks.get(s.key)?.size > 1 ? { id: tasks.get(s.key).id, size: tasks.get(s.key).size, why: tasks.get(s.key).why } : null,
     context_pct: contextPct.get(s.key) ?? null,
+    // Muted sessions still queue and keep their unseen dot; they just do not interrupt.
+    muted: !!mutedBy(s),
+    muted_by: mutedBy(s),
+    project: projectOf(s),
     overlap: overlaps.has(s.key) ? {
       files: overlaps.get(s.key).count, file: overlaps.get(s.key).file.split('/').pop(),
       with: [...overlaps.get(s.key).others.values()].slice(0, 2), sessions: overlaps.get(s.key).others.size,
@@ -302,7 +306,11 @@ export function createHub({
   let lookedAt = 0;
   const present = () => now() - lookedAt < 75_000;
   const push = notifier || createNotifier({ boardUrl, isPresent: present });
-  store.onChange((s) => push.consider(s));
+  // A project is what the board shows as one: the repository, or the folder's name.
+  const projectOf = (s) => s.repo || (s.cwd || '').split('/').filter(Boolean).pop() || null;
+  let mutedProjects = store.mutedProjects();
+  const mutedBy = (s) => (s.muted ? 'session' : mutedProjects.has(projectOf(s)) ? 'project' : null);
+  store.onChange((s) => push.consider(mutedBy(s) ? { ...s, muted: true } : s));
   const snapshot = () => {
     refreshTasks();
     const sessions = store.list().filter((s) => !s.archived).map(view);
@@ -1186,6 +1194,17 @@ export function createHub({
       const done = ids.filter((id) => decide(id, d)).length;
       return json(res, 200, { decided: done, rule });
     }
+    if (path === '/api/mutes') {
+      if (req.method === 'POST') {
+        const { project, muted } = await body();
+        if (typeof project !== 'string' || !project.trim()) return json(res, 400, { error: 'project required' });
+        store.muteProject(project.trim(), muted !== false, now());
+        mutedProjects = store.mutedProjects();
+        broadcast();
+      } else if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' });
+      return json(res, 200, { projects: [...mutedProjects] });
+    }
+
     if (path === '/api/rules') {
       if (req.method === 'GET') return json(res, 200, rules);
       const { tool, detail, mode = 'exact' } = await body();
@@ -1218,7 +1237,7 @@ export function createHub({
         : json(res, 410, { error: 'this request is no longer waiting on the board' });
     }
 
-    const act = path.match(/^\/api\/sessions\/([^/]+)\/(ack|unack|archive|unarchive|seen|unseen|snooze|unsnooze|events|message|diff|rule|detail|task|rename|viewed|stop)$/);
+    const act = path.match(/^\/api\/sessions\/([^/]+)\/(ack|unack|archive|unarchive|seen|unseen|snooze|unsnooze|mute|unmute|events|message|diff|rule|detail|task|rename|viewed|stop)$/);
     if (act) {
       const key = decodeURIComponent(act[1]);
       const s = store.get(key);
@@ -1279,6 +1298,7 @@ export function createHub({
         const filing = {
           ack: 'human.acknowledged', unack: 'human.unacknowledged', archive: 'human.archived', unarchive: 'human.unarchived',
           seen: 'human.seen', unseen: 'human.unseen', unsnooze: 'human.unsnoozed',
+          mute: 'human.muted', unmute: 'human.unmuted',
         }[verb];
         if (filing) {
           emit(s, filing);

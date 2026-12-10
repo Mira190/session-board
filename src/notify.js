@@ -97,7 +97,8 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
       const sig = `${kind}:${s.since}`;
       if (told.get(s.key) === sig) return;
       told.set(s.key, sig);
-      if (!kinds.has(kind) || isPresent()) return;
+      // Muted (the session, or its whole project): it stays on the board, quietly.
+      if (!kinds.has(kind) || isPresent() || s.muted) return;
       const [label, priority] = KIND[lang][kind] || KIND[lang].question;
       const where = [s.repo, s.host].filter(Boolean).join(' · ');
       batch.push({

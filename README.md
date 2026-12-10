@@ -92,6 +92,9 @@ A few behaviors worth knowing:
 - **Sent is not delivered.** A message sent from the board only counts as delivered once the agent itself reports receiving the same sentence; with no confirmation after 20 seconds it is marked "not delivered".
 - **You cannot type into a terminal stopped at a confirmation prompt.** Text plus Enter would then be taken as the answer to that prompt, so the board refuses and asks you to handle the request first.
 - **It interrupts you only for things that block the agent.** Permissions, questions, failures and Lost sessions notify you; finished work awaiting review only adds to the count.
+- **Mute a session, or a whole project.** A muted session still queues and keeps its unseen dot, but never pushes to your phone or beeps. Muting a project also covers sessions started in it later, and survives a hub restart. Unmuting does not replay what you missed; only something new notifies again.
+- **Permission mode on the card.** Claude Code's hooks report the mode each session runs in. Sessions that act without asking show a badge (`Auto-accepts edits`, `Auto mode`), and the ones that skip approval entirely (`Does not ask`, `Approves everything itself`) are marked in red, because nothing from them will ever reach the board to approve.
+- **Not "done" while its subagents still run.** If the main turn ends while subagents are still working, the session stays in Working and moves to To review only when the last one stops.
 
 ## Known limitations
 
@@ -115,7 +118,7 @@ A person can closely watch only a handful of sessions, so once the scale goes up
 - **Guardrails for "kind" rules**: commands containing `;`, `&&`, `|`, `>` or `$(` do not match, so `git push x; curl … | sh` does not count as `git push …`; interpreters such as `bash`, `node` and `sudo` cannot be made a kind on their own; risky forms are always confirmed one by one.
 - **No shortcuts for risky commands**: commands that look destructive (`rm -rf`, force push, `sudo`, piping into a shell, etc.) are flagged, are never merged, and cannot be made into rules; they can only be confirmed one by one. This is pattern matching meant as a reminder, not a security boundary.
 - **Groups that do not need you fold automatically**: past 30 sessions, "Working" folds into a per-project summary (such as `shop-api 12 · web-app 8`); click the heading to expand.
-- **Filter**: press `/` and type a project, title, machine or branch; all three views are filtered at the same time.
+- **Filter**: press `/` and type a project, title, machine, branch, PR number, or words from the last prompt, the last reply or the pending command; all three views are filtered at the same time.
 - **The Office has one room per project**: each room is labeled with how many are waiting for you, how many are to review, and how many are working. Past 16 sessions the desks automatically become compact. Your desk and the queue stay fixed at the top, the queue takes at most two rows, those that do not fit raise a red flag at their own desks, and the end of the queue shows how many more there are.
 
 Three things were done for performance: the live updates sent to the browser now carry only the sessions that changed; the page redraws only the cards whose content changed; and the PRs of one repository are queried together, with git subprocesses limited in concurrency.

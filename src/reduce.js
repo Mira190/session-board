@@ -87,6 +87,9 @@ function blank(ev) {
     created_ts: ev.ts,
     last_event_ts: ev.ts,
     archived: false,
+    muted: false, // the human asked not to be interrupted by it (it still queues, without push or sound)
+    permission_mode: null, // what its own hooks report: default | acceptEdits | plan | auto | dontAsk | bypassPermissions
+    helpers_pending: false, // its turn ended while subagents were still running
   };
 }
 
@@ -239,6 +242,7 @@ export function reduce(prev, ev) {
     s.runtime = 'cloud';
   }
   if (ev.runtime) s.runtime = ev.runtime;
+  if (ev.permission_mode) s.permission_mode = ev.permission_mode;
   // Any sign of life un-archives a session, except the human's own actions.
   if (!ev.type.startsWith('human.') && !['session.ended', 'session.lost', 'session.imported', 'session.settled', 'meta.updated', 'usage.updated', 'pr.updated', 'rule.added', 'rule.removed', 'request.resolved', 'reply.sent', 'task.assigned', 'triage.noted', 'cloud.snapshot', 'cloud.branch', 'cloud.branch.gone', 'codex.thread', 'files.attributed', 'context.compacted'].includes(ev.type)) s.archived = false;
 
@@ -273,6 +277,7 @@ export function reduce(prev, ev) {
       // only when the agent's own hook reports that very prompt.
       if (s.outgoing && clip(d.prompt, 600) === s.outgoing.text) s.outgoing = null;
       s.turns += 1;
+      s.helpers_pending = false;
       s.last_prompt = clip(d.prompt, 600);
       if (!s.title && d.prompt) s.title = clip(String(d.prompt).split('\n')[0], 120);
       if (!s.first_prompt && d.prompt) s.first_prompt = clip(d.prompt, 600);
@@ -358,9 +363,11 @@ export function reduce(prev, ev) {
       if (d.message) s.last_message = clip(d.message, 1200);
       s.background = d.background || 0;
       s.requests = [];
-      // With background work pending the agent will wake itself up again.
-      // Otherwise "agent says done" is not "human accepted": park for review.
-      enter(s, s.background > 0 ? 'working' : 'review', ts);
+      // With background work or subagents still running the agent is not done:
+      // the main loop can stop while its helpers carry on. Otherwise "agent
+      // says done" is not "human accepted": park for review.
+      s.helpers_pending = s.background === 0 && s.subagents > 0;
+      enter(s, s.background > 0 || s.subagents > 0 ? 'working' : 'review', ts);
       break;
 
     case 'turn.failed':
@@ -384,9 +391,15 @@ export function reduce(prev, ev) {
 
     case 'subagent.stopped':
       s.subagents = Math.max(0, s.subagents - 1);
+      // The turn already ended and the last helper just finished: now it is done.
+      if (s.helpers_pending && s.subagents === 0 && s.phase === 'working') {
+        s.helpers_pending = false;
+        enter(s, 'review', ts);
+      }
       break;
 
     case 'session.ended':
+      s.helpers_pending = false;
       s.subagents = 0;
       s.background = 0;
       s.requests = [];
@@ -403,6 +416,7 @@ export function reduce(prev, ev) {
       s.requests = [];
       s.subagents = 0;
       s.background = 0;
+      s.helpers_pending = false;
       enter(s, 'unknown', ts);
       s.error = clip(d.reason || 'agent process not found', 300);
       s.exited = true;
@@ -450,6 +464,14 @@ export function reduce(prev, ev) {
 
     case 'human.unsnoozed':
       s.snoozed_until = null;
+      break;
+
+    case 'human.muted':
+      s.muted = true;
+      break;
+
+    case 'human.unmuted':
+      s.muted = false;
       break;
 
     case 'task.assigned':

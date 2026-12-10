@@ -25,6 +25,10 @@ export class Store {
         body TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS events_key ON events (key, id);
+      CREATE TABLE IF NOT EXISTS muted_projects (
+        project TEXT PRIMARY KEY,
+        created INTEGER NOT NULL
+      );
     `);
     // Older databases have rules without a mode: those are exact rules.
     if (!this.db.prepare('PRAGMA table_info(rules)').all().some((c) => c.name === 'mode')) {
@@ -111,6 +115,17 @@ export class Store {
   }
   removeRule(tool, detail) {
     this.db.prepare('DELETE FROM rules WHERE tool = ? AND detail = ?').run(tool, detail);
+  }
+
+  // Projects the human muted as a whole: their sessions still queue, but
+  // never push or beep. Kept apart from the event log because a project is
+  // not a session, and a new session in it should be muted from its first event.
+  mutedProjects() {
+    return new Set(this.db.prepare('SELECT project FROM muted_projects').all().map((r) => r.project));
+  }
+  muteProject(project, muted, created = Date.now()) {
+    if (muted) this.db.prepare('INSERT OR REPLACE INTO muted_projects (project, created) VALUES (?, ?)').run(project, created);
+    else this.db.prepare('DELETE FROM muted_projects WHERE project = ?').run(project);
   }
 
   onChange(fn) {

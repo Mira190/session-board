@@ -138,6 +138,19 @@ const resumeCommand = (s) => {
   const cd = s.cwd ? `cd ${JSON.stringify(s.cwd)} && ` : '';
   return s.agent === 'claude' ? `${cd}claude --resume ${s.session_id}` : `${cd}codex resume ${s.session_id}`;
 };
+// Permission modes the agent reports in its hooks. Only the ones that let it act
+// without asking are shown: the default needs no badge.
+const MODES = {
+  acceptEdits: ['Auto-accepts edits', ''],
+  auto: ['Auto mode', ''],
+  dontAsk: ['Does not ask', 'risky'],
+  bypassPermissions: ['Approves everything itself', 'risky'],
+};
+const modeBadge = (s) => {
+  const m = MODES[s.permission_mode];
+  return m && el('span', { className: `mode ${m[1]}`, textContent: t(m[0]), title: t('Permission mode: {mode}', { mode: s.permission_mode }) });
+};
+const muteMark = (s) => s.muted && el('span', { className: 'muted', textContent: '🔕', title: s.muted_by === 'project' ? t('Project muted: no push or sound') : t('Muted: no push or sound') });
 const prWhat = (problem) => ({
   checks: t('PR checks failing'), review: t('PR changes requested'), 'checks+review': t('PR checks failing and changes requested'),
 }[problem] || t('PR needs attention'));
@@ -272,7 +285,8 @@ const MANY = 12; // past this many sessions, the working group starts folded
 let filter = '';
 const repoOf = (s) => s.repo || (s.cwd || '').split('/').pop() || t('(unknown project)');
 const matches = (s) => !filter ||
-  [s.title, s.repo, s.cwd, s.host, s.agent, s.branch].filter(Boolean).join(' ').toLowerCase().includes(filter);
+  [s.title, s.repo, s.cwd, s.host, s.agent, s.branch, s.last_prompt, s.last_message, s.waiting?.detail, s.pr?.title, s.pr && `#${s.pr.number}`]
+    .filter(Boolean).join(' ').toLowerCase().includes(filter);
 const visible = () => (filter ? snap.sessions.filter(matches) : snap.sessions);
 const folded = (name) => {
   const saved = prefs.get(`fold:${name}`);
@@ -385,6 +399,8 @@ function card(s) {
       el('span', { className: 'where', textContent: where(s) }),
       s.runtime === 'cloud' && el('span', { textContent: t('Cloud') }),
       s.subagents > 0 && el('span', { textContent: t('{n} subagents', { n: s.subagents }) }),
+      modeBadge(s),
+      muteMark(s),
     ),
     el('div', { className: 'title' }, s.unseen && el('span', { className: 'dot', title: t('Not seen yet') }), s.title || t('(no task description yet)')),
     el('div', { className: 'status' },
@@ -1052,6 +1068,22 @@ function nowBlock(s, d) {
       onclick: () => call(`/api/sessions/${encodeURIComponent(s.key)}/stop`, {}).catch((e) => say(s.key, e.message)),
     }));
   }
+  // Muting is about interruptions only: it stays in the queue, keeps its dot, just never pushes or beeps.
+  const muteCall = (path, body) => () => call(path, body).catch((e) => say(s.key, e.message));
+  if (s.muted_by === 'project') {
+    actions.append(el('button', { textContent: t('Unmute project {project}', { project: s.project }), onclick: muteCall('/api/mutes', { project: s.project, muted: false }) }));
+  } else {
+    actions.append(el('button', {
+      textContent: s.muted ? t('Unmute') : t('Mute'), title: t('No push or sound for this session; it still shows in the queue'),
+      onclick: muteCall(`/api/sessions/${encodeURIComponent(s.key)}/${s.muted ? 'unmute' : 'mute'}`, {}),
+    }));
+    if (s.project && !s.muted) actions.append(el('button', {
+      textContent: t('Mute project'), title: t('No push or sound for any session in {project}, including new ones', { project: s.project }),
+      onclick: muteCall('/api/mutes', { project: s.project, muted: true }),
+    }));
+  }
+  if (MODES[s.permission_mode]?.[1] === 'risky') kids.push(el('div', { className: 'warn', textContent: t('It runs in “{mode}” mode: it can run commands without asking, so nothing reaches this board to approve.', { mode: s.permission_mode }) }));
+  if (s.helpers_pending) kids.push(el('div', { className: 'note', textContent: t('Its turn ended, but {n} subagents are still running: it counts as done when they finish.', { n: s.subagents }) }));
   if (s.snoozed) actions.append(el('button', { className: 'primary', textContent: t('Handle now'), onclick: () => call(`/api/sessions/${encodeURIComponent(s.key)}/unsnooze`, {}).catch((e) => say(s.key, e.message)) }));
   if (s.quiet) kids.push(el('div', { className: 'warn', textContent: t('No activity for {age}: the process is still there; it may be on a long task or stuck.', { age: age(s.last_event_ts) }) }));
   if (s.requests.length > 1) kids.push(el('div', { className: 'note', textContent: t('{n} more requests are queued behind this one.', { n: s.requests.length - 1 }) }));
@@ -1263,7 +1295,7 @@ function alertNew(sessions) {
     if (before === undefined || before === sig) continue;
     // Only interrupt for things that block the agent. Finished work is
     // batchable: it shows up in the count, not as a popup.
-    if (column(s) !== 'attention') continue;
+    if (column(s) !== 'attention' || s.muted) continue;
     const d = describe(s);
     if (prefs.get('sound') === '1') beep();
     if (prefs.get('notify') === '1' && document.hidden && Notification.permission === 'granted') {
