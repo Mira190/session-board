@@ -18,6 +18,7 @@
     </div>
     <input id="filter" type="search" placeholder="Filter sessions… (/)" data-i18n-placeholder="Filter sessions… (/)" aria-label="Filter sessions" data-i18n-aria-label="Filter sessions">
     <button id="rules" title="Commands that are auto-allowed in every session" data-i18n-title="Commands that are auto-allowed in every session">Auto rules 0</button>
+    <button id="learn" title="Suggestions learned from what you decide, and last week's numbers" data-i18n-title="Suggestions learned from what you decide, and last week's numbers" data-i18n="Learned">Learned</button>
     <button id="backfill" title="Import sessions that existed before the hooks were installed, from their history files" data-i18n-title="Import sessions that existed before the hooks were installed, from their history files" data-i18n="Import history">Import history</button>
     <label><input type="checkbox" id="notify"> <span data-i18n="Desktop notifications">Desktop notifications</span></label>
     <label><input type="checkbox" id="sound"> <span data-i18n="Sound">Sound</span></label>
@@ -40,6 +41,7 @@
 </main>
 <div id="toast" role="status" hidden></div>
 <dialog id="rules-dialog"><article></article></dialog>
+<dialog id="learn-dialog"><article></article></dialog>
 <dialog id="settings-dialog"><article></article></dialog>
 <footer><kbd>N</kbd> <span data-i18n="Next waiting">Next waiting</span> <kbd>A</kbd> <span data-i18n="Allow">Allow</span> <kbd>D</kbd> <span data-i18n="Deny">Deny</span> <kbd>E</kbd> <span data-i18n="Accepted">Accepted</span> <kbd>R</kbd> <span data-i18n="Reply">Reply</span> <kbd>/</kbd> <span data-i18n="Filter">Filter</span></footer>
 <script type="module" src="/app.js"></script>

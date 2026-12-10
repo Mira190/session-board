@@ -1282,6 +1282,8 @@ function paint() {
       textContent: t(' · ${usd} in the last {h}h across {n} session(s)', { usd: snap.burn.usd.toFixed(2), h: snap.burn.hours, n: snap.burn.sessions }) }) : '',
   );
   $('#rules').textContent = t('Auto rules {n}', { n: snap.rules || 0 });
+  $('#learn').textContent = snap.suggestions ? t('Learned {n}', { n: snap.suggestions }) : t('Learned');
+  $('#learn').classList.toggle('fresh', !!snap.suggestions);
   document.title = `${count.attention ? `(${count.attention}) ` : ''}Session Board`;
 }
 
@@ -1345,7 +1347,7 @@ function connect() {
       for (const s of msg.changed) all.set(s.key, s);
       for (const key of msg.removed) all.delete(key);
     }
-    snap = { now: msg.now, sessions: [...all.values()], queue: msg.queue, rules: msg.rules, burn: msg.burn, quota: msg.quota };
+    snap = { now: msg.now, sessions: [...all.values()], queue: msg.queue, rules: msg.rules, burn: msg.burn, quota: msg.quota, suggestions: msg.suggestions };
     skew = snap.now - Date.now();
     alertNew(msg.sessions ? snap.sessions : msg.changed);
     render();
@@ -1401,6 +1403,65 @@ $('#rules').onclick = async () => {
       : el('p', { className: 'empty', textContent: t('No rules yet.') }),
     el('div', { className: 'actions' }, el('button', { textContent: t('Close'), onclick: () => dialog.close() })));
   show(await call('/api/rules'));
+  dialog.showModal();
+};
+
+// What the board learned from how you work: proposals you accept with one
+// click (never applied on its own), and last week's numbers.
+const mins = (ms) => (ms == null ? '–' : ms < 60_000 ? t('{n}s', { n: Math.round(ms / 1000) }) : ms < 3_600_000 ? t('{n} min', { n: Math.round(ms / 60_000) }) : t('{n} h', { n: (ms / 3_600_000).toFixed(1) }));
+function suggestionItem(sg, show) {
+  const dismiss = el('button', { textContent: t('Not this'), title: t('Do not suggest this again'), onclick: async () => show(await call('/api/learn/dismiss', { id: sg.id })) });
+  const ev = sg.evidence;
+  if (sg.kind === 'rule') {
+    const what = `${sg.rule.tool}: ${sg.rule.detail}${sg.rule.mode === 'prefix' ? t(' … (any arguments)') : ''}`;
+    return el('li', { className: 'suggestion' },
+      el('div', {}, el('strong', { textContent: t('Always allow') }), ' ', el('code', { textContent: what })),
+      el('p', { className: 'note', textContent: t('You allowed it {n} times in {s} sessions in the last 30 days and never refused it. Median wait for you: {w}.', { n: ev.allows, s: ev.sessions, w: mins(ev.median_wait_ms) }) }),
+      ev.examples.length > 1 && el('p', { className: 'note', textContent: t('For example: {list}', { list: ev.examples.join(' · ') }) }),
+      el('div', { className: 'actions' },
+        el('button', { className: 'primary', textContent: t('Make it a rule'), onclick: async () => {
+          await call('/api/rules', sg.rule); toast(t('Rule added. Undo it under Auto rules.')); show(await call('/api/learn'));
+        } }),
+        dismiss));
+  }
+  if (sg.kind === 'deny') {
+    return el('li', { className: 'suggestion' },
+      el('div', {}, el('strong', { textContent: t('Stop it being asked') }), ' ', el('code', { textContent: `${sg.tool}: ${sg.detail}` })),
+      el('p', { className: 'note', textContent: t('Agents asked for this {n} times in {s} sessions and you refused every time. Put it on Claude Code’s deny list (~/.claude/settings.json, or the project’s .claude/settings.json) so it is refused without asking you:', { n: ev.denies, s: ev.sessions }) }),
+      el('pre', { textContent: sg.snippet }),
+      el('div', { className: 'actions' },
+        el('button', { className: 'primary', textContent: t('Copy'), onclick: (e) => copy(sg.snippet, e.currentTarget) }),
+        dismiss));
+  }
+  return el('li', { className: 'suggestion' },
+    el('div', {}, el('strong', { textContent: t('Mute project') }), ' ', el('code', { textContent: sg.project })),
+    el('p', { className: 'note', textContent: t('You put off its sessions {n} times this week. Muted, it still queues but no longer pushes or beeps.', { n: ev.snoozes }) }),
+    el('div', { className: 'actions' },
+      el('button', { className: 'primary', textContent: t('Mute it'), onclick: async () => { await call('/api/mutes', { project: sg.project, muted: true }); show(await call('/api/learn')); } }),
+      dismiss));
+}
+$('#learn').onclick = async () => {
+  const dialog = $('#learn-dialog');
+  const show = ({ suggestions, insights: i }) => $('article', dialog).replaceChildren(
+    el('h3', { textContent: t('Learned from how you work') }),
+    el('p', { className: 'note', textContent: t('The board watches what you decide and proposes changes when a pattern is clear. Nothing changes until you accept it, and rules can be undone.') }),
+    suggestions.length ? el('ul', { className: 'suggestions' }, suggestions.map((sg) => suggestionItem(sg, show)))
+      : el('p', { className: 'empty', textContent: t('No suggestions right now. They appear once a pattern repeats across sessions.') }),
+    el('h4', { textContent: t('The last 7 days') }),
+    el('dl', { className: 'insights' },
+      el('dt', { textContent: t('Decided on the board') }), el('dd', { textContent: String(i.decided_on_board) }),
+      el('dt', { textContent: t('Answered in the terminal') }), el('dd', { textContent: String(i.decided_in_terminal) }),
+      el('dt', { textContent: t('Handled by rules (clicks saved)') }), el('dd', { textContent: String(i.decided_by_rules) }),
+      el('dt', { textContent: t('Refused') }), el('dd', { textContent: String(i.denied) }),
+      el('dt', { textContent: t('Median time to answer a permission') }), el('dd', { textContent: mins(i.median_permission_ms) }),
+      el('dt', { textContent: t('Median time to answer a question') }), el('dd', { textContent: mins(i.median_question_ms) }),
+      el('dt', { textContent: t('Time agents spent waiting for you') }), el('dd', { textContent: mins(i.agent_wait_ms) }),
+      el('dt', { textContent: t('Median time from done to accepted') }), el('dd', { textContent: mins(i.median_review_ms) }),
+    ),
+    i.top_asks.length > 0 && el('div', {}, el('h4', { textContent: t('Asked most often') }),
+      el('ul', { className: 'rules' }, i.top_asks.map((a) => el('li', {}, el('code', { textContent: a.label }), el('span', { textContent: `×${a.count}` }))))),
+    el('div', { className: 'actions' }, el('button', { textContent: t('Close'), onclick: () => dialog.close() })));
+  show(await call('/api/learn'));
   dialog.showModal();
 };
 

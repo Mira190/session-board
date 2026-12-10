@@ -16,6 +16,7 @@ import { createGitHub } from './github.js';
 import { ruleMatches, ruleProblem, stemOf } from './rules.js';
 import { createNotifier } from './notify.js';
 import { groupTasks } from './tasks.js';
+import { learn, LEARN_TYPES, WINDOW_MS } from './learn.js';
 import { lsRemote, readRemote, branchFiles, branchConflicts, branchDiff, remoteOf } from './cloudgit.js';
 import { parseRemote } from './github.js';
 
@@ -311,10 +312,23 @@ export function createHub({
   let mutedProjects = store.mutedProjects();
   const mutedBy = (s) => (s.muted ? 'session' : mutedProjects.has(projectOf(s)) ? 'project' : null);
   store.onChange((s) => push.consider(mutedBy(s) ? { ...s, muted: true } : s));
+  // What the board has learned from how the human works (see learn.js).
+  // Recomputed at most once a minute, or right after something it depends on changes.
+  let learned = { at: 0, value: null };
+  const relearn = () => { learned = { at: 0, value: null }; };
+  function lessons() {
+    if (learned.value && now() - learned.at < 60_000) return learned.value;
+    const value = learn(store.eventsOfTypes(LEARN_TYPES, now() - WINDOW_MS), {
+      now: now(), rules, dismissed: store.dismissedSuggestions(), mutedProjects,
+      projectOf: (key) => { const s = store.get(key); return s ? projectOf(s) : null; },
+    });
+    learned = { at: now(), value };
+    return value;
+  }
   const snapshot = () => {
     refreshTasks();
     const sessions = store.list().filter((s) => !s.archived).map(view);
-    return { now: now(), sessions, queue: attentionQueue(sessions, now()).map((s) => s.key), rules: rules.length, burn: burn(), quota: allQuota() };
+    return { now: now(), sessions, queue: attentionQueue(sessions, now()).map((s) => s.key), rules: rules.length, burn: burn(), quota: allQuota(), suggestions: lessons().suggestions.length };
   };
 
   // Live updates are deltas: a client gets the full picture once, then only
@@ -351,7 +365,7 @@ export function createHub({
       dirty.clear();
       if (!clients.size || (!changed.length && !removed.length && !quotaChanged)) return;
       const live = store.list().filter((x) => !x.archived).map(view);
-      const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: attentionQueue(live, now()).map((x) => x.key), rules: rules.length, burn: burn(), quota: allQuota() })}\n\n`;
+      const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: attentionQueue(live, now()).map((x) => x.key), rules: rules.length, burn: burn(), quota: allQuota(), suggestions: lessons().suggestions.length })}\n\n`;
       for (const res of clients) res.write(msg);
     }, TICK_MS);
   };
@@ -1188,18 +1202,30 @@ export function createHub({
         if (wanted && !ruleProblem(wanted) && r && ruleMatches(wanted, r.tool, r.detail)) {
           store.addRule(wanted.tool, wanted.detail, now(), wanted.mode || 'exact');
           rules = store.rules();
+          relearn();
           rule = { tool: wanted.tool, detail: wanted.detail, mode: wanted.mode || 'exact' };
         }
       }
       const done = ids.filter((id) => decide(id, d)).length;
       return json(res, 200, { decided: done, rule });
     }
+    if (path === '/api/learn' && req.method === 'GET') return json(res, 200, lessons());
+    if (path === '/api/learn/dismiss' && req.method === 'POST') {
+      const { id } = await body();
+      if (typeof id !== 'string' || !id) return json(res, 400, { error: 'id required' });
+      store.dismissSuggestion(id, now());
+      relearn();
+      broadcast();
+      return json(res, 200, lessons());
+    }
+
     if (path === '/api/mutes') {
       if (req.method === 'POST') {
         const { project, muted } = await body();
         if (typeof project !== 'string' || !project.trim()) return json(res, 400, { error: 'project required' });
         store.muteProject(project.trim(), muted !== false, now());
         mutedProjects = store.mutedProjects();
+        relearn();
         broadcast();
       } else if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' });
       return json(res, 200, { projects: [...mutedProjects] });
@@ -1224,6 +1250,7 @@ export function createHub({
       } else if (req.method === 'DELETE') store.removeRule(tool, detail);
       else return json(res, 405, { error: 'method not allowed' });
       rules = store.rules();
+      relearn();
       broadcast();
       return json(res, 200, rules);
     }

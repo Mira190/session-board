@@ -160,6 +160,17 @@ The unit in your head is the task, while agents run sessions. The board groups s
 
 This is inference, not fact: two sessions that happen to use the same instruction for different things will also be grouped together, and you have to split them.
 
+## Learned: the board adapts to how you work
+
+The board watches what you decide and, once a pattern is clear, proposes a change under **Learned** in the header. It never applies one by itself: each proposal says what it was learned from, takes one click to accept, and **Not this** keeps it from coming back.
+
+- **Always allow what you always allow.** A command you approved at least 4 times in at least 2 sessions over the last 30 days, never refusing it, and still in the last 14 days, is offered as a standing rule. When the arguments vary (`npm test -- auth`, `npm test -- cart`) it is offered as a rule for the kind of command (`npm test …`). Approvals given in the terminal count too, approvals made by rules do not. The usual guardrails hold: anything that looks drastic is never offered, and neither is anything you refused even once. Undoing the rule under Auto rules brings the proposal back.
+- **Stop being asked what you always refuse.** A request refused at least 3 times and never allowed is offered as an entry for Claude Code's own deny list (`permissions.deny` in `~/.claude/settings.json` or the project's `.claude/settings.json`), so the agent is refused without asking you. The board only shows the snippet to copy; it does not edit your agent's settings.
+- **Mute what you keep putting off.** A project whose sessions you snoozed 3 times in a week is offered for muting.
+- **The last 7 days in numbers**: how many requests were decided on the board, in the terminal and by rules (the clicks the rules saved), how long you take to answer a permission or a question (median), how long agents spent stopped waiting for you in total, how long from "done" to accepted, and which requests come up most.
+
+Everything is computed from the event log on this machine (`src/learn.js`, a pure function); nothing is sent anywhere.
+
 ## Triage: let an agent read the queue for you first
 
 ```bash

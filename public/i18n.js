@@ -272,6 +272,20 @@ const ZH = {
   'No push or sound for any session in {project}, including new ones': '{project} 里的所有会话（包括以后新开的）都不再推送或响铃',
   'It runs in “{mode}” mode: it can run commands without asking, so nothing reaches this board to approve.': '它以“{mode}”模式运行：执行命令不会先问，所以看板上不会出现要你批准的请求。',
   'Its turn ended, but {n} subagents are still running: it counts as done when they finish.': '它这一轮结束了，但还有 {n} 个子 agent 在跑：等它们跑完才算做完。',
+  'Learned {n}': '学到的建议 {n}', 'Learned': '学到的建议', "Suggestions learned from what you decide, and last week's numbers": '从你的决定里学到的建议，以及过去一周的数字',
+  '{n}s': '{n} 秒', '{n} min': '{n} 分钟', '{n} h': '{n} 小时',
+  'Not this': '不要这个', 'Do not suggest this again': '以后不再建议这一条', 'Always allow': '总是允许',
+  'You allowed it {n} times in {s} sessions in the last 30 days and never refused it. Median wait for you: {w}.': '过去 30 天你在 {s} 个会话里批准了 {n} 次，一次都没拒绝过。每次 agent 等你的中位时长：{w}。',
+  'For example: {list}': '例如：{list}', 'Make it a rule': '设为规则', 'Rule added. Undo it under Auto rules.': '已添加规则，可以在“自动规则”里撤销。',
+  'Stop it being asked': '别再问这个', 'Copy': '复制',
+  'Agents asked for this {n} times in {s} sessions and you refused every time. Put it on Claude Code’s deny list (~/.claude/settings.json, or the project’s .claude/settings.json) so it is refused without asking you:': 'agent 在 {s} 个会话里要了 {n} 次，你每次都拒绝了。把它加到 Claude Code 的拒绝列表（~/.claude/settings.json，或项目里的 .claude/settings.json），以后会直接拒绝，不再问你：',
+  'You put off its sessions {n} times this week. Muted, it still queues but no longer pushes or beeps.': '这周你把它的会话推迟了 {n} 次。静音后它照样排队，只是不再推送、不再响铃。',
+  'Mute it': '静音它', 'Learned from how you work': '从你的使用习惯里学到的',
+  'The board watches what you decide and proposes changes when a pattern is clear. Nothing changes until you accept it, and rules can be undone.': '看板会观察你的决定，规律明显时提出调整建议。你点确认之前什么都不会变，规则也可以撤销。',
+  'No suggestions right now. They appear once a pattern repeats across sessions.': '暂时没有建议。同样的情况在多个会话里重复出现后，建议就会出现。',
+  'The last 7 days': '过去 7 天', 'Decided on the board': '在看板上决定', 'Answered in the terminal': '在终端里回答', 'Handled by rules (clicks saved)': '规则自动处理（省下的点击）',
+  'Refused': '拒绝', 'Median time to answer a permission': '批准权限的中位用时', 'Median time to answer a question': '回答提问的中位用时',
+  'Time agents spent waiting for you': 'agent 等你的总时长', 'Median time from done to accepted': '从做完到验收的中位用时', 'Asked most often': '最常被要求的',
 };
 
 export function t(key, vars) {

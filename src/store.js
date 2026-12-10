@@ -25,6 +25,10 @@ export class Store {
         body TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS events_key ON events (key, id);
+      CREATE TABLE IF NOT EXISTS dismissed_suggestions (
+        id TEXT PRIMARY KEY,
+        created INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS muted_projects (
         project TEXT PRIMARY KEY,
         created INTEGER NOT NULL
@@ -126,6 +130,19 @@ export class Store {
   muteProject(project, muted, created = Date.now()) {
     if (muted) this.db.prepare('INSERT OR REPLACE INTO muted_projects (project, created) VALUES (?, ?)').run(project, created);
     else this.db.prepare('DELETE FROM muted_projects WHERE project = ?').run(project);
+  }
+
+  // Suggestions the human turned down, so they are not proposed again.
+  dismissedSuggestions() {
+    return new Set(this.db.prepare('SELECT id FROM dismissed_suggestions').all().map((r) => r.id));
+  }
+  dismissSuggestion(id, created = Date.now()) {
+    this.db.prepare('INSERT OR REPLACE INTO dismissed_suggestions (id, created) VALUES (?, ?)').run(id, created);
+  }
+  // Events of the given types since `since`, in order, for the learner.
+  eventsOfTypes(types, since) {
+    const marks = types.map(() => '?').join(', ');
+    return this.db.prepare(`SELECT body FROM events WHERE ts > ? AND type IN (${marks}) ORDER BY id`).all(since, ...types).map((r) => JSON.parse(r.body));
   }
 
   onChange(fn) {

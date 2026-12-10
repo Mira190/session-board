@@ -224,7 +224,7 @@ main[data-view="office"] #office { display: block; }
 .rollup:empty { display: none; }
 .card.batch { cursor: default; border-color: var(--urgent); background: color-mix(in srgb, var(--urgent) 6%, var(--card)); }
 .peek.code { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--ink); }
-dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--ink); width: min(640px, calc(100vw - 32px)); max-height: 80vh; padding: 0; }
+dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--ink); width: min(640px, calc(100vw - 32px)); max-height: 80vh; overflow: auto; padding: 0; }
 dialog::backdrop { background: rgba(0,0,0,.45); }
 dialog article { padding: 18px 20px; }
 dialog h3 { margin: 0 0 6px; font-size: 16px; }
@@ -315,3 +315,13 @@ button.mini { font-size: 11px; padding: 0 8px; margin-left: 8px; font-weight: 40
 .compare .col .facts { color: var(--muted); font-size: 12px; }
 select.join { font: inherit; font-size: 12px; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 7px; padding: 3px 6px; max-width: 260px; }
 .taskjoin { margin-top: 8px; }
+
+#learn.fresh { border-color: var(--claude); color: var(--claude); font-weight: 600; }
+#learn-dialog article { max-width: 640px; }
+.suggestions { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
+.suggestion { border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 8px; padding: 10px 12px; }
+.suggestion p { margin: 4px 0; }
+.suggestion pre { margin: 6px 0; padding: 8px; border-radius: 6px; background: color-mix(in srgb, currentColor 7%, transparent); font-size: 12px; overflow-x: auto; }
+.insights { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; margin: 0 0 8px; }
+.insights dt { opacity: .75; }
+.insights dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
