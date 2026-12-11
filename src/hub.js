@@ -116,6 +116,23 @@ const run = async (cmd, args, { okCodes = [], ...opts } = {}) => {
   });
 };
 const git = async (cwd, args) => (await run('git', ['-C', cwd, ...args]))?.trim() || null;
+// `git stash create` refreshes the index and so takes its lock: two at once
+// in one repository and one of them fails. One at a time per folder, then.
+// Answers the snapshot's ref, the HEAD it stands for when nothing has
+// changed, or null when git failed (never HEAD: that would claim the
+// uncommitted changes were not there).
+const stashing = new Map();
+const stashCreate = (cwd, message) => {
+  const turn = (stashing.get(cwd) || Promise.resolve()).then(async () => {
+    const out = await run('git', ['-C', cwd, 'stash', 'create', message]);
+    if (out == null) return null;
+    return out.trim() || git(cwd, ['rev-parse', 'HEAD']);
+  });
+  const settled = turn.catch(() => null);
+  stashing.set(cwd, settled);
+  settled.then(() => { if (stashing.get(cwd) === settled) stashing.delete(cwd); });
+  return turn;
+};
 
 export function createHub({
   dbPath = ':memory:',
@@ -534,7 +551,7 @@ export function createHub({
     // A snapshot of the working tree as it was when we first saw the session,
     // uncommitted changes included. `git stash create` writes a commit object
     // and nothing else: no ref, no change to the index or the files.
-    const baseline = s.baseline || !head ? null : (await git(s.cwd, ['stash', 'create', 'session-board baseline'])) || head;
+    const baseline = s.baseline || !head ? null : await stashCreate(s.cwd, 'session-board baseline');
     const repo = top ? basename(top) : basename(s.cwd);
     // Worktrees of one repository have different folders but share a remote
     // (or at least a git directory): that is what makes them the same repo.
@@ -589,12 +606,11 @@ export function createHub({
   const shared = (s) => isLocal(s) && s.cwd && existsSync(s.cwd) &&
     store.list().some((o) => o.key !== s.key && !o.archived && o.cwd === s.cwd && o.host === s.host && o.state !== 'ended' && now() - o.last_event_ts < QUIET_MS * 6);
   async function treeState(cwd) {
-    const [tree, head, untracked] = await Promise.all([
-      git(cwd, ['stash', 'create', 'session-board attribution']),
-      git(cwd, ['rev-parse', 'HEAD']),
+    const [tree, untracked] = await Promise.all([
+      stashCreate(cwd, 'session-board attribution'),
       git(cwd, ['ls-files', '--others', '--exclude-standard']),
     ]);
-    return { tree: tree || head, untracked: new Set((untracked || '').split('\n').filter(Boolean)) };
+    return { tree, untracked: new Set((untracked || '').split('\n').filter(Boolean)) };
   }
   const before = new Map(); // tool_use_id -> tree state when the command began
   async function noteShellStart(s, id) {
