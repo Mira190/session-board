@@ -345,11 +345,12 @@ Beyond the git route above, there are three levels, from least exposed to most:
 | Sync over Remote Control (`cloud-reporter --local`) | Nothing: the request is made on your own computer, over a connection you approve | A snapshot of every cloud session's state; each sync costs a turn |
 | The drop box (`serve --drop-port`) behind a tunnel | One write-only port | Live events from cloud sessions, whose permission requests you can answer on the board |
 
-**The drop box** is a separate port on the hub that accepts event deliveries and nothing else: no session data can be read through it, and nothing can be approved, replied to, archived or changed. Those all live on the main port, on this machine only. A request for anything else, even with the right token, gets "not found". So if the token leaks, the worst outcome is fake cards on your board, not someone reading your code or driving your agents. Deliveries are also rate-limited.
+**The drop box** is a separate port on the hub that accepts event deliveries and nothing else: no session data can be read through it, and nothing can be approved, replied to, archived or changed. Those all live on the main port, on this machine only. A request for anything else, even with the right token, gets "not found". Whatever arrives there is treated as a cloud session, whatever host it names, and it can never touch a session that reports through the main port: it cannot read the replies you queue for a local session, point the board at another terminal, or make the board run anything on this machine. Deliveries are also rate-limited.
 
 What remains, plainly:
 
-- A fake card could ask you to "approve" something, but there is no real agent waiting behind it, so nothing would run.
+- If the token leaks, someone can put fake cards on your board. A fake card could ask you to "approve" something, but there is no real agent waiting behind it, so nothing would run.
+- They can also pose as one of your cloud sessions, since the cloud sessions use the same token. That means they could read a reply you queue for a cloud session, or mark it stopped or finished. Treat a reply to a cloud session as something that travels through the tunnel, and change the token if you think it leaked.
 - What the cloud delivers (instructions, command text) passes through whichever tunnel provider you choose.
 - The answer to a permission request goes back only on the connection that asked; nobody else receives it.
 - This has not had an independent security review. It is designed to expose as little as possible; that is not a guarantee.

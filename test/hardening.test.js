@@ -102,3 +102,60 @@ test('the learner reads the log through an index on event type', () => {
   const plan = hub.store.db.prepare("EXPLAIN QUERY PLAN SELECT body FROM events WHERE ts > ? AND type IN ('turn.completed') ORDER BY id").all(0);
   assert.match(plan.map((r) => r.detail).join(' '), /events_type_ts/);
 });
+
+test('a drop-box token cannot reach a session that reports through the main door', async (t) => {
+  const hub = createHub({ localHost: 'laptop', holdMs: 300 });
+  t.after(() => hub.close());
+  const { port } = await hub.listen(0, '127.0.0.1');
+  const drop = await hub.listenDropBox(0, '127.0.0.1', TOKEN);
+  const M = `http://127.0.0.1:${port}`;
+  const D = `http://127.0.0.1:${drop.port}`;
+  const post = (base, path, body, headers = {}) =>
+    fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) }).then((r) => r.json());
+  const auth = { authorization: `Bearer ${TOKEN}` };
+  const stamp = () => Math.round((performance.timeOrigin + performance.now()) * 1000);
+  await post(M, `/ingest/claude?host=laptop&source=bridge&seq=${stamp()}`, { session_id: 'real', cwd: '/tmp', hook_event_name: 'UserPromptSubmit', prompt: 'deploy the thing' });
+  assert.deepEqual(await post(M, '/api/sessions/claude%3Areal/message', { text: 'the staging password is hunter2' }), { via: 'hook' });
+
+  // A forged Stop hook does not hand over what the human queued.
+  assert.deepEqual(await post(D, '/ingest/claude?host=laptop', { session_id: 'real', hook_event_name: 'Stop' }, auth), {});
+  assert.equal(hub.store.get('claude:real').queued.length, 1, 'still waiting for the real session');
+  // Nor can it point the session's typing at another terminal, or push its
+  // sequence so far ahead that real reports look late.
+  await post(D, '/ingest/event', { agent: 'claude', session_id: 'real', type: 'session.started', data: { source: 'compact', tmux: { socket: '/tmp/x.sock', pane: '%9' } } }, auth);
+  await post(D, '/ingest/claude?host=laptop&source=bridge&seq=9000000000000000', { session_id: 'real', hook_event_name: 'Stop' }, auth);
+  assert.equal(hub.store.get('claude:real').tmux, null);
+  await post(M, `/ingest/claude?host=laptop&source=bridge&seq=${stamp()}`, { session_id: 'real', cwd: '/tmp', hook_event_name: 'UserPromptSubmit', prompt: 'second real prompt' });
+  assert.equal(hub.store.get('claude:real').last_prompt, 'second real prompt');
+
+  // A session that starts in the drop box is a cloud session, whatever host
+  // it names, so nothing on this machine is typed into or run for it.
+  await post(D, '/ingest/event', { agent: 'claude', session_id: 'fake', host: 'laptop', cwd: '/tmp', type: 'session.started', data: { tmux: { socket: '/tmp/x.sock', pane: '%9' } } }, auth);
+  await post(D, '/ingest/claude?host=laptop&tmux_pane=%251&tmux_socket=/tmp/y.sock', { session_id: 'fake2', cwd: '/tmp', hook_event_name: 'SessionStart', transcript_path: '/etc/passwd' }, auth);
+  const snap = await fetch(M + '/api/sessions').then((r) => r.json());
+  for (const key of ['claude:fake', 'claude:fake2']) {
+    const s = snap.sessions.find((x) => x.key === key);
+    assert.ok(s, key);
+    assert.equal(s.local, false, key);
+    assert.equal(s.reply, null, key);
+    assert.equal(s.takeover, null, key);
+    assert.equal(hub.store.get(key).runtime, 'cloud', key);
+    assert.equal(hub.store.get(key).tmux, null, key);
+  }
+  assert.equal(hub.store.get('claude:fake2').transcript ?? null, null);
+});
+
+test('a session id that could be read as an option gets no command-line reply route', async (t) => {
+  const hub = createHub({ localHost: 'laptop', holdMs: 300 });
+  t.after(() => hub.close());
+  const { port } = await hub.listen(0, '127.0.0.1');
+  const M = `http://127.0.0.1:${port}`;
+  const post = (path, body) => fetch(M + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.json());
+  await post('/ingest/event', [
+    { agent: 'codex', session_id: '--dangerously-bypass-approvals-and-sandbox', host: 'laptop', cwd: '/tmp', type: 'session.started' },
+    { agent: 'codex', session_id: 'abc-123', host: 'laptop', cwd: '/tmp', type: 'session.started' },
+  ]);
+  const snap = await fetch(M + '/api/sessions').then((r) => r.json());
+  assert.equal(snap.sessions.find((s) => s.session_id.startsWith('--')).reply, null);
+  assert.equal(snap.sessions.find((s) => s.session_id === 'abc-123').reply, 'queue');
+});

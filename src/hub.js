@@ -9,7 +9,7 @@ import { basename, extname, isAbsolute, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.js';
 import { fromHook } from './adapters/hooks.js';
-import { attentionQueue, prAlertKey, trustOf, SILENT_MS, turnBase, summarizeToolInput, isRisky } from './reduce.js';
+import { attentionQueue, prAlertKey, trustOf, SILENT_MS, turnBase, summarizeToolInput, isRisky, sessionKey } from './reduce.js';
 import { liveAgents, orphanReason, livenessOf } from './reconcile.js';
 import { scanHistory, usageFor, transcriptTail } from './transcripts.js';
 import { createGitHub } from './github.js';
@@ -28,7 +28,7 @@ import { groupTasks } from './tasks.js';
 import { learn, LEARN_TYPES, WINDOW_MS } from './learn.js';
 import { lsRemote, readRemote, branchFiles, branchConflicts, branchDiff, remoteOf } from './cloudgit.js';
 import { parseRemote } from './github.js';
-import { resumeArgv, resumeCommand, shQuote, tmuxWindowArgs, tmuxSessionArgs, TMUX_SESSION } from './takeover.js';
+import { resumeArgv, resumeCommand, shQuote, tmuxWindowArgs, tmuxSessionArgs, TMUX_SESSION, SAFE_ID } from './takeover.js';
 
 const PUBLIC = fileURLToPath(new URL('../public/', import.meta.url));
 const MIME = {
@@ -172,6 +172,10 @@ export function createHub({
     if (s.runtime === 'cloud' && s.agent === 'claude' && hookRoute(s)) return 'hook';
     if (s.runtime === 'cloud' && s.agent === 'claude' && s.cloud_id) return 'cloud';
     if (!isLocal(s)) return null;
+    // Both routes below put the session id on a command line. An id that
+    // does not look like one an agent makes (a dash in front would be read as
+    // an option) gets no command at all.
+    if (!SAFE_ID.test(String(s.session_id || ''))) return s.tmux?.pane ? (promptOpen(s) ? null : 'tmux') : hookRoute(s);
     // Codex has an official way to hand a message to an existing session
     // (`codex queue`), so it needs neither tmux nor a guess about the terminal.
     if (s.agent === 'codex' && !s.imported) return 'queue';
@@ -1318,7 +1322,7 @@ export function createHub({
     return null;
   }
 
-  async function handle(req, res, { admitted = false } = {}) {
+  async function handle(req, res, { admitted = false, dropBox: viaDrop = false } = {}) {
     const url = new URL(req.url, 'http://localhost');
     const path = url.pathname;
     const body = async () => JSON.parse((await readBody(req)) || '{}');
@@ -1355,7 +1359,7 @@ export function createHub({
       // the repository is opened locally, where the machine's own hooks
       // already report. Those are marked only=cloud and ignored off-cloud.
       if (q.get('only') === 'cloud' && !cloudId) return json(res, 200, {});
-      const events = fromHook(hook[1], payload, {
+      const raw = fromHook(hook[1], payload, {
         host: cloudId ? 'claude-cloud' : q.get('host'),
         runtime: q.get('runtime'),
         cloudId,
@@ -1364,6 +1368,8 @@ export function createHub({
         source: q.get('source'),
         tmux,
       });
+      const events = viaDrop ? raw.map(dropped).filter(dropMayTouch) : raw;
+      if (viaDrop && raw.length && !events.length) return json(res, 200, {});
       if (payload.hook_event_name === 'PermissionRequest' && events.length) {
         return holdPermission(req, res, events[0], payload.tool_input);
       }
@@ -1402,9 +1408,10 @@ export function createHub({
       // made on the board's own API and never arrive this way, so a sender with
       // the token (a cloud session, through the drop box) cannot approve its own
       // commands or speak for the human.
-      const list = (Array.isArray(sent) ? sent : [sent]).filter(
+      let list = (Array.isArray(sent) ? sent : [sent]).filter(
         (e) => e && e.agent && e.session_id && typeof e.type === 'string' && !DECISION_TYPE.test(e.type),
       );
+      if (viaDrop) list = list.map(dropped).filter(dropMayTouch);
       ingest(list.map(({ id, ...e }) => ({ ...e, ...(id != null ? { eid: String(id) } : {}), ts: now(), session_id: String(e.session_id) })));
       return json(res, 200, { accepted: list.length });
     }
@@ -1760,6 +1767,21 @@ export function createHub({
     const [x, y] = [a, b].map((v) => createHash('sha256').update(String(v)).digest());
     return timingSafeEqual(x, y);
   };
+  // The drop box speaks for cloud sessions only. Whatever it delivers is
+  // marked as remote and cloud, and loses what would point at this machine: a
+  // tmux pane to type into, a transcript path to read, a sequence that could
+  // make real reports look late. And it may not touch a session that came in
+  // through the main door, so a leaked token cannot read the replies queued
+  // for a local session, retarget its typing, or freeze it.
+  const dropped = (e) => {
+    const { seq: _seq, source: _source, transcript: _transcript, tmux: _tmux, ...rest } = e;
+    const data = rest.data && typeof rest.data === 'object' ? (({ tmux: _t, ...d }) => d)(rest.data) : rest.data;
+    return { ...rest, host: rest.cloud_id ? 'claude-cloud' : 'remote', runtime: 'cloud', ...(data !== undefined ? { data } : {}) };
+  };
+  const dropMayTouch = (e) => {
+    const s = store.get(sessionKey(e));
+    return !s || s.runtime === 'cloud';
+  };
   let dropBox = null;
   function listenDropBox(port, host, dropToken, { perMinute = 6000 } = {}) {
     if (!dropToken || String(dropToken).length < 16) throw new Error('the drop box needs a token of at least 16 characters');
@@ -1773,7 +1795,7 @@ export function createHub({
       if (!sameToken(sent, dropToken)) return json(res, 401, { error: 'unauthorized' });
       if (now() - windowStart > 60_000) { windowStart = now(); count = 0; }
       if ((count += 1) > perMinute) return json(res, 429, { error: 'too many deliveries' });
-      handle(req, res, { admitted: true }).catch((err) => {
+      handle(req, res, { admitted: true, dropBox: true }).catch((err) => {
         if (!res.headersSent) json(res, err.status || 400, { error: 'bad delivery' });
         else res.end();
       });
