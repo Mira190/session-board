@@ -1,16 +1,21 @@
 name: test
 
+# Pull requests, and pushes to main. A push to a PR branch is already tested
+# through its pull request, so it is not run twice.
 on:
-  push:
   pull_request:
+  push:
+    branches: [main]
 
-permissions:
-  contents: read
+# The token can read the code and nothing else; actions are pinned to commits.
+permissions: {}
 
 jobs:
   test:
     name: ${{ matrix.os }} / Node ${{ matrix.node }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -18,10 +23,14 @@ jobs:
         # The oldest supported Node, the current LTS, and the newest release.
         node: ['22.13.0', 'lts/*', 'latest']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ matrix.node }}
+      # No dependencies: the lockfile only pins that there are none.
+      - run: npm ci --ignore-scripts
       - run: npm test
       - name: Package contents
         run: npm pack --dry-run
@@ -34,9 +43,13 @@ jobs:
   windows:
     name: windows-latest / Node lts (platform-neutral suites)
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 'lts/*'
       - run: node --test test/platform.test.js test/reduce.test.js test/rules.test.js test/tasks.test.js
@@ -46,12 +59,16 @@ jobs:
   old-node:
     name: ubuntu-latest / Node ${{ matrix.node }} (refuses clearly)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     strategy:
       matrix:
         node: ['18', '20', '22.12.0']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ matrix.node }}
       - name: session-board up says which Node it needs
