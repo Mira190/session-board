@@ -40,6 +40,8 @@ export class Store {
         body TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS events_key ON events (key, id);
+      -- The learner reads a month of a few event types on every refresh.
+      CREATE INDEX IF NOT EXISTS events_type_ts ON events (type, ts);
       -- The event row is its own receipt: an event that names itself (eid) is
       -- looked up here instead of being remembered in memory.
       CREATE INDEX IF NOT EXISTS events_eid ON events (key, json_extract(body, '$.eid'))

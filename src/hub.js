@@ -435,7 +435,9 @@ export function createHub({
   // What the board has learned from how the human works (see learn.js).
   // Recomputed at most once a minute, or right after something it depends on changes.
   let learned = { at: 0, value: null };
-  const relearn = () => { learned = { at: 0, value: null }; };
+  // The header counts (rules, suggestions) live outside any session row, so a
+  // change to them must re-send the top-level fields even when no row moved.
+  const relearn = () => { learned = { at: 0, value: null }; dirty.add('__quota__'); };
   function lessons() {
     if (learned.value && now() - learned.at < 60_000) return learned.value;
     const value = learn(store.eventsOfTypes(LEARN_TYPES, now() - WINDOW_MS), {
