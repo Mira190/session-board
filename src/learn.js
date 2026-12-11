@@ -54,7 +54,7 @@ export function decisions(events) {
       case 'permission.requested': {
         if (!d.tool) break; // a bare "needs permission" notice repeats a request already counted
         const kind = QUESTION_TOOLS.has(d.tool) ? 'question' : 'permission';
-        const detail = summarizeToolInput(d.tool, d.input);
+        const detail = summarizeToolInput(d.tool, d.input, Infinity);
         const same = list(k).find((r) => r.tool === d.tool && r.detail === detail);
         if (same) same.id ??= d.request_id ?? null;
         else list(k).push({ id: d.request_id ?? null, agent: ev.agent, kind, tool: d.tool, detail, ts: ev.ts });

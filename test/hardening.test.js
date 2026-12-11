@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { createHub } from '../src/hub.js';
 import { createNotifier } from '../src/notify.js';
 import { reduce } from '../src/reduce.js';
-import { ruleProblem, stemOf } from '../src/rules.js';
+import { ruleProblem, stemOf, ruleMatches } from '../src/rules.js';
+import { learn } from '../src/learn.js';
 
 const TOKEN = 'a-long-drop-box-token';
 
@@ -158,4 +159,37 @@ test('a session id that could be read as an option gets no command-line reply ro
   const snap = await fetch(M + '/api/sessions').then((r) => r.json());
   assert.equal(snap.sessions.find((s) => s.session_id.startsWith('--')).reply, null);
   assert.equal(snap.sessions.find((s) => s.session_id === 'abc-123').reply, 'queue');
+});
+
+test('a drastic tail past what the card shows still marks the request risky', async (t) => {
+  const hub = createHub({ localHost: 'laptop', holdMs: 2000 });
+  t.after(() => hub.close());
+  const { port } = await hub.listen(0, '127.0.0.1');
+  const M = `http://127.0.0.1:${port}`;
+  const command = `npm run lint -- ${'src/components/x.tsx '.repeat(20)} && rm -rf ~/`;
+  const pending = fetch(M + '/ingest/claude?host=laptop', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ session_id: 'x', cwd: '/tmp', hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command } }) }).catch(() => {});
+  t.after(() => pending);
+  let w;
+  for (let i = 0; i < 50 && !w; i++) {
+    await new Promise((r) => setTimeout(r, 20));
+    w = (await fetch(M + '/api/sessions').then((r) => r.json())).sessions[0]?.waiting;
+  }
+  assert.ok(w.detail.length < command.length, 'the card shows only the start');
+  assert.equal(w.risky, true);
+  assert.equal(w.clipped, true);
+  assert.equal(w.stem, null, 'no rule for the kind is offered from part of a command');
+  assert.match(w.tail, /rm -rf ~\/$/, 'the card can show how it ends');
+});
+
+test('a learned rule for a long command holds the whole command, so it can match', () => {
+  const command = `./scripts/deploy-preview.sh ${'--flag-value-x '.repeat(40)}`.trim();
+  const now = Date.now();
+  const events = ['a', 'b', 'c', 'd'].flatMap((sid, n) => [
+    { agent: 'claude', session_id: sid, ts: now - 1000, type: 'permission.requested', data: { tool: 'Bash', input: { command }, request_id: `r${n}` } },
+    { agent: 'claude', session_id: sid, ts: now - 500, type: 'request.resolved', data: { id: `r${n}`, decision: 'allow', by: 'human' } },
+  ]);
+  const { suggestions } = learn(events, { now });
+  assert.ok(suggestions.length > 0);
+  for (const s of suggestions) assert.equal(ruleMatches(s.rule, 'Bash', command), true, JSON.stringify(s.rule).slice(0, 80));
 });

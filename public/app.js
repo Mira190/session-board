@@ -138,7 +138,7 @@ function describeState(s) {
         return { tone: 'review', what: t('{base} moved on; its branch now conflicts', { base: s.base_branch || t('the default branch') }), detail: (s.base_conflicts || []).join(', '), verb: '{age}' };
       }
       return s.waiting?.kind === 'permission'
-        ? { tone: 'urgent', what: s.waiting.tool ? t('Needs permission: {tool}', { tool: s.waiting.tool }) : t('Needs permission'), detail: s.waiting.detail, code: true, verb: 'waiting {age}' }
+        ? { tone: 'urgent', what: s.waiting.tool ? t('Needs permission: {tool}', { tool: s.waiting.tool }) : t('Needs permission'), detail: s.waiting.clipped ? `${s.waiting.detail}\n…\n${s.waiting.tail}` : s.waiting.detail, code: true, verb: 'waiting {age}' }
         : { tone: 'urgent', what: t('Asking you'), detail: s.waiting?.detail, verb: 'waiting {age}' };
     case 'failed':
       return { tone: 'urgent', what: s.rate_limited ? t('Stopped: rate limited or out of quota') : t('Stopped on an error'), detail: s.error, verb: 'stopped {age}' };
@@ -439,7 +439,7 @@ function checkLine(s) {
 
 const cardSig = (s) => JSON.stringify([
   s.state, s.since, s.title, s.host, s.repo, s.cwd, s.branch, s.runtime, s.agent, s.subagents, s.requests.length,
-  s.waiting && [s.waiting.kind, s.waiting.tool, s.waiting.detail, s.waiting.risky],
+  s.waiting && [s.waiting.kind, s.waiting.tool, s.waiting.detail, s.waiting.risky, s.waiting.clipped],
   s.current_tool, s.background, s.trust, s.doubt, s.pr, s.error, s.exited, s.settled, s.imported, s.rate_limited,
   s.state === 'working' ? s.last_prompt?.slice(0, 90) : s.last_message?.slice(0, 90), s.key === selected,
   s.unseen, s.snoozed && s.snoozed_until, column(s), s.triage, s.overlap, s.checks, s.last_edit_ts, s.activity, s.hooked, s.listed, s.base_conflicts?.length, s.ahead, s.behind, s.context_pct >= 85 && s.context_pct, s.task?.why, s.task?.role, multiAccount.has(s.agent) && accountName(s.account),
@@ -482,7 +482,7 @@ function batches(sessions) {
   const groups = new Map();
   for (const s of sessions) {
     const w = s.waiting;
-    if (s.state !== 'needs_input' || w?.kind !== 'permission' || !w.decidable || w.risky || !w.tool || !w.detail) continue;
+    if (s.state !== 'needs_input' || w?.kind !== 'permission' || !w.decidable || w.risky || w.clipped || !w.tool || !w.detail) continue;
     const k = `${w.tool}\n${w.detail}`;
     (groups.get(k) || groups.set(k, []).get(k)).push(s);
   }
@@ -1366,7 +1366,9 @@ function nowBlock(s, d) {
         el('button', { textContent: t('Hand back to terminal'), title: t('Do not decide here; let it ask in its own terminal'), onclick: () => decide(s, 'terminal') }),
       );
       // Decide it for every session, now and later.
-      if (!s.waiting.risky && s.waiting.tool && s.waiting.detail) {
+      // A command cut short on the card is decided one at a time: an exact
+      // rule would hold only its first part.
+      if (!s.waiting.risky && !s.waiting.clipped && s.waiting.tool && s.waiting.detail) {
         const always = (rule, label) => call('/api/rules', rule)
           .then(() => { toast(t('{label} will be allowed automatically in every session from now on.', { label }), () => fetch(api('/api/rules'), { method: 'DELETE', headers: { 'content-type': 'application/json' }, body: JSON.stringify(rule) })); advance(s.key); })
           .catch((e) => say(s.key, e.message));

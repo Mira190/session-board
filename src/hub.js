@@ -201,7 +201,9 @@ export function createHub({
     waiting: s.waiting && {
       ...s.waiting, decidable: !!s.waiting.id && held.has(s.waiting.id), capability: capability(s, s.waiting),
       // The kind of command this is, when a rule for the whole kind is possible.
-      stem: s.waiting.kind === 'permission' ? stemOf(s.waiting.detail) : null,
+      // Not offered for a command cut short on the card: the kind would be
+      // read from a part of it only.
+      stem: s.waiting.kind === 'permission' && !s.waiting.clipped ? stemOf(s.waiting.detail) : null,
     },
     ...trustView(s),
     local: isLocal(s),
