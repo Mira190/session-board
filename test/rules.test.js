@@ -97,6 +97,53 @@ test('phone push: only when away, once per thing, merged when many, without the 
   assert.equal(createNotifier({ env: {} }).enabled, false);
 });
 
+test('phone push: nothing already handled, and nothing the human is sitting in front of', async () => {
+  const sent = [];
+  const fetcher = async (url, init) => { sent.push(decodeURIComponent(init.headers.Title || '')); return { ok: true }; };
+  const env = { SESSION_BOARD_NTFY: 'https://ntfy.example/t', SESSION_BOARD_LANG: 'en' };
+  const s = (key, over = {}) => ({ key, session_id: key, title: key, state: 'needs_input', since: 1, waiting: { id: 'r1', kind: 'permission' }, terminal_ts: 0, ...over });
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // Answered (here: resumed working) before the delay is over.
+  let n = createNotifier({ env, fetcher, delayMs: 30 });
+  n.consider(s('a'));
+  n.consider(s('a', { state: 'working', waiting: null, since: 2 }));
+  await wait(60);
+  assert.deepEqual(sent, [], 'a request answered within the delay is not pushed');
+
+  // The check is made against the session as it is when sending, even if
+  // nothing told the notifier about the change.
+  const store = new Map();
+  n = createNotifier({ env, fetcher, delayMs: 30, current: (k) => store.get(k) });
+  store.set('b', s('b')); n.consider(store.get('b'));
+  store.set('c', s('c')); n.consider(store.get('c'));
+  store.set('b', s('b', { since: 5, waiting: { id: 'r2', kind: 'permission' } })); // a different request now
+  store.set('c', s('c', { snoozed_until: Date.now() + 60_000 }));
+  await wait(60);
+  assert.deepEqual(sent, [], 'a different request, or a snoozed session, is not the thing that was queued');
+
+  // Just acted in its own terminal: held back while that is recent, then
+  // pushed only if it is still open.
+  n = createNotifier({ env, fetcher, delayMs: 0, terminalMs: 80 });
+  n.consider(s('d', { terminal_ts: Date.now() }));
+  n.consider(s('e', { terminal_ts: Date.now() }));
+  await wait(30);
+  assert.deepEqual(sent, [], 'not while the human was just at that terminal');
+  n.consider(s('e', { state: 'working', waiting: null, since: 9 }));
+  await wait(120);
+  assert.deepEqual(sent, ['Needs permission: d'], 'pushed once that has gone quiet, if it is still open');
+
+  // Delays are configurable, and longer for permission requests by default.
+  sent.length = 0;
+  n = createNotifier({ env: { ...env, SESSION_BOARD_NOTIFY_DELAY: '0', SESSION_BOARD_NOTIFY_DELAY_PERMISSION: '0.4' }, fetcher });
+  n.consider(s('f'));
+  n.consider(s('g', { state: 'failed', waiting: null }));
+  await wait(40);
+  assert.deepEqual(sent, ['Stopped on an error: g']);
+  await wait(450);
+  assert.deepEqual(sent, ['Stopped on an error: g', 'Needs permission: f']);
+});
+
 test('Codex cloud tasks: read tolerantly, turned into events that apply once', async () => {
   const { readTasks, toEvents, phaseOf, listCloudTasks } = await import('../src/codexcloud.js');
   assert.deepEqual(['in_progress', 'READY', 'failed', 'cancelled', 'mystery'].map(phaseOf), ['working', 'finished', 'failed', 'cancelled', null]);

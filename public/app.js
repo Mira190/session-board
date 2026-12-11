@@ -3,6 +3,7 @@
 // where the selected session can be read, answered, reviewed and replied to
 // without leaving the page.
 import { t, lang, langPref, setLangPref, translatePage } from '/i18n.js';
+import { numberLines, anchorOf, quoteOf, reanchor, formatReview, loadPending, savePending } from '/review.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const el = (tag, { dataset, ...props } = {}, ...kids) => {
@@ -12,8 +13,15 @@ const el = (tag, { dataset, ...props } = {}, ...kids) => {
   return node;
 };
 
-const TOKEN = new URLSearchParams(location.search).get('token');
-const api = (path) => (TOKEN ? `${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}` : path);
+// With a token, the hub swaps ?token= for an HttpOnly cookie and redirects
+// to the address without it, so requests here carry no token in their URLs.
+// Should a token still be in the address bar, take it out of history.
+if (new URLSearchParams(location.search).has('token')) {
+  const clean = new URL(location.href);
+  clean.searchParams.delete('token');
+  history.replaceState(null, '', clean);
+}
+const api = (path) => path;
 const call = async (path, body) => {
   const res = await fetch(api(path), body === undefined ? {} : {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
@@ -33,7 +41,7 @@ const seen = new Map(); // key -> state signature, to detect new requests
 const extra = new Map(); // key -> { sig, diff, events } lazily loaded detail
 const drafts = new Map(); // key -> unsent reply text
 const picks = new Map(); // request id -> { question: { chosen: Set, other: string } }
-const scopes = new Map(); // key -> 'session' | 'all' for the diff view
+const scopes = new Map(); // key -> 'turn' | 'since' | 'session' | 'all' for the diff view
 
 const prefs = {
   get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
@@ -55,6 +63,7 @@ const tokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Ma
 
 function rawColumn(s) {
   if (s.snoozed) return 'rest'; // filed away until later, whatever its state
+  if (s.state === 'needs_input' && s.waiting?.kind === 'rebase') return 'review'; // low priority: nothing is broken yet
   if (s.state === 'needs_input' || s.state === 'failed' || s.state === 'unknown') return 'attention';
   if (s.state === 'review') return 'review';
   if (s.state === 'working') return 'working';
@@ -92,12 +101,41 @@ function describe(s) {
   return describeState(s);
 }
 
+// The state vocabulary: one colour per tone, the same in the Workbench, the
+// Board and the Office, explained by the legend in the footer. People learn
+// these colours, so their meanings stay fixed; the README promises as much.
+const TONES = [
+  ['urgent', t('Needs you'), t('Waiting on your answer, stopped on an error, or lost (its process is gone).')],
+  ['unsure', t('Not confirmed'), t('Shown as working, but its hooks have been silent for a few minutes: it may be on a long command, or waiting for you somewhere the hooks did not report. Look in its own terminal.')],
+  ['review', t('To review'), t('The agent says it is done and you have not accepted it yet.')],
+  ['working', t('Working'), t('Its hooks confirm it is working. Nothing for you to do.')],
+  ['rest', t('Idle / ended'), t('Waiting for your next job, snoozed, or already exited.')],
+];
+function legend() {
+  return TONES.map(([tone, name, meaning]) => el('span', { className: 'key', dataset: { tone }, title: meaning }, el('i', { className: 'swatch' }), name));
+}
+
+// Why the board is not sure about a session its hooks went silent on.
+function doubtText(s) {
+  const d = s.doubt || {};
+  const why = d.hint === 'tool'
+    ? (d.tool ? t('{tool} has had no result for {age}: a long command, or a prompt the hooks did not report.', { tool: d.tool, age: age(d.since || d.heard) })
+      : t('A tool call has had no result for {age}: a long command, or a prompt the hooks did not report.', { age: age(d.since || d.heard) }))
+    : d.hint === 'ended' ? t('Its transcript shows the turn finished, but the end-of-turn hook never arrived.')
+      : d.hint === 'writing' ? t('Its transcript is still being written, but no hook has reached the board for {age}.', { age: age(d.heard) })
+        : t('No hook has reached the board for {age}.', { age: age(d.heard) });
+  return d.alive ? `${why} ${t('Its process is still running.')}` : why;
+}
+
 function describeState(s) {
   switch (s.state) {
     case 'needs_input':
       if (s.runtime === 'cloud' && !s.hooked) return { tone: 'urgent', what: t('Waiting on you in claude.ai'), detail: s.waiting?.detail || s.activity, verb: 'waiting {age}' };
       if (s.waiting?.kind === 'pr') {
         return { tone: 'urgent', what: prWhat(s.waiting.detail), detail: s.pr ? `PR #${s.pr.number}　${s.pr.title || ''}` : null, verb: '{age}' };
+      }
+      if (s.waiting?.kind === 'rebase') {
+        return { tone: 'review', what: t('{base} moved on; its branch now conflicts', { base: s.base_branch || t('the default branch') }), detail: (s.base_conflicts || []).join(', '), verb: '{age}' };
       }
       return s.waiting?.kind === 'permission'
         ? { tone: 'urgent', what: s.waiting.tool ? t('Needs permission: {tool}', { tool: s.waiting.tool }) : t('Needs permission'), detail: s.waiting.detail, code: true, verb: 'waiting {age}' }
@@ -110,6 +148,7 @@ function describeState(s) {
       return { tone: 'review', what: s.exited ? t('Finished and exited, awaiting review') : t('Finished, awaiting review'), detail: s.last_message, verb: 'waiting {age}' };
     case 'working':
       if (s.runtime === 'cloud' && !s.hooked && !s.listed) return { tone: 'working', what: t('Committed recently'), detail: s.last_message, verb: '{age}' };
+      if (s.trust === 'unconfirmed') return { tone: 'unsure', what: t('May be waiting for you — not confirmed by hooks'), detail: doubtText(s), verb: '{age}' };
       if (s.activity && !s.current_tool) return { tone: 'working', what: t('Working'), detail: s.activity, verb: '{age}' };
       if (s.background) return { tone: 'working', what: t('Waiting on its own background task ({task})', { task: s.background }), detail: s.last_message, verb: '{age}' };
       return {
@@ -134,10 +173,19 @@ function describeState(s) {
 const CLIENT = { vscode: 'IDE', appServer: 'desktop app', exec: 'headless' };
 const where = (s) => [s.client && CLIENT[s.client] ? t(CLIENT[s.client]) : null, s.host, s.repo || (s.cwd || '').split('/').pop(), s.branch].filter(Boolean).join(' · ');
 const agentName = (s) => (s.agent === 'claude' ? 'Claude' : s.agent === 'codex' ? 'Codex' : s.agent);
-const resumeCommand = (s) => {
-  const cd = s.cwd ? `cd ${JSON.stringify(s.cwd)} && ` : '';
-  return s.agent === 'claude' ? `${cd}claude --resume ${s.session_id}` : `${cd}codex resume ${s.session_id}`;
+// Permission modes the agent reports in its hooks. Only the ones that let it act
+// without asking are shown: the default needs no badge.
+const MODES = {
+  acceptEdits: ['Auto-accepts edits', ''],
+  auto: ['Auto mode', ''],
+  dontAsk: ['Does not ask', 'risky'],
+  bypassPermissions: ['Approves everything itself', 'risky'],
 };
+const modeBadge = (s) => {
+  const m = MODES[s.permission_mode];
+  return m && el('span', { className: `mode ${m[1]}`, textContent: t(m[0]), title: t('Permission mode: {mode}', { mode: s.permission_mode }) });
+};
+const muteMark = (s) => s.muted && el('span', { className: 'muted', textContent: '🔕', title: s.muted_by === 'project' ? t('Project muted: no push or sound') : t('Muted: no push or sound') });
 const prWhat = (problem) => ({
   checks: t('PR checks failing'), review: t('PR changes requested'), 'checks+review': t('PR checks failing and changes requested'),
 }[problem] || t('PR needs attention'));
@@ -150,6 +198,9 @@ const prFixText = (s) => {
     default: return t('PR #{n} needs attention. Take a look, fix it, and push.', { n });
   }
 };
+// What "Ask it to rebase" sends: only on that click, never by itself.
+const rebaseText = (s) => t('{base} has moved on and your branch now conflicts with it ({files}). Rebase onto the latest {base}, resolve the conflicts, run the tests, and push.', {
+  base: s.base_branch || t('the default branch'), files: (s.base_conflicts || []).join(', ') || '?' });
 const PR_STATE = { open: t('Open'), merged: t('Merged'), closed: t('Closed (not merged)') };
 const PR_CHECKS = { passing: t('Checks passing'), failing: t('Checks failing'), pending: t('Checks running') };
 const PR_REVIEW = { approved: t('Approved'), changes_requested: t('Changes requested'), review_required: t('Review required') };
@@ -183,6 +234,7 @@ function advance(fromKey) {
   const rest = snap.queue.filter((k) => k !== fromKey);
   pinned = false;
   if (rest.length) select(rest[0], false);
+  else if (cardOpen) closeCard(); // phone: nothing else waiting, back to the inbox
 }
 
 async function act(s, fn, { thenNext = true } = {}) {
@@ -236,6 +288,7 @@ const snooze = (s, body, label) => file(s, 'snooze', 'unsnooze', t('Snoozed unti
 const markUnread = (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/unseen`, {}).then(() => { reading = null; advance(s.key); }).catch((e) => say(s.key, e.message));
 
 async function send(s) {
+  if (pendingOf(s.key).length) return sendReview(s); // the reply goes out with the pending review
   const text = (drafts.get(s.key) || '').trim();
   if (!text) return;
   try {
@@ -249,11 +302,19 @@ async function send(s) {
 }
 
 function copy(text, button) {
-  navigator.clipboard?.writeText(text).then(() => {
+  const done = () => {
     const old = button.textContent;
     button.textContent = t('Copied');
     setTimeout(() => (button.textContent = old), 1200);
-  });
+  };
+  // The clipboard API exists only on https or localhost; a phone reaching the
+  // hub over plain http on your own network gets the older way.
+  if (navigator.clipboard && isSecureContext) return navigator.clipboard.writeText(text).then(done, () => {});
+  const area = el('textarea', { value: text, readOnly: true, style: 'position:fixed;opacity:0' });
+  document.body.append(area);
+  area.select();
+  try { if (document.execCommand('copy')) done(); } catch { /* the command stays on screen to copy by hand */ }
+  area.remove();
 }
 
 // ------------------------------------------------------------------ lists --
@@ -264,7 +325,7 @@ function copy(text, button) {
 const GROUPS = [
   ['attention', t('Needs you'), t('Permissions, questions, failures, lost sessions, PR problems. Higher means more urgent.')],
   ['review', t('To review'), t('The agent says it is done and you have not looked yet.')],
-  ['working', t('Working'), t('Does not need you, unless it has been quiet too long.')],
+  ['working', t('Working'), t('Does not need you. Amber ones have gone silent and may be waiting for you.')],
   ['rest', t('Idle / ended'), t('Waiting for your next job, or already exited.')],
 ];
 const MANY = 12; // past this many sessions, the working group starts folded
@@ -272,7 +333,8 @@ const MANY = 12; // past this many sessions, the working group starts folded
 let filter = '';
 const repoOf = (s) => s.repo || (s.cwd || '').split('/').pop() || t('(unknown project)');
 const matches = (s) => !filter ||
-  [s.title, s.repo, s.cwd, s.host, s.agent, s.branch].filter(Boolean).join(' ').toLowerCase().includes(filter);
+  [s.title, s.repo, s.cwd, s.host, s.agent, s.branch, s.last_prompt, s.last_message, s.waiting?.detail, s.pr?.title, s.pr && `#${s.pr.number}`]
+    .filter(Boolean).join(' ').toLowerCase().includes(filter);
 const visible = () => (filter ? snap.sessions.filter(matches) : snap.sessions);
 const folded = (name) => {
   const saved = prefs.get(`fold:${name}`);
@@ -351,11 +413,20 @@ function taskCard(entry) {
         },
         m.unseen && el('span', { className: 'dot' }),
         el('span', { className: `badge ${m.agent}`, textContent: agentName(m) }),
+        roleTag(m),
         el('span', { className: 'what', textContent: d.what }),
         m.triage && SUGGEST[m.triage.suggestion] && el('span', { className: `chip-s ${m.triage.suggestion}`, textContent: SUGGEST[m.triage.suggestion] }),
         ageSpan(m, d));
     })));
 }
+
+// Author or reviewer, when the board paired two sessions that way, and why.
+const ROLE = { author: t('author'), reviewer: t('reviewer') };
+const roleWhy = (r) => ({
+  edited: t('it edited files'), opened_pr: t('it opened the pull request'), checks: t('it edited nothing and ran checks'),
+  read: t('it edited nothing and read the work'), asked: t('it edited nothing and was asked to review'), pr_ref: t('it edited nothing and was asked about this pull request'),
+}[r.why] || '');
+const roleTag = (m) => m.task?.role && el('span', { className: `role ${m.task.role.role}`, textContent: ROLE[m.task.role.role], title: roleWhy(m.task.role) });
 
 // On a finished session's card: was the work checked, in one glance.
 function checkLine(s) {
@@ -369,9 +440,9 @@ function checkLine(s) {
 const cardSig = (s) => JSON.stringify([
   s.state, s.since, s.title, s.host, s.repo, s.cwd, s.branch, s.runtime, s.agent, s.subagents, s.requests.length,
   s.waiting && [s.waiting.kind, s.waiting.tool, s.waiting.detail, s.waiting.risky],
-  s.current_tool, s.background, s.quiet, s.pr, s.error, s.exited, s.settled, s.imported, s.rate_limited,
+  s.current_tool, s.background, s.trust, s.doubt, s.pr, s.error, s.exited, s.settled, s.imported, s.rate_limited,
   s.state === 'working' ? s.last_prompt?.slice(0, 90) : s.last_message?.slice(0, 90), s.key === selected,
-  s.unseen, s.snoozed && s.snoozed_until, column(s), s.triage, s.overlap, s.checks, s.last_edit_ts, s.activity, s.hooked, s.listed, s.base_conflicts?.length, s.ahead, s.behind, s.context_pct >= 85 && s.context_pct, s.task?.why,
+  s.unseen, s.snoozed && s.snoozed_until, column(s), s.triage, s.overlap, s.checks, s.last_edit_ts, s.activity, s.hooked, s.listed, s.base_conflicts?.length, s.ahead, s.behind, s.context_pct >= 85 && s.context_pct, s.task?.why, s.task?.role, multiAccount.has(s.agent) && accountName(s.account),
 ]);
 
 function card(s) {
@@ -383,8 +454,11 @@ function card(s) {
     el('div', { className: 'meta' },
       el('span', { className: `badge ${s.agent}`, textContent: agentName(s) }),
       el('span', { className: 'where', textContent: where(s) }),
+      accountTag(s),
       s.runtime === 'cloud' && el('span', { textContent: t('Cloud') }),
       s.subagents > 0 && el('span', { textContent: t('{n} subagents', { n: s.subagents }) }),
+      modeBadge(s),
+      muteMark(s),
     ),
     el('div', { className: 'title' }, s.unseen && el('span', { className: 'dot', title: t('Not seen yet') }), s.title || t('(no task description yet)')),
     el('div', { className: 'status' },
@@ -399,7 +473,6 @@ function card(s) {
     s.state === 'review' && s.runtime !== 'cloud' && checkLine(s),
     s.context_pct >= 85 && el('div', { className: 'warn', textContent: t('Context {n}% full: it will compact soon and may lose early details', { n: s.context_pct }) }),
     s.pr && el('div', { className: `pr ${prTone(s.pr)}`, textContent: prLine(s.pr) }),
-    s.quiet && el('div', { className: 'warn', textContent: t('No activity for over 10 minutes') }),
   );
 }
 
@@ -430,24 +503,76 @@ function batches(sessions) {
 
 // Sessions that stopped at the usage limit are one event, not N failures.
 const limited = (sessions) => sessions.filter((s) => s.state === 'failed' && s.rate_limited);
-function limitCard(group) {
-  const can = group.filter((s) => s.reply);
+// An account whose usage window is used up: its stopped, waiting and working
+// sessions are held in one group until the window resets, then shown as usual.
+// `hold` is { id, until } for that group; without it, the plain merged card.
+function limitCard(group, hold = null) {
+  const can = hold ? [] : group.filter((s) => s.reply);
+  const stopped = hold ? group.filter((s) => s.state === 'failed') : group;
   const each = (list, fn) => Promise.allSettled(list.map(fn));
-  return el('div', { className: 'card batch', dataset: { tone: 'urgent' } },
-    el('div', { className: 'status' }, el('span', { className: 'what', textContent: t('{n} sessions stopped at the usage limit', { n: group.length }) })),
-    el('div', { className: 'meta', textContent: t('Nothing is wrong with the work. When the limit resets they can pick up where they stopped.') +
-      (snap.quota?.five_hour?.resets_at ? t(' The 5-hour window resets {at}.', { at: resetAt(snap.quota.five_hour.resets_at) }) : '') +
-      t(' Interactive Claude Code sessions continue by themselves after the reset.') }),
+  const a = hold && accountOf(hold.id);
+  return el('div', { className: `card batch${hold ? ' hold' : ''}`, dataset: { tone: hold ? 'rest' : 'urgent' } },
+    hold && el('div', { className: 'meta' }, el('span', { className: `badge ${a.agent}`, textContent: agentName(a) }), el('span', { className: 'where', textContent: accountName(hold.id) })),
+    el('div', { className: 'status' }, el('span', { className: 'what', textContent: hold
+      ? t('Usage limit reached: {n} session(s) on hold until {at}', { n: group.length, at: resetAt(hold.until) })
+      : t('{n} sessions stopped at the usage limit', { n: group.length }) })),
+    el('div', { className: 'meta', textContent: hold
+      ? t('This account has used up a usage window, so these are folded here instead of each asking for you. They come back on their own when it resets. Nothing is sent to them.')
+      : t('Nothing is wrong with the work. When the limit resets they can pick up where they stopped.') +
+        (snap.quota?.five_hour?.resets_at ? t(' The 5-hour window resets {at}.', { at: resetAt(snap.quota.five_hour.resets_at) }) : '') +
+        t(' Interactive Claude Code sessions continue by themselves after the reset.') }),
+    hold && el('div', { className: 'members' }, group.map((m) => {
+      const d = describe(m);
+      return el('button', { className: 'member', type: 'button', dataset: { tone: d.tone }, ariaCurrent: String(m.key === selected), onclick: () => select(m.key, true) },
+        el('span', { className: 'what', textContent: m.title || m.session_id }), el('span', { className: 'facts', textContent: d.what }));
+    })),
     el('div', { className: 'actions' },
       can.length > 0 && el('button', { className: 'primary', textContent: t('Tell {n} to continue', { n: can.length }), title: t('Sends “continue” to the ones the board can reach. Use it once the limit has reset.'),
         onclick: async () => {
           const out = await each(can, (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/message`, { text: t('Continue where you left off.'), command_id: crypto.randomUUID() }));
           toast(t('Sent to {n} session(s).', { n: out.filter((r) => r.status === 'fulfilled').length }));
         } }),
-      el('button', { textContent: t('Acknowledge all ({n})', { n: group.length }), onclick: async () => {
-        await each(group, (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/ack`, {}));
-        toast(t('Acknowledged {n}.', { n: group.length }), () => each(group, (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/unack`, {})));
+      stopped.length > 0 && el('button', { textContent: t('Acknowledge all ({n})', { n: stopped.length }), onclick: async () => {
+        await each(stopped, (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/ack`, {}));
+        toast(t('Acknowledged {n}.', { n: stopped.length }), () => each(stopped, (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/unack`, {})));
       } })));
+}
+
+// Accounts: which subscription account a session runs under (from its config
+// directory), and that account's usage windows. Read-only: the board never
+// switches accounts.
+let multiAccount = new Set(); // agents with sessions under more than one account
+const accountOf = (id) => (id && snap.accounts?.find((a) => a.id === id)) || null;
+const accountName = (id) => accountOf(id)?.label || t('unknown account');
+const accountTag = (s) => multiAccount.has(s.agent) && el('span', { className: 'account', title: t('The account this session runs under, from its config directory'), textContent: accountName(s.account) });
+function noteAccounts() {
+  const by = new Map();
+  // Only known accounts count: a cloud session or one on another machine has none, and is not a second account.
+  for (const s of snap.sessions) if (s.account) (by.get(s.agent) || by.set(s.agent, new Set()).get(s.agent)).add(s.account);
+  multiAccount = new Set([...by].filter(([, ids]) => ids.size > 1).map(([agent]) => agent));
+}
+// Held until this time (hub clock), or null.
+const heldUntil = (s) => {
+  const until = accountOf(s.account)?.exhausted_until;
+  return until && until - skew > Date.now() && !s.snoozed &&
+    (s.state === 'working' || s.state === 'needs_input' || (s.state === 'failed' && s.rate_limited)) ? until : null;
+};
+// Take held sessions out of the columns: account id -> { until, members }.
+let unfoldTimer = 0;
+function takeHeld(groups) {
+  const holds = new Map();
+  for (const name of ['attention', 'working']) {
+    groups[name] = groups[name].filter((s) => {
+      const until = heldUntil(s);
+      if (!until) return true;
+      (holds.get(s.account) || holds.set(s.account, { until, members: [] }).get(s.account)).members.push(s);
+      return false;
+    });
+  }
+  // Unfold by itself once the soonest window resets.
+  clearTimeout(unfoldTimer);
+  if (holds.size) unfoldTimer = setTimeout(render, Math.min(2 ** 31 - 1, Math.max(1000, Math.min(...[...holds.values()].map((h) => h.until)) - skew - Date.now() + 1000)));
+  return holds;
 }
 
 async function decideBatch(group, decision, remember = false) {
@@ -509,6 +634,7 @@ const rollup = (list) => {
 };
 
 function renderLists(groups) {
+  const holds = takeHeld(groups);
   const shown = stack(groups);
   const lists = $('#lists');
   if (!lists.children.length) {
@@ -540,6 +666,11 @@ function renderLists(groups) {
     if (name === 'attention' && !fold && limited(groups.attention).length > 1) {
       const g = limited(groups.attention);
       items.unshift({ key: 'limit', sig: g.map((s) => `${s.key}${s.reply}`).join(','), make: () => limitCard(g) });
+    }
+    if (name === 'attention' && !fold) {
+      for (const [id, h] of holds) {
+        items.push({ key: `hold:${id}`, sig: JSON.stringify([h.until, accountName(id), selected, h.members.map((s) => [s.key, s.state, describe(s).what, s.title])]), make: () => limitCard(h.members, { id, until: h.until }) });
+      }
     }
     if (!items.length && !fold) {
       items.push({ key: 'empty', sig: `${name}:${filter}`, make: () => el('div', {
@@ -587,8 +718,9 @@ const QUEUE_ROWS = 2; // the queue never takes more rows than this
 const agentNodes = new Map();
 
 const bubbleFor = (s) => {
-  if (s.state === 'needs_input') return s.waiting?.kind === 'permission' ? t('Needs permission') : s.waiting?.kind === 'pr' ? prWhat(s.waiting.detail) : t('Has a question');
-  if (s.state === 'failed') return s.rate_limited ? t('Rate limited') : t('Hit an error');
+  if (s.state === 'needs_input' && s.waiting?.kind === 'rebase') return null; // low priority: no speech bubble
+  if (s.state === 'needs_input') return s.waiting?.kind === 'permission' ? t('Needs permission') : s.waiting?.kind === 'pr' ? prWhat(s.waiting.detail) : t('Asking you');
+  if (s.state === 'failed') return s.rate_limited ? t('Rate limited') : t('Stopped on an error');
   if (s.state === 'unknown') return t('Lost');
   return null;
 };
@@ -680,15 +812,15 @@ function renderOffice() {
   // Desks, keyed so that only changed ones are rebuilt.
   reconcile($('.desks', floor), desks.map(({ s, x: dx, y: dy }) => {
     const d = describe(s);
-    const flag = waitingAtDesk.has(s.key) ? ['wait', '!'] : s.state === 'review' ? ['done', compact ? '✓' : t('Done')]
-      : s.quiet ? ['quiet', compact ? '…' : t('Quiet for long')] : !compact && s.subagents > 0 ? ['', t('+{n} helpers', { n: s.subagents })] : null;
+    const flag = waitingAtDesk.has(s.key) ? ['wait', '!'] : s.state === 'review' ? ['done', compact ? '✓' : t('To review')]
+      : s.trust === 'unconfirmed' ? ['unsure', compact ? '?' : t('Not confirmed')] : !compact && s.subagents > 0 ? ['', t('+{n} helpers', { n: s.subagents })] : null;
     return {
       key: s.key,
       sig: JSON.stringify([dx, dy, compact, s.state, queued.has(s.key), flag, s.title, s.agent, s.repo, s.runtime, d.what]),
       make: () => {
         const node = el('button', {
             className: 'desk', type: 'button', style: `left:${dx}px;top:${dy}px`, title: t('{a}: {b}', { a: s.title || s.session_id, b: d.what }),
-            dataset: { state: s.state, away: String(queued.has(s.key)) }, onclick: () => select(s.key, true),
+            dataset: { state: s.state, tone: d.tone, away: String(queued.has(s.key)) }, onclick: () => select(s.key, true),
           },
           flag && el('span', { className: `flag ${flag[0]}`, textContent: flag[1] }));
         node.insertAdjacentHTML('beforeend', DESK);
@@ -822,6 +954,7 @@ function reviewPanel(s, diff, scope) {
     if (m) blocks.set(m[1], part);
   }
   const SCOPES = [
+    ['turn', t('Latest turn'), t('What changed in the working tree during its latest turn, from the moment the prompt was submitted. Other sessions in the same folder show up too.')],
     ['since', t('Since it started'), t('Everything that changed in the working tree since this session began, shell commands included. Other sessions in the same folder show up too.')],
     ['session', t('Its own edits'), t('Only files this session’s edit tools touched. Misses what it changed through shell commands.')],
     ['all', t('Whole workspace'), t('Everything uncommitted, whoever changed it.')],
@@ -832,26 +965,161 @@ function reviewPanel(s, diff, scope) {
     (s.runtime !== 'cloud' || s.hooked) && evidence(s),
     diff.scope === 'branch' && el('p', { className: 'note', textContent: t('Everything on its branch since it left {base}, read from the remote.', { base: diff.base || t('the default branch') }) }),
     el('div', { className: 'actions', style: 'margin-top:8px' },
-      diff.scope !== 'branch' && el('div', { className: 'seg' }, SCOPES.map(([id, label, tip]) => el('button', {
+      diff.scope !== 'branch' && el('div', { className: 'seg' }, SCOPES.filter(([id]) => id !== 'turn' || diff.turn_available || scope === 'turn').map(([id, label, tip]) => el('button', {
         textContent: label, title: tip, ariaPressed: String(diff.scope === id),
         onclick: () => { scopes.set(s.key, id); render(); },
       }))),
       scope === 'since' && diff.scope !== 'since' && el('span', { className: 'note', textContent: t('No snapshot from when it started, showing the whole workspace.') }),
+      scope === 'turn' && diff.scope !== 'turn' && el('span', { className: 'note', textContent: t('No snapshot from when its latest turn began, showing the whole workspace.') }),
       files.length > 0 && el('span', { className: 'note', textContent: t('{done} of {n} files reviewed', { done, n: files.length }) })),
+    pendingReview(s, files),
     !files.length && el('p', { className: 'note', textContent: t('No changes.') }),
     files.map((f) => el('details', { className: 'file', open: !f.viewed && files.length <= 12 },
       el('summary', {},
         el('input', { type: 'checkbox', checked: f.viewed, title: t('Mark as reviewed'), onclick: (e) => { e.stopPropagation(); mark(f, e.target.checked); } }),
         el('code', { textContent: f.path }),
         f.changed_since_viewed && el('span', { className: 'check bad', textContent: t('changed since you reviewed it') }),
-        s.reply && el('button', { className: 'mini', textContent: t('Comment'), title: t('Start a reply about this file'), onclick: (e) => {
+        el('button', { className: 'mini', textContent: t('Comment'), title: t('Comment on this file as a whole'), onclick: (e) => {
           e.preventDefault();
-          drafts.set(s.key, `${drafts.get(s.key) ? drafts.get(s.key) + '\n' : ''}${f.path}: `);
-          render();
-          setTimeout(() => $('#reply')?.focus(), 30);
+          openComposer({ key: s.key, path: f.path, side: null, line: null, quote: null });
         } })),
-      blocks.has(f.path) ? diffView(blocks.get(f.path)) : el('p', { className: 'note', textContent: t('(binary or too large to show)') }))),
+      fileComments(s, f.path),
+      blocks.has(f.path) ? commentableDiff(s, f.path, blocks.get(f.path)) : el('p', { className: 'note', textContent: t('(binary or too large to show)') }))),
     diff.truncated && el('p', { className: 'note', textContent: t('The diff was too long and is cut off.') }));
+}
+
+// --- inline review comments ------------------------------------------------
+// Comments are drafted against lines of the diff, collected as a pending
+// review, and sent as one reply. The pending review is this viewer's draft
+// (like unsent reply text), kept in localStorage so it survives re-renders
+// and reloads; once sent, the reply itself is in the session's event log.
+const reviews = new Map(); // key -> pending comments [{ id, path, side, line, quote, body, ts }]
+let commenting = null; // the comment being written: { key, path, side, line, quote, id?, body }
+let reviewEpoch = 0; // bumped on every change above, so the workbench repaints
+const pendingOf = (key) => reviews.get(key) || reviews.set(key, loadPending(prefs, key)).get(key);
+const reviewChanged = () => { reviewEpoch += 1; render(); };
+const setPending = (key, list) => { reviews.set(key, list); savePending(prefs, key, list); reviewChanged(); };
+const newId = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+function openComposer(c) {
+  commenting = { body: '', ...c };
+  reviewChanged();
+  setTimeout(() => $('#line-comment')?.focus(), 30);
+}
+const sameSpot = (c, key, path, side, line) => !!c && !c.id && c.key === key && c.path === path && c.line === line && (line == null || c.side === side);
+
+function composer(s) {
+  const c = commenting;
+  const close = () => { commenting = null; reviewChanged(); };
+  const save = () => {
+    const body = (c.body || '').trim();
+    const list = pendingOf(s.key).filter((x) => x.id !== c.id);
+    if (body) list.push({ id: c.id || newId(), path: c.path, side: c.side, line: c.line, quote: c.quote, body, ts: Date.now() });
+    commenting = null;
+    setPending(s.key, list);
+  };
+  return el('span', { className: 'lc editing' },
+    el('textarea', {
+      id: 'line-comment', rows: 3, value: c.body || '',
+      placeholder: c.line == null ? t('What should it change in this file?') : t('What should it change here?'),
+      oninput: (e) => { c.body = e.target.value; },
+      onkeydown: (e) => {
+        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save(); }
+        if (e.key === 'Escape') { e.preventDefault(); close(); }
+      },
+    }),
+    el('span', { className: 'actions' },
+      el('button', { className: 'primary mini', textContent: c.id ? t('Save comment') : t('Add to review'), onclick: save }),
+      el('button', { className: 'mini', textContent: t('Cancel'), onclick: close }),
+      el('span', { className: 'note', textContent: t('Ctrl/⌘ + Enter to add, Esc to cancel') })));
+}
+
+function commentNote(s, c, outdated) {
+  if (commenting?.id === c.id) return composer(s);
+  return el('span', { className: `lc${outdated ? ' outdated' : ''}` },
+    outdated && el('span', { className: 'note', textContent: t('Line {line} has changed since you commented on it:', { line: c.line }) }),
+    outdated && el('code', { textContent: c.quote }),
+    el('span', { className: 'lc-body', textContent: c.body }),
+    el('span', { className: 'actions' },
+      el('button', { className: 'mini', textContent: t('Edit'), onclick: () => openComposer({ ...c, key: s.key }) }),
+      el('button', { className: 'mini', textContent: t('Remove'), onclick: () => setPending(s.key, pendingOf(s.key).filter((x) => x.id !== c.id)) })));
+}
+
+function fileComments(s, path) {
+  const mine = pendingOf(s.key).filter((c) => c.path === path && c.line == null);
+  const adding = sameSpot(commenting, s.key, path, null, null);
+  if (!mine.length && !adding) return null;
+  return el('div', { className: 'file-comments' }, mine.map((c) => commentNote(s, c, false)), adding && composer(s));
+}
+
+// One file's diff with its line numbers; each number starts a comment on
+// that line, and pending comments sit under the line they are about.
+function commentableDiff(s, path, text) {
+  const lines = numberLines(text);
+  const at = new Map(); // 'side:line' -> comments
+  const lost = [];
+  for (const c of pendingOf(s.key)) {
+    if (c.path !== path || c.line == null) continue;
+    const where = reanchor(c, lines);
+    if (where.outdated) { lost.push(c); continue; }
+    const k = `${c.side}:${where.line}`;
+    at.set(k, [...(at.get(k) || []), c]);
+  }
+  const cls = { add: 'add', del: 'del', hunk: 'hunk', file: 'file' };
+  return el('pre', { className: 'diff numbered' }, lines.flatMap((l) => {
+    const a = anchorOf(l);
+    if (!a) return [el('span', { className: cls[l.kind] || '', textContent: l.text || ' ' })];
+    const row = el('span', { className: cls[l.kind] || '' },
+      el('button', {
+        className: 'ln', textContent: String(a.line), title: t('Comment on this line'),
+        ariaLabel: a.side === 'old' ? t('Comment on removed line {n}', { n: a.line }) : t('Comment on line {n}', { n: a.line }),
+        onclick: () => openComposer({ key: s.key, path, side: a.side, line: a.line, quote: quoteOf(l) }),
+      }),
+      l.text || ' ');
+    const notes = (at.get(`${a.side}:${a.line}`) || []).map((c) => commentNote(s, c, false));
+    return [row, ...notes, ...(sameSpot(commenting, s.key, path, a.side, a.line) ? [composer(s)] : [])];
+  }), lost.map((c) => commentNote(s, c, true)));
+}
+
+const spot = (c) => (c.line == null ? c.path : c.side === 'old' ? t('{path}, removed line {line}', { path: c.path, line: c.line }) : `${c.path}:${c.line}`);
+
+// The pending review: every comment not yet sent, including ones on files
+// this view of the diff does not show, and the one button that sends them.
+function pendingReview(s, files) {
+  const list = pendingOf(s.key);
+  if (!list.length) return null;
+  const shown = new Set(files.map((f) => f.path));
+  const sorted = [...list].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : (a.line ?? -1) - (b.line ?? -1)));
+  return el('div', { className: 'pending' },
+    el('div', { className: 'actions' },
+      el('b', { textContent: t('Pending review: {n} comment(s)', { n: list.length }) }),
+      el('button', { className: 'primary', textContent: t('Send review'), disabled: !s.reply, onclick: () => sendReview(s) }),
+      el('button', { textContent: t('Discard all'), onclick: () => { if (confirm(t('Discard all {n} pending comments?', { n: list.length }))) { commenting = null; setPending(s.key, []); } } })),
+    el('p', { className: s.reply ? 'note' : 'warn', textContent: s.reply
+      ? t('Sent as one reply that names each file and line. Anything in the reply box below goes with it.')
+      : t('It cannot take a reply right now (see Reply below). Your comments stay here until it can.') }),
+    el('ul', {}, sorted.map((c) => el('li', {},
+      el('code', { textContent: spot(c) }),
+      el('span', { textContent: ` ${c.body.length > 120 ? `${c.body.slice(0, 119)}…` : c.body}` }),
+      !shown.has(c.path) && el('span', { className: 'note', textContent: t(' (not in this view of the diff)') }),
+      el('button', { className: 'mini', textContent: '✕', title: t('Remove'), ariaLabel: t('Remove'), onclick: () => setPending(s.key, pendingOf(s.key).filter((x) => x.id !== c.id)) })))));
+}
+
+async function sendReview(s) {
+  const text = formatReview(pendingOf(s.key), { note: drafts.get(s.key) || '', t });
+  if (!text) return;
+  try {
+    const out = await call(`/api/sessions/${encodeURIComponent(s.key)}/message`, { text, command_id: newId() });
+    // Cleared only once it has gone: a failed send keeps every comment.
+    commenting = null;
+    drafts.delete(s.key);
+    setPending(s.key, []);
+    // Handed to Codex, but nothing runs it until the session is opened
+    // again: stay here and say so instead of moving on as if it were read.
+    if (out?.via === 'queue-held') say(s.key, t('Your review is queued in Codex, but no Codex process has this session open: it is read when the session is next opened (codex resume).'));
+    else advance(s.key);
+  } catch (err) {
+    say(s.key, err.message);
+  }
 }
 
 function diffView(diff) {
@@ -864,22 +1132,18 @@ function diffView(diff) {
 
 function replyBox(s) {
   if (!s.reply) {
-    if (s.reply_blocked) return el('p', { className: 'note', textContent: t('Its terminal is stopped on the request above: anything typed there now would be taken as the answer to it. Handle the request first, then reply.') });
-    if (s.runtime === 'cloud' || !s.local) return el('p', { className: 'note', textContent: t('This session is not on this machine; reply from its own interface.') });
-    return el('div', {},
-      el('p', { className: 'note', textContent: t('It runs in a terminal the board cannot type into (not tmux). Sessions started inside tmux can be replied to from here.') }),
-      el('div', { className: 'actions' },
-        el('button', { textContent: t('Copy attach command'), title: resumeCommand(s), onclick: (e) => copy(resumeCommand(s), e.currentTarget) })),
-    );
+    if (s.reply_blocked) return el('p', { className: 'note reply-part', textContent: t('Its terminal is stopped on the request above: anything typed there now would be taken as the answer to it. Handle the request first, then reply.') });
+    if (s.runtime === 'cloud' || !s.local) return el('p', { className: 'note reply-part', textContent: t('This session is not on this machine; reply from its own interface.') });
+    return el('p', { className: 'note reply-part', textContent: t('It runs in a terminal the board cannot type into (not tmux). Sessions started inside tmux can be replied to from here.') });
   }
   const area = el('textarea', {
     id: 'reply', placeholder: t('Tell it what to do next…'), value: drafts.get(s.key) || '',
     oninput: (e) => drafts.set(s.key, e.target.value),
     onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(s); } },
   });
-  return el('div', { className: 'reply' }, area,
+  return el('div', { className: 'reply reply-part' }, area,
     el('div', { className: 'actions' },
-      el('button', { className: 'primary', textContent: t('Send'), onclick: () => send(s) }),
+      el('button', { className: 'primary', textContent: pendingOf(s.key).length ? t('Send with {n} review comment(s)', { n: pendingOf(s.key).length }) : t('Send'), onclick: () => send(s) }),
       el('span', { className: 'note', textContent: (s.reply === 'tmux' ? t('Goes straight into its tmux window.')
         : s.reply === 'hook' ? t('It is mid-turn: this is handed to it when the turn ends, and it carries on from there.')
         : s.reply === 'cloud' ? t('Sent to the cloud session through the Claude Code CLI on this machine.')
@@ -941,7 +1205,81 @@ function compareGrid(group) {
       evidence(m),
       el('div', { className: 'facts', textContent: [m.files_count ? t('{n} files changed', { n: m.files_count }) : t('no files edited'), m.usage?.cost_usd != null ? `$${m.usage.cost_usd.toFixed(2)}` : null, m.pr && prLine(m.pr)].filter(Boolean).join(' · ') }),
       el('div', { className: 'prose', textContent: m.last_message || '' }),
-      el('button', { className: 'mini', textContent: t('Open'), onclick: () => select(m.key, true) })))));
+      el('button', { className: 'mini', textContent: t('Open'), onclick: () => select(m.key, true) })))),
+    sideBySide(group[0].task.id, done.slice(0, 4)));
+}
+
+// The versions' changes file by file, next to each other. Each session's diff
+// since it started is fetched only when this is opened, and long files are cut
+// short here (the session's own review shows them whole).
+const sbs = new Map(); // task id -> { open, sig, diffs: [diff | null] }
+let compareTick = 0; // bumped when diffs arrive, to repaint the workbench
+const SBS_FILES = 40;
+const SBS_LINES = 160;
+function fileBlocks(text) {
+  const blocks = new Map();
+  for (const part of (text || '').split(/^(?=diff --git )/m)) {
+    const m = /^diff --git a\/.* b\/(.*)$/m.exec(part);
+    if (m) blocks.set(m[1], part);
+  }
+  return blocks;
+}
+function sideBySide(taskId, done) {
+  const st = sbs.get(taskId) || sbs.set(taskId, { open: false }).get(taskId);
+  const sig = done.map((m) => `${m.key}:${m.last_event_ts}`).join('|');
+  // Attempts in one folder cannot be told apart by "since it started": use their own edits.
+  const scope = done.every((m) => m.cwd && m.cwd === done[0].cwd && m.host === done[0].host) ? 'session' : 'since';
+  const load = () => {
+    if (st.sig === sig) return;
+    st.sig = sig;
+    st.diffs = null;
+    Promise.all(done.map((m) => call(`/api/sessions/${encodeURIComponent(m.key)}/diff?scope=${scope}`).catch(() => null))).then((diffs) => {
+      if (st.sig !== sig) return;
+      st.diffs = diffs;
+      compareTick += 1;
+      render();
+    });
+  };
+  if (st.open) load();
+  const body = () => {
+    if (!st.diffs) return el('p', { className: 'note', textContent: t('Loading the changes…') });
+    const per = done.map((m, i) => {
+      const d = st.diffs[i];
+      return { m, d, ok: !!d?.available, paths: new Set((d?.files || []).map((f) => f.path)), blocks: fileBlocks(d?.diff) };
+    });
+    const counts = new Map();
+    for (const p of per) for (const f of p.paths) counts.set(f, (counts.get(f) || 0) + 1);
+    // Files every version touched first, then the ones only some did.
+    const files = [...counts.keys()].sort((a, b) => counts.get(b) - counts.get(a) || a.localeCompare(b));
+    if (!files.length) return el('p', { className: 'note', textContent: t('None of the versions has changes to show.') });
+    const cell = (p, f) => {
+      if (!p.ok) return el('p', { className: 'note', textContent: t('Its changes are not available here.') });
+      if (!p.paths.has(f)) return el('p', { className: 'note untouched', textContent: t('Not touched') });
+      const block = p.blocks.get(f);
+      if (!block) return el('p', { className: 'note', textContent: t('(binary or too large to show)') });
+      const lines = block.split('\n');
+      return el('div', {}, diffView(lines.slice(0, SBS_LINES).join('\n')),
+        lines.length > SBS_LINES && el('p', { className: 'note', textContent: t('{n} more lines: open the session to see the whole file.', { n: lines.length - SBS_LINES }) }));
+    };
+    return el('div', {},
+      el('div', { className: 'sbs-head', style: `--n:${per.length}` }, per.map((p) => el('div', {},
+        el('span', { className: `badge ${p.m.agent}`, textContent: agentName(p.m) }), roleTag(p.m),
+        el('span', { className: 'facts', textContent: p.ok ? t('{n} files changed', { n: p.paths.size }) : t('changes not available') }),
+        p.d?.truncated && el('span', { className: 'note', textContent: t('cut off: too long') }),
+        p.m.state === 'review' && el('button', { className: 'mini', textContent: t('Adopt this one'), title: t('Accept this session and archive the task’s other stopped sessions; ones still working are left alone'), onclick: () => ackTask(p.m, p.m.key) })))),
+      files.slice(0, SBS_FILES).map((f) => {
+        const only = per.filter((p) => p.paths.has(f));
+        return el('details', { className: 'sbs-file', open: files.length <= 6 },
+          el('summary', {}, el('code', { textContent: f }),
+            only.length < per.length && el('span', { className: 'chip-s only', textContent: t('only in {who}', { who: only.map((p) => agentName(p.m)).join(', ') }) })),
+          el('div', { className: 'sbs-row', style: `--n:${per.length}` }, per.map((p) => el('div', { className: 'sbs-cell' },
+            el('div', { className: 'sbs-label' }, el('span', { className: `badge ${p.m.agent}`, textContent: agentName(p.m) })), cell(p, f)))));
+      }),
+      files.length > SBS_FILES && el('p', { className: 'note', textContent: t('{n} more files not shown: open each session to see them.', { n: files.length - SBS_FILES }) }));
+  };
+  return el('details', { className: 'sidebyside', open: st.open, ontoggle: (e) => { st.open = e.target.open; if (st.open) load(); } },
+    el('summary', { textContent: t('Side by side, file by file') }),
+    st.open && body());
 }
 
 // Put a session into another session's task by hand, when the guess missed.
@@ -960,11 +1298,13 @@ function taskStrip(s) {
   const reviewable = group.filter((m) => ['review', 'failed', 'unknown'].includes(m.state));
   return el('div', { className: 'taskstrip' },
     el('div', { className: 'note', textContent: t('{n} sessions of one task, grouped because {why}. Click a row to switch between them, then accept by task.', {
-      n: group.length, why: (s.task.why || []).map((w) => ({ prompt: t('they were given the same instruction'), branch: t('one picked up the same branch after another'), manual: t('you joined them'), parent: t('one session started the others') }[w])).filter(Boolean).join(t(' and ')) || t('they look like the same work') }) }),
+      n: group.length, why: (s.task.why || []).map((w) => ({ prompt: t('they were given the same instruction'), branch: t('one picked up the same branch after another'), review: t('one wrote the change and another only reviewed it, on the same branch or pull request'), manual: t('you joined them'), parent: t('one session started the others') }[w])).filter(Boolean).join(t(' and ')) || t('they look like the same work') }) }),
+    s.task.role && el('div', { className: 'note', textContent: t('This one is the {role}: {why}. If that is wrong, split it off.', { role: ROLE[s.task.role.role], why: roleWhy(s.task.role) }) }),
     el('div', { className: 'members' }, group.map((m) => {
       const d = describe(m);
       return el('button', { className: 'member wide', type: 'button', dataset: { tone: d.tone }, ariaCurrent: String(m.key === s.key), onclick: () => select(m.key, true) },
         el('span', { className: `badge ${m.agent}`, textContent: agentName(m) }),
+        roleTag(m),
         el('span', { className: 'what', textContent: d.what }),
         el('span', { className: 'facts', textContent: [m.branch, m.files_count ? t('{n} files changed', { n: m.files_count }) : null, m.pr && prLine(m.pr), m.usage?.cost_usd != null ? `$${m.usage.cost_usd.toFixed(2)}` : null].filter(Boolean).join(' · ') }));
     })),
@@ -1000,11 +1340,21 @@ function nowBlock(s, d) {
       s.pr && el('button', { textContent: t('Open PR'), onclick: () => window.open(s.pr.url, '_blank', 'noreferrer') }),
       el('button', { textContent: t('Got it (E)'), title: t('Leave it for now; the same problem will not remind you again'), onclick: () => ack(s) }),
     ].filter(Boolean));
+  } else if (s.state === 'needs_input' && s.waiting.kind === 'rebase') {
+    actions.append(...[
+      s.reply && el('button', {
+        className: 'primary', textContent: t('Ask it to rebase'), title: rebaseText(s),
+        onclick: () => { drafts.set(s.key, rebaseText(s)); send(s); },
+      }),
+      el('button', { textContent: t('Got it (E)'), title: t('Leave it for now; it will not remind you again unless it becomes clean and then conflicts again'), onclick: () => ack(s) }),
+    ].filter(Boolean));
   } else if (form) {
     actions.append(
       el('button', { className: 'primary', textContent: t('Answer'), onclick: () => answer(s) }),
       el('button', { textContent: t('Hand back to terminal'), title: t('Do not answer here; let it ask in its own terminal'), onclick: () => decide(s, 'terminal') }),
     );
+  } else if (s.state === 'needs_input' && s.waiting.capability === 'restarted') {
+    actions.append(el('span', { className: 'note', textContent: t('It was waiting before the hub restarted, so the board can no longer answer it: answer it in its own terminal (if it is still waiting there).') }));
   } else if (asking) {
     actions.append(el('span', { className: 'note', textContent: t('This question can only be answered in its own terminal right now.') }));
   } else if (s.state === 'needs_input' && s.waiting.kind === 'permission') {
@@ -1037,7 +1387,7 @@ function nowBlock(s, d) {
     actions.append(el('button', { textContent: t('Archive'), onclick: () => archive(s) }));
   }
   // Not now: out of the queue until later, back early if it needs you.
-  const deferrable = !s.snoozed && (s.state === 'review' || s.state === 'failed' || s.state === 'unknown' || s.waiting?.kind === 'pr');
+  const deferrable = !s.snoozed && (s.state === 'review' || s.state === 'failed' || s.state === 'unknown' || s.waiting?.kind === 'pr' || s.waiting?.kind === 'rebase');
   if (deferrable) {
     actions.append(
       el('button', { textContent: t('In 1 hour'), onclick: () => snooze(s, { minutes: 60 }, t('1 hour from now')) }),
@@ -1052,8 +1402,24 @@ function nowBlock(s, d) {
       onclick: () => call(`/api/sessions/${encodeURIComponent(s.key)}/stop`, {}).catch((e) => say(s.key, e.message)),
     }));
   }
+  // Muting is about interruptions only: it stays in the queue, keeps its dot, just never pushes or beeps.
+  const muteCall = (path, body) => () => call(path, body).catch((e) => say(s.key, e.message));
+  if (s.muted_by === 'project') {
+    actions.append(el('button', { textContent: t('Unmute project {project}', { project: s.project }), onclick: muteCall('/api/mutes', { project: s.project, muted: false }) }));
+  } else {
+    actions.append(el('button', {
+      textContent: s.muted ? t('Unmute') : t('Mute'), title: t('No push or sound for this session; it still shows in the queue'),
+      onclick: muteCall(`/api/sessions/${encodeURIComponent(s.key)}/${s.muted ? 'unmute' : 'mute'}`, {}),
+    }));
+    if (s.project && !s.muted) actions.append(el('button', {
+      textContent: t('Mute project'), title: t('No push or sound for any session in {project}, including new ones', { project: s.project }),
+      onclick: muteCall('/api/mutes', { project: s.project, muted: true }),
+    }));
+  }
+  if (MODES[s.permission_mode]?.[1] === 'risky') kids.push(el('div', { className: 'warn', textContent: t('It runs in “{mode}” mode: it can run commands without asking, so nothing reaches this board to approve.', { mode: s.permission_mode }) }));
+  if (s.helpers_pending) kids.push(el('div', { className: 'note', textContent: t('Its turn ended, but {n} subagents are still running: it counts as done when they finish.', { n: s.subagents }) }));
   if (s.snoozed) actions.append(el('button', { className: 'primary', textContent: t('Handle now'), onclick: () => call(`/api/sessions/${encodeURIComponent(s.key)}/unsnooze`, {}).catch((e) => say(s.key, e.message)) }));
-  if (s.quiet) kids.push(el('div', { className: 'warn', textContent: t('No activity for {age}: the process is still there; it may be on a long task or stuck.', { age: age(s.last_event_ts) }) }));
+  if (s.trust === 'unconfirmed') kids.push(el('div', { className: 'note unsure', textContent: t('The board cannot see what it is doing right now. If it is waiting for you, the prompt is in its own terminal: look there. This clears by itself with its next hook.') }));
   if (s.requests.length > 1) kids.push(el('div', { className: 'note', textContent: t('{n} more requests are queued behind this one.', { n: s.requests.length - 1 }) }));
   if (actions.childNodes.length) kids.push(actions);
   return el('div', { className: 'now', dataset: { tone: d.tone } }, kids);
@@ -1066,7 +1432,8 @@ function renderBench() {
     bench.replaceChildren(el('div', { className: 'blank' },
       el('b', { textContent: snap.sessions.length ? t('Nobody is waiting for you') : t('No sessions yet') }),
       snap.sessions.length ? t('Pick a session on the left to look at it, or go do something else: it shows up here by itself when someone needs you.')
-        : t('Start any Claude Code or Codex session and it will show up here by itself.')));
+        : t('Start any Claude Code or Codex session and it will show up here by itself.'),
+      !snap.sessions.length && firstRunChecklist()));
     return;
   }
   const row = s;
@@ -1103,24 +1470,26 @@ function renderBench() {
     taskStrip(s),
     nowBlock(s, d),
 
-    s.last_prompt && el('h3', { textContent: t('What you said last') }),
-    s.last_prompt && el('div', { className: 'prose', textContent: s.last_prompt }),
-    s.last_message && s.state !== 'review' && s.last_message !== d.detail && el('h3', { textContent: t('What it said last') }),
-    s.last_message && s.state !== 'review' && s.last_message !== d.detail && el('div', { className: 'prose', textContent: s.last_message }),
+    s.last_prompt && el('h3', { className: 'said', textContent: t('What you said last') }),
+    s.last_prompt && el('div', { className: 'prose said', textContent: s.last_prompt }),
+    s.last_message && s.state !== 'review' && s.last_message !== d.detail && el('h3', { className: 'said', textContent: t('What it said last') }),
+    s.last_message && s.state !== 'review' && s.last_message !== d.detail && el('div', { className: 'prose said', textContent: s.last_message }),
 
     branchBlock(s, detail),
     briefBlock(s, detail.brief),
     conflictBlock(s, detail.conflicts),
     reviewPanel(s, diff, scope),
 
-    el('h3', { textContent: t('Reply') }),
-    s.outgoing && el('div', { className: s.undelivered ? 'warn' : 'note' },
+    el('h3', { className: 'reply-part', textContent: t('Reply') }),
+    s.outgoing && el('div', { className: `${s.undelivered ? 'warn' : 'note'} reply-part` },
       s.outgoing.via === 'hook' ? t('Waiting for its turn to end, then it gets:')
+      : s.outgoing.via === 'queue-held' ? t('Codex is holding this: no Codex process has the session open, so it runs when the session is next opened (codex resume):')
       : s.undelivered
         ? t('The message you sent has not been received yet ({why}):', { why: s.outgoing.via === 'tmux' ? t('its terminal may be stopped on another prompt, take a look') : t('the background process may not have started') })
         : t('Sent, waiting for it to receive:'),
       el('span', { className: 'prose', textContent: ` ${s.outgoing.text}` })),
     replyBox(s),
+    takeoverBlock(s),
 
     s.auto_allow.length > 0 && el('h3', { textContent: t('Tools auto-allowed in this session') }),
     s.auto_allow.length > 0 && el('div', {}, s.auto_allow.map((tool) =>
@@ -1137,6 +1506,7 @@ function renderBench() {
           el('span', { textContent: [e.type, x.tool, x.kind, x.decision, x.by, x.source, x.reason, x.error, e.late && t('(late, not used)')].filter(Boolean).join(' · ') }));
       }))),
   ].filter(Boolean));
+  if (narrow.matches && cardOpen) phoneCard(bench, s);
 
   if (typing) {
     const field = document.getElementById(typing.id);
@@ -1149,7 +1519,9 @@ function renderBench() {
 // The default cut of the diff: everything since the session began, unless it
 // shares its directory with another live session, where that would mix them.
 const sharesDir = (s) => snap.sessions.some((o) => o.key !== s.key && o.cwd === s.cwd && o.host === s.host && o.state !== 'ended');
-const scopeOf = (s) => scopes.get(s.key) || (sharesDir(s) && s.files_count ? 'session' : 'since');
+// A session waiting for review opens on what its latest turn changed, when
+// there is a snapshot from the start of that turn.
+const scopeOf = (s) => scopes.get(s.key) || (sharesDir(s) && s.files_count ? 'session' : s.state === 'review' && s.turn_diff ? 'turn' : 'since');
 const openedAt = new Map(); // key -> the seen mark when the session was opened, for "since you last looked"
 
 async function loadExtra(s) {
@@ -1189,22 +1561,134 @@ function select(key, byHuman) {
   if (byHuman) {
     pinned = true;
     if ($('#app').dataset.view === 'board') setView('inbox'); // the board has no workbench
+    openCard();
   }
+  if (cardOpen) scrollTo(0, 0);
   render();
   $(`.card[data-key="${CSS.escape(key)}"]`)?.scrollIntoView({ block: 'nearest' });
+}
+
+// ------------------------------------------------------------------ phone --
+// On a narrow screen the board is an inbox: the list, or one card at a time
+// with its decision on top (allow or deny, the question's options, a short
+// reply, acknowledge). Its changes, review and history fold away below. The
+// phone's own Back gesture returns from a card to the list.
+const narrow = matchMedia('(max-width: 640px)');
+let cardOpen = false;
+const moreOpen = new Set(); // keys whose folded part is open
+function openCard() {
+  if (!narrow.matches) return;
+  if (!cardOpen) history.pushState({ sbCard: true }, '');
+  cardOpen = true;
+  paint.bench = null;
+  render();
+}
+function closeCard() {
+  if (history.state?.sbCard) return history.back(); // popstate does the rest
+  cardOpen = false;
+  paint.bench = null;
+  render();
+}
+addEventListener('popstate', () => { if (cardOpen) { cardOpen = false; paint.bench = null; render(); } });
+narrow.addEventListener('change', () => { paint.bench = null; render(); });
+const nextWaiting = (key) => {
+  const q = snap.queue;
+  return q.length ? q[(q.indexOf(key) + 1) % q.length] : null;
+};
+function phoneCard(bench, s) {
+  const kids = [...bench.children];
+  const now = kids.findIndex((n) => n.classList.contains('now'));
+  const after = kids.slice(now + 1);
+  const is = (cls) => (n) => n.classList.contains(cls);
+  const rest = [...kids.filter((n) => is('taskstrip')(n) || is('taskjoin')(n)), ...after.filter((n) => !is('reply-part')(n) && !is('said')(n))];
+  const next = nextWaiting(s.key);
+  bench.prepend(el('div', { className: 'phonebar' },
+    el('button', { className: 'back', textContent: t('‹ Inbox'), onclick: closeCard }),
+    next && next !== s.key && el('button', { textContent: t('Next waiting ›'), onclick: () => select(next, true) })));
+  bench.append(...after.filter(is('reply-part')), ...after.filter(is('said')));
+  if (rest.length) {
+    bench.append(el('details', {
+      className: 'phone-more', open: moreOpen.has(s.key),
+      ontoggle: (e) => (e.currentTarget.open ? moreOpen.add(s.key) : moreOpen.delete(s.key)),
+    }, el('summary', { textContent: t('Changes, review, history') }), ...rest));
+  }
+}
+
+// Continue a session in its agent's own CLI: the exact command to paste and,
+// when the hub can, a new tmux window opened in the session's folder. The hub
+// builds both from what it recorded; nothing typed here reaches a shell.
+function takeoverBlock(s) {
+  const tk = s.takeover;
+  if (!tk) return null;
+  const open = async (button) => {
+    if (tk.running && !confirm(t('It still looks active in another terminal. Resuming starts a second copy of the same conversation. Open it anyway?'))) return;
+    button.disabled = true;
+    try {
+      const r = await call(`/api/sessions/${encodeURIComponent(s.key)}/terminal`, { anyway: tk.running });
+      toast(t('Opened in tmux window {w}. To see it: {attach}', { w: r.window || '?', attach: r.attach }));
+    } catch (err) {
+      say(s.key, err.message);
+    } finally {
+      button.disabled = false;
+    }
+  };
+  return el('div', { className: 'takeover' },
+    el('h3', { textContent: t('Resume in terminal') }),
+    el('code', { className: 'cmd', textContent: tk.command }),
+    el('div', { className: 'actions' },
+      el('button', { textContent: t('Copy command'), onclick: (e) => copy(tk.command, e.currentTarget) }),
+      tk.tmux && el('button', { textContent: t('Open in a new tmux window'), title: t('Runs this command in a new tmux window, in the session’s folder'), onclick: (e) => open(e.currentTarget) }),
+      el('span', { className: 'note', textContent: !s.local ? t('Run it on {host}.', { host: s.host || '?' })
+        : tk.running ? t('It still looks active in another terminal: resuming starts a second copy.') : '' })));
 }
 
 // Usage-limit windows, when the status line bridge reports them.
 const resetAt = (ms) => new Date(ms - skew).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' });
 function quotaLine() {
-  const q = snap.quota;
-  if (!q) return '';
-  const part = (name, w) => w && el('span', { className: w.used >= 90 ? 'q hot' : w.used >= 70 ? 'q warm' : 'q' },
+  // Per account and vendor; an account is named only when its vendor has more than one.
+  const list = (snap.accounts || []).filter((a) => a.windows.length);
+  if (!list.length) return '';
+  const named = new Set(list.filter((a) => multiAccount.has(a.agent) || list.some((b) => b !== a && b.agent === a.agent)).map((a) => a.id));
+  const nameOf = (a, w) => (a.agent === 'codex'
+    ? (w.minutes >= 10_080 ? t('Codex week') : t('Codex {h}h', { h: Math.round((w.minutes || 300) / 60) }))
+    : w.kind === 'seven_day' ? t('week') : t('5-hour window'));
+  const part = (name, w) => el('span', { className: w.used >= 90 ? 'q hot' : w.used >= 70 ? 'q warm' : 'q' },
     t(' · {name} {used}% used', { name, used: w.used }), w.resets_at ? t(', resets {at}', { at: resetAt(w.resets_at) }) : '');
-  return el('span', { className: 'quota', title: t('Your plan’s usage windows, as Claude Code reports them to its status line.') },
-    part(t('5-hour window'), q.five_hour), part(t('week'), q.seven_day),
-    q.codex && part(t('Codex {h}h', { h: Math.round((q.codex.primary?.minutes || 300) / 60) }), q.codex.primary),
-    q.codex?.secondary && part(t('Codex week'), q.codex.secondary));
+  return el('span', { className: 'quota', title: t('Your plan’s usage windows, per account, as Claude Code reports them to its status line and Codex’s local server reads them.') },
+    ...list.flatMap((a) => [
+      named.has(a.id) && el('span', { className: 'acct', textContent: t(' · {who}:', { who: `${agentName(a)} ${accountName(a.id)}` }) }),
+      ...a.windows.map((w) => part(nameOf(a, w), w)),
+    ]));
+}
+
+// Said out loud when the check for crashed sessions sees less than everything.
+// Working sessions whose hooks went silent: counted apart, never as "waiting".
+function unsure() {
+  const n = snap.sessions.filter((x) => x.trust === 'unconfirmed' && !x.snoozed).length;
+  return n ? el('span', { className: 'unsure-count', title: TONES[1][2], textContent: t(' ({n} not confirmed)', { n }) }) : '';
+}
+
+// Agent CLI versions other than the ones the board was verified with: said
+// once, quietly, in the header. It does not block anything.
+function cliNotice() {
+  const off = Object.values(snap.cli_versions || {}).filter((v) => v?.ok === false);
+  const node = $('#cli-notice');
+  node.hidden = !off.length;
+  node.textContent = off.length ? t('Unverified version: {list}', { list: off.map((v) => `${v.name} ${v.installed}`).join(t(', ')) }) : '';
+  node.title = off.map((v) => (v.verified.length
+    ? t('{name} {installed} is not a version the board was verified with ({verified}). It will most likely work; if a state looks wrong, this may be why.', { name: v.name, installed: v.installed, verified: v.verified.join(', ') })
+    : t('The board has not yet been verified with any {name} version. It is implemented from the official docs.', { name: v.name }))).join('\n');
+}
+
+function livenessNote() {
+  const mode = snap.liveness?.mode;
+  if (mode === 'process') return el('span', { className: 'liveness',
+    title: t('This machine does not report which folder each agent process runs in (on Windows it never does). A session is marked Lost only when no process of its agent is left at all, so one that crashed while others of the same agent run on stays shown as it was.'),
+    textContent: t(' · Lost-session check: process only') });
+  if (mode === 'off') return el('span', { className: 'liveness off',
+    title: t('The hub could not list the processes on this machine, so it cannot tell when an agent has crashed: a session that died stays shown as it was. Run session-board doctor to see why.'),
+    textContent: t(' · Lost-session check: off') });
+  return '';
 }
 
 let frame = 0;
@@ -1220,6 +1704,7 @@ function paint() {
     wanted = null;
     history.replaceState(null, '', location.pathname + location.search);
     if ($('#app').dataset.view === 'board') setView('inbox');
+    openCard(); // on a phone, straight to that card
   }
   // Follow the queue until the human picks something; never yank a session
   // they chose out from under them.
@@ -1228,28 +1713,36 @@ function paint() {
     selected = snap.queue[0] || (current ? selected : snap.sessions[0]?.key) || null;
     if (!current) pinned = false;
   }
+  $('#app').dataset.phone = !narrow.matches ? '' : cardOpen && byKey(selected) ? 'card' : 'list';
   const groups = grouped();
-  const office = $('#app').dataset.view === 'office';
+  const office = $('#app').dataset.view === 'office' && !narrow.matches;
   if (office) renderOffice(); else renderLists(groups);
   const s = byKey(selected);
   // The workbench is rebuilt only when what it shows has changed.
   const more = extra.get(selected) || {};
-  const benchSig = JSON.stringify([s, reviewTick, more.diff?.files, more.full?.brief, more.full?.conflicts, more.full?.commits?.length, s && siblings(s).map((m) => [m.key, m.state, m.since, m.files_count, m.pr]), more.sig, !!more.diff, !!more.events, !!more.full, notice, scopes.get(selected), snap.sessions.length > 0]);
+  const benchSig = JSON.stringify([s, reviewTick, compareTick, more.diff?.files, more.full?.brief, more.full?.conflicts, more.full?.commits?.length, s && siblings(s).map((m) => [m.key, m.state, m.since, m.files_count, m.pr, m.task?.role]), more.sig, !!more.diff, !!more.events, !!more.full, notice, scopes.get(selected), snap.sessions.length > 0, reviewEpoch]);
   if (benchSig !== paint.bench) { paint.bench = benchSig; renderBench(); }
   if (s) loadExtra(s);
   noteReading();
 
   const count = { attention: 0, review: 0, working: 0 };
-  for (const x of snap.sessions) if (column(x) in count) count[column(x)] += 1;
+  let onHold = 0;
+  for (const x of snap.sessions) if (heldUntil(x)) onHold += 1; else if (column(x) in count) count[column(x)] += 1;
   $('#summary').replaceChildren(
     count.attention ? el('b', { textContent: t('{n} waiting for you', { n: count.attention }) }) : t('Nothing is waiting for you'),
     t(', {r} to review, {w} working', { r: count.review, w: count.working }),
+    onHold ? t(', {n} on hold until a usage limit resets', { n: onHold }) : '',
+    unsure(),
     filter ? t(' (filtered: showing {v} / {t})', { v: visible().length, t: snap.sessions.length }) : '',
     quotaLine(),
+    livenessNote(),
     snap.burn ? el('span', { className: 'burn', title: t('What the agents report having spent, added up. It is what was used, not what is left: the board does not know your limits.'),
       textContent: t(' · ${usd} in the last {h}h across {n} session(s)', { usd: snap.burn.usd.toFixed(2), h: snap.burn.hours, n: snap.burn.sessions }) }) : '',
   );
   $('#rules').textContent = t('Auto rules {n}', { n: snap.rules || 0 });
+  cliNotice();
+  $('#learn').textContent = snap.suggestions ? t('Learned {n}', { n: snap.suggestions }) : t('Learned');
+  $('#learn').classList.toggle('fresh', !!snap.suggestions);
   document.title = `${count.attention ? `(${count.attention}) ` : ''}Session Board`;
 }
 
@@ -1263,12 +1756,30 @@ function alertNew(sessions) {
     if (before === undefined || before === sig) continue;
     // Only interrupt for things that block the agent. Finished work is
     // batchable: it shows up in the count, not as a popup.
-    if (column(s) !== 'attention') continue;
+    if (column(s) !== 'attention' || heldUntil(s) || s.muted) continue; // held ones are announced once per account; muted ones stay quiet
     const d = describe(s);
     if (prefs.get('sound') === '1') beep();
     if (prefs.get('notify') === '1' && document.hidden && Notification.permission === 'granted') {
       const n = new Notification(`${s.title || s.session_id}`, { body: `${d.what}${d.detail ? '\n' + d.detail : ''}`, tag: s.key });
       n.onclick = () => { window.focus(); select(s.key, true); };
+    }
+  }
+}
+
+// One alert when an account's usage window runs out, instead of one per session.
+const holdSeen = new Map(); // account id -> exhausted_until last seen
+function alertHolds(first) {
+  for (const a of snap.accounts || []) {
+    const until = a.exhausted_until || 0;
+    const before = holdSeen.get(a.id);
+    holdSeen.set(a.id, until);
+    if (first || !until || before === until) continue;
+    const n = snap.sessions.filter((s) => s.account === a.id && heldUntil(s)).length;
+    if (!n) continue;
+    if (prefs.get('sound') === '1') beep();
+    if (prefs.get('notify') === '1' && document.hidden && Notification.permission === 'granted') {
+      new Notification(t('{who}: usage limit reached', { who: `${agentName(a)} ${accountName(a.id)}` }),
+        { body: t('Usage limit reached: {n} session(s) on hold until {at}', { n, at: resetAt(until) }), tag: `hold:${a.id}` });
     }
   }
 }
@@ -1313,9 +1824,11 @@ function connect() {
       for (const s of msg.changed) all.set(s.key, s);
       for (const key of msg.removed) all.delete(key);
     }
-    snap = { now: msg.now, sessions: [...all.values()], queue: msg.queue, rules: msg.rules, burn: msg.burn, quota: msg.quota };
+    snap = { now: msg.now, sessions: [...all.values()], queue: msg.queue, rules: msg.rules, burn: msg.burn, quota: msg.quota, accounts: msg.accounts || [], liveness: msg.liveness, cli_versions: msg.cli_versions, suggestions: msg.suggestions };
     skew = snap.now - Date.now();
+    noteAccounts();
     alertNew(msg.sessions ? snap.sessions : msg.changed);
+    alertHolds(!!msg.sessions);
     render();
   };
 }
@@ -1324,21 +1837,12 @@ $('#view-inbox').onclick = () => setView('inbox');
 $('#view-board').onclick = () => setView('board');
 $('#view-office').onclick = () => setView('office');
 addEventListener('resize', render);
-$('#backfill').onclick = async (e) => {
-  const button = e.currentTarget;
-  button.disabled = true;
-  try {
-    const out = await call('/api/backfill', { days: 7 });
-    button.textContent = out.imported ? t('Imported {n}', { n: out.imported }) : t('No new past sessions');
-  } catch (err) {
-    button.textContent = err.message;
-  }
-  setTimeout(() => { button.textContent = t('Import history'); button.disabled = false; }, 2500);
-};
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && e.target.id === 'filter') { e.target.value = ''; filter = ''; e.target.blur(); return render(); }
-  if (e.target.matches('input[type="text"], input[type="search"], textarea') || e.metaKey || e.ctrlKey || e.altKey) return;
+  // Single-key shortcuts act only on the page itself: not from any form field
+  // (a phone's on-screen keyboard types there), not in a dialog, not mid-IME.
+  if (e.target.closest('input, textarea, select, [contenteditable], dialog') || e.isComposing || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
   const s = byKey(selected);
   const k = e.key.toLowerCase();
   if (k === '/') { e.preventDefault(); return $('#filter').focus(); }
@@ -1350,7 +1854,7 @@ document.addEventListener('keydown', (e) => {
     return;
   } else if (k === 'a' && s.waiting?.decidable) decide(s, 'allow');
   else if (k === 'd' && s.waiting?.decidable) decide(s, 'deny');
-  else if (k === 'e' && (['review', 'failed', 'unknown'].includes(s.state) || s.waiting?.kind === 'pr')) ack(s);
+  else if (k === 'e' && (['review', 'failed', 'unknown'].includes(s.state) || s.waiting?.kind === 'pr' || s.waiting?.kind === 'rebase')) ack(s);
   else if (k === 'r' && $('#reply')) { e.preventDefault(); $('#reply').focus(); }
 });
 
@@ -1372,17 +1876,292 @@ $('#rules').onclick = async () => {
   dialog.showModal();
 };
 
-// Settings: currently just the language.
+// ---------------------------------------------------------------- settings --
+// Health (doctor's read-only checks, from the hub) and the board's own
+// settings. Nothing here changes an agent's config unless the human clicks
+// that fix; a test push is sent only from its button.
+const SECTION = { runtime: t('Runtime'), liveness: t('Crashed-session detection'), agents: t('Agents'), extras: t('Usage windows'), tmux: t('Replying into live sessions'),
+  github: t('Pull requests'), push: t('Phone notifications'), history: t('History') };
+const FIX_LABEL = { 'hooks:claude': t('Install hooks'), 'hooks:codex': t('Install hooks'), statusline: t('Turn on') };
+let health = null; // last report from /api/health
+let healthLoading = null;
+const markHealth = () => {
+  const button = $('#settings');
+  button.classList.toggle('attn', !!health?.failed);
+  button.title = health?.failed ? t('Settings · {n} check(s) need attention', { n: health.failed }) : t('Settings');
+};
+const loadHealth = (fresh = false) => (healthLoading = healthLoading || call(`/api/health${fresh ? '?fresh=1' : ''}`)
+  .then((h) => { health = h; markHealth(); return h; })
+  .finally(() => { healthLoading = null; }));
+const tx = (s, vars) => s && t(s, vars);
+
+// One check: what it found, and if something is off, what to do about it.
+function checkRow(c, refresh) {
+  const fix = c.status !== 'ok' && c.action && el('button', { className: 'mini primary', type: 'button', textContent: FIX_LABEL[c.action] || t('Fix'), onclick: async (e) => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      await call('/api/health/fix', { action: c.action });
+      await loadHealth(true);
+      refresh();
+    } catch (err) {
+      button.textContent = err.message;
+    }
+  } });
+  const mark = { ok: ['✓', t('OK')], note: ['•', t('Note')], fail: ['✕', t('Needs fixing')] }[c.status] || ['•', ''];
+  return el('li', { className: `hc is-${c.status}` },
+    el('span', { className: 'mark', textContent: mark[0], title: mark[1] }),
+    el('div', {},
+      el('span', { textContent: tx(c.text, c.vars) }),
+      c.status === 'ok' && c.note && el('span', { className: 'note', textContent: `  ${tx(c.note, c.vars)}` }),
+      c.status !== 'ok' && c.fix && el('div', { className: 'note', textContent: tx(c.fix, c.vars) }),
+      c.status !== 'ok' && (fix || c.command) && el('div', { className: 'fixes' },
+        fix,
+        c.command && el('code', { textContent: c.command }),
+        c.command && el('button', { className: 'mini', type: 'button', textContent: t('Copy'), onclick: (e) => copy(c.command, e.currentTarget) }))));
+}
+const checkList = (checks, refresh) => {
+  const out = [];
+  let section = null;
+  for (const c of checks) {
+    if (c.section !== section) out.push(el('li', { className: 'hsec', textContent: SECTION[(section = c.section)] || c.section }));
+    out.push(checkRow(c, refresh));
+  }
+  return el('ul', { className: 'health' }, out);
+};
+
+// The empty board: what is set up and what is not, until the first session
+// arrives. Runtime and crash detection appear only when something is off.
+function firstRunChecklist() {
+  const box = el('div', { className: 'firstrun' }, el('p', { className: 'note', textContent: t('Checking this machine…') }));
+  const fill = () => {
+    if (!health) return;
+    const needed = health.checks.filter((c) => !c.optional && (['agents', 'history'].includes(c.section) || (['runtime', 'liveness'].includes(c.section) && c.status !== 'ok')));
+    const extras = health.checks.filter((c) => c.optional);
+    box.replaceChildren(
+      el('h4', { textContent: t('Getting started') }),
+      checkList(needed, fill),
+      extras.length > 0 && el('details', {},
+        el('summary', { textContent: t('Optional extras ({n})', { n: extras.length }) }),
+        checkList(extras, fill)),
+      el('p', { className: 'note', textContent: t('This list goes away once the first session shows up. The full check is under Settings (⚙).') }));
+  };
+  if (health) fill(); else loadHealth().then(fill).catch(() => box.replaceChildren());
+  return box;
+}
+
+const KIND_LABEL = { permission: t('Needs permission'), question: t('Has a question'), failed: t('Stopped on an error'), unknown: t('Lost contact'), pr: t('PR needs attention'), review: t('Finished, awaiting review') };
+
+// The phone-push part of the dialog. A field set by an environment variable
+// is shown but locked: the variable wins, and the page says so.
+function notifySettings(view, rerender) {
+  const f = view.fields;
+  const status = el('span', { className: 'note', role: 'status' });
+  const locked = (name) => !!f[name].env;
+  const envTag = (name) => locked(name) && el('span', { className: 'envtag', textContent: t('set by {name}', { name: f[name].env }) });
+  const save = async (patch) => {
+    try {
+      rerender(await call('/api/settings', patch), t('Saved.'));
+    } catch (err) {
+      status.textContent = err.message;
+    }
+  };
+  // A saved push URL is never sent back whole; the box shows it masked and
+  // stays empty, and typing a new one replaces it.
+  const target = (name, label, placeholder) => {
+    const input = el('input', { type: 'url', id: `set-${name}`, disabled: locked(name), placeholder: f[name].value || placeholder, autocomplete: 'off', spellcheck: false });
+    const box = el('div', { className: 'setting col' },
+      el('label', { htmlFor: input.id, textContent: label }),
+      el('div', { className: 'row' }, input,
+        f[name].value && !locked(name) && el('button', { type: 'button', className: 'mini', textContent: t('Remove'), onclick: () => save({ [name]: null }) }),
+        envTag(name)));
+    box.input = input;
+    return box;
+  };
+  const ntfy = target('ntfy', t('ntfy topic URL'), 'https://ntfy.sh/<topic>');
+  const webhook = target('webhook', t('Webhook URL (JSON POST)'), 'https://…');
+  const kinds = view.kinds.map((k) => el('input', { type: 'checkbox', value: k, checked: f.notifyOn.value.includes(k), disabled: locked('notifyOn') }));
+  const [from, to] = (f.quiet.value || '').split('-');
+  const quietOn = el('input', { type: 'checkbox', checked: !!f.quiet.value, disabled: locked('quiet') });
+  const quietFrom = el('input', { type: 'time', value: from || '22:00', disabled: locked('quiet'), ariaLabel: t('From') });
+  const quietTo = el('input', { type: 'time', value: to || '08:00', disabled: locked('quiet'), ariaLabel: t('To') });
+  const num = (name) => el('input', { type: 'number', min: 0, max: 3600, step: 1, value: f[name].value ?? '', disabled: locked(name), className: 'num' });
+  const delay = num('delay');
+  const delayPermission = num('delayPermission');
+  const detail = el('input', { type: 'checkbox', checked: !!f.detail.value, disabled: locked('detail') });
+
+  const collect = () => {
+    const patch = {};
+    for (const [name, box] of [['ntfy', ntfy], ['webhook', webhook]]) if (!locked(name) && box.input.value.trim()) patch[name] = box.input.value.trim();
+    if (!locked('notifyOn')) patch.notifyOn = kinds.filter((b) => b.checked).map((b) => b.value);
+    if (!locked('quiet')) patch.quiet = quietOn.checked ? `${quietFrom.value}-${quietTo.value}` : null;
+    for (const [name, input] of [['delay', delay], ['delayPermission', delayPermission]]) if (!locked(name)) patch[name] = input.value === '' ? null : Number(input.value);
+    if (!locked('detail')) patch.detail = detail.checked;
+    // Only what was changed is saved, so an untouched value keeps following the default.
+    for (const name of Object.keys(patch)) if (JSON.stringify(patch[name]) === JSON.stringify(f[name].value ?? null)) delete patch[name];
+    return patch;
+  };
+  const configured = f.ntfy.value || f.webhook.value;
+  return el('section', { className: 'settings-part' },
+    el('h4', { textContent: t('Phone notifications') }),
+    el('p', { className: 'note', textContent: t('When a session needs you and no board page is in view, the hub can push to your phone. Saved in {file}; an environment variable that is set takes precedence. Changes apply right away.', { file: view.file || 'config.json' }) }),
+    ntfy, webhook,
+    el('div', { className: 'setting col' }, el('span', { textContent: t('Push for') }),
+      el('div', { className: 'row wrap' }, kinds.map((box) => el('label', { className: 'pick' }, box, KIND_LABEL[box.value] || box.value)), envTag('notifyOn'))),
+    el('div', { className: 'setting' },
+      el('label', { className: 'pick' }, quietOn, t('Quiet hours')), quietFrom, el('span', { textContent: '–' }), quietTo, envTag('quiet')),
+    el('div', { className: 'setting wrap' },
+      el('label', { className: 'pick' }, t('Wait before pushing (seconds)'), delay), envTag('delay'),
+      el('label', { className: 'pick' }, t('for permission requests'), delayPermission), envTag('delayPermission')),
+    el('p', { className: 'note', textContent: t('The wait lets things you answer in the terminal right away go unpushed. Nothing is pushed during quiet hours; it is all still on the board.') }),
+    el('div', { className: 'setting' }, el('label', { className: 'pick' }, detail, t('Include the command or question text')), envTag('detail')),
+    el('p', { className: 'note', textContent: t('Off by default: that text can contain code or secrets, and the push service is someone else’s computer.') }),
+    el('div', { className: 'actions' },
+      el('button', { type: 'button', className: 'primary', textContent: t('Save'), onclick: () => save(collect()) }),
+      el('button', { type: 'button', textContent: t('Send a test notification'), disabled: !configured, onclick: async (e) => {
+        const button = e.currentTarget;
+        button.disabled = true;
+        try {
+          const out = await call('/api/health/push-test', {});
+          status.textContent = out.ok ? t('Sent. Check your phone.') : t('The push service answered {status}.', { status: out.status });
+        } catch (err) {
+          status.textContent = err.message;
+        }
+        button.disabled = false;
+      } }),
+      status));
+}
+
+// What the board learned from how you work: proposals you accept with one
+// click (never applied on its own), and last week's numbers.
+const mins = (ms) => (ms == null ? '–' : ms < 60_000 ? t('{n}s', { n: Math.round(ms / 1000) }) : ms < 3_600_000 ? t('{n} min', { n: Math.round(ms / 60_000) }) : t('{n} h', { n: (ms / 3_600_000).toFixed(1) }));
+function suggestionItem(sg, show) {
+  const dismiss = el('button', { textContent: t('Not this'), title: t('Do not suggest this again'), onclick: async () => show(await call('/api/learn/dismiss', { id: sg.id })) });
+  const ev = sg.evidence;
+  if (sg.kind === 'rule') {
+    const what = `${sg.rule.tool}: ${sg.rule.detail}${sg.rule.mode === 'prefix' ? t(' … (any arguments)') : ''}`;
+    return el('li', { className: 'suggestion' },
+      el('div', {}, el('strong', { textContent: t('Always allow') }), ' ', el('code', { textContent: what })),
+      el('p', { className: 'note', textContent: t('You allowed it {n} times in {s} sessions in the last 30 days and never refused it. Median wait for you: {w}.', { n: ev.allows, s: ev.sessions, w: mins(ev.median_wait_ms) }) }),
+      ev.examples.length > 1 && el('p', { className: 'note', textContent: t('For example: {list}', { list: ev.examples.join(' · ') }) }),
+      el('div', { className: 'actions' },
+        el('button', { className: 'primary', textContent: t('Make it a rule'), onclick: async () => {
+          await call('/api/rules', sg.rule); toast(t('Rule added. Undo it under Auto rules.')); show(await call('/api/learn'));
+        } }),
+        dismiss));
+  }
+  if (sg.kind === 'deny') {
+    return el('li', { className: 'suggestion' },
+      el('div', {}, el('strong', { textContent: t('Stop it being asked') }), ' ', el('code', { textContent: `${sg.tool}: ${sg.detail}` })),
+      el('p', { className: 'note', textContent: t('Agents asked for this {n} times in {s} sessions and you refused every time. Put it on Claude Code’s deny list (~/.claude/settings.json, or the project’s .claude/settings.json) so it is refused without asking you:', { n: ev.denies, s: ev.sessions }) }),
+      el('pre', { textContent: sg.snippet }),
+      el('div', { className: 'actions' },
+        el('button', { className: 'primary', textContent: t('Copy'), onclick: (e) => copy(sg.snippet, e.currentTarget) }),
+        dismiss));
+  }
+  return el('li', { className: 'suggestion' },
+    el('div', {}, el('strong', { textContent: t('Mute project') }), ' ', el('code', { textContent: sg.project })),
+    el('p', { className: 'note', textContent: t('You put off its sessions {n} times this week. Muted, it still queues but no longer pushes or beeps.', { n: ev.snoozes }) }),
+    el('div', { className: 'actions' },
+      el('button', { className: 'primary', textContent: t('Mute it'), onclick: async () => { await call('/api/mutes', { project: sg.project, muted: true }); show(await call('/api/learn')); } }),
+      dismiss));
+}
+$('#learn').onclick = async () => {
+  const dialog = $('#learn-dialog');
+  const show = ({ suggestions, insights: i }) => $('article', dialog).replaceChildren(
+    el('h3', { textContent: t('Learned from how you work') }),
+    el('p', { className: 'note', textContent: t('The board watches what you decide and proposes changes when a pattern is clear. Nothing changes until you accept it, and rules can be undone.') }),
+    suggestions.length ? el('ul', { className: 'suggestions' }, suggestions.map((sg) => suggestionItem(sg, show)))
+      : el('p', { className: 'empty', textContent: t('No suggestions right now. They appear once a pattern repeats across sessions.') }),
+    el('h4', { textContent: t('The last 7 days') }),
+    el('dl', { className: 'insights' },
+      el('dt', { textContent: t('Decided on the board') }), el('dd', { textContent: String(i.decided_on_board) }),
+      el('dt', { textContent: t('Answered in the terminal') }), el('dd', { textContent: String(i.decided_in_terminal) }),
+      el('dt', { textContent: t('Handled by rules (clicks saved)') }), el('dd', { textContent: String(i.decided_by_rules) }),
+      el('dt', { textContent: t('Refused') }), el('dd', { textContent: String(i.denied) }),
+      el('dt', { textContent: t('Median time to answer a permission') }), el('dd', { textContent: mins(i.median_permission_ms) }),
+      el('dt', { textContent: t('Median time to answer a question') }), el('dd', { textContent: mins(i.median_question_ms) }),
+      el('dt', { textContent: t('Time agents spent waiting for you') }), el('dd', { textContent: mins(i.agent_wait_ms) }),
+      el('dt', { textContent: t('Median time from done to accepted') }), el('dd', { textContent: mins(i.median_review_ms) }),
+    ),
+    i.top_asks.length > 0 && el('div', {}, el('h4', { textContent: t('Asked most often') }),
+      el('ul', { className: 'rules' }, i.top_asks.map((a) => el('li', {}, el('code', { textContent: a.label }), el('span', { textContent: `×${a.count}` }))))),
+    el('div', { className: 'actions' }, el('button', { textContent: t('Close'), onclick: () => dialog.close() })));
+  show(await call('/api/learn'));
+  dialog.showModal();
+};
 $('#settings').onclick = () => {
   const dialog = $('#settings-dialog');
+  const article = $('article', dialog);
   const pick = el('select', { id: 'lang-select', onchange: (e) => { setLangPref(e.target.value); location.reload(); } },
     ...[['auto', t('Follow system')], ['en', 'English'], ['zh', '简体中文']].map(([value, label]) => el('option', { value, textContent: label, selected: value === langPref() })));
-  $('article', dialog).replaceChildren(
+  const cli = () => health?.cli || 'session-board';
+  const healthBox = el('section', { className: 'settings-part' });
+  const showHealth = () => healthBox.replaceChildren(
+    el('h4', {}, t('Health'), el('button', { type: 'button', className: 'mini', textContent: t('Check again'), onclick: async (e) => {
+      e.currentTarget.disabled = true;
+      await loadHealth(true).catch(() => {});
+      showHealth();
+    } })),
+    // What needs a look comes first; what passes is folded away.
+    ...(!health ? [el('p', { className: 'note', textContent: t('Checking this machine…') })] : [
+      health.checks.some((c) => c.status !== 'ok') && checkList(health.checks.filter((c) => c.status !== 'ok'), showHealth),
+      health.checks.some((c) => c.status === 'ok') && el('details', {},
+        el('summary', { textContent: t('{n} checks pass', { n: health.checks.filter((c) => c.status === 'ok').length }) }),
+        checkList(health.checks.filter((c) => c.status === 'ok'), showHealth)),
+    ]),
+    el('p', { className: 'note', textContent: t('These checks only look. The full round trip (a test event, a held permission request, the command bridge) runs from a terminal:') }),
+    command(`${cli()} doctor`));
+  const command = (cmd) => el('div', { className: 'fixes' }, el('code', { textContent: cmd }), el('button', { type: 'button', className: 'mini', textContent: t('Copy'), onclick: (e) => copy(cmd, e.currentTarget) }));
+  const importButton = el('button', { type: 'button', textContent: t('Import history'), onclick: async (e) => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      const out = await call('/api/backfill', { days: 7 });
+      button.textContent = out.imported ? t('Imported {n}', { n: out.imported }) : t('No new past sessions');
+    } catch (err) {
+      button.textContent = err.message;
+    }
+  } });
+  let notifyBox = el('section', { className: 'settings-part' }, el('h4', { textContent: t('Phone notifications') }));
+  const showNotify = (view, said) => {
+    const next = notifySettings(view, showNotify);
+    if (said) $('[role="status"]', next).textContent = said;
+    notifyBox.replaceWith(next);
+    notifyBox = next;
+  };
+  const advanced = () => el('details', { className: 'settings-part advanced' },
+    el('summary', { textContent: t('Advanced') }),
+    el('h4', { textContent: t('Past sessions') }),
+    el('p', { className: 'note', textContent: t('On first start the board imports the last 7 days by itself. Import again to pick up sessions that ran while the hooks were not installed.') }),
+    el('div', { className: 'actions' }, importButton),
+    el('h4', { textContent: t('Triage agent (optional, spends your usage)') }),
+    el('p', { className: 'note', textContent: t('An agent pre-reads the queue and writes a one-line note and suggestion on each item. It runs on your own agent account and uses your quota on every batch, which is why it only runs while you keep this command going. It can write notes, never decide.') }),
+    command(`${cli()} triage --model haiku`),
+    el('h4', { textContent: t('Let agents read the board (MCP)') }),
+    el('p', { className: 'note', textContent: t('Read-only: an agent can see who is waiting and wait for another session to finish. Deciding stays here.') }),
+    command(`claude mcp add session-board -- ${cli()} mcp`));
+  let advancedBox = advanced();
+  article.replaceChildren(
     el('h3', { textContent: t('Settings') }),
-    el('label', { className: 'setting' }, el('span', { textContent: t('Language') }), pick),
-    el('p', { className: 'note', textContent: t('Language changes apply right away. “Follow system” uses your browser’s language: Chinese if it is Chinese, English otherwise.') }),
-    el('div', { className: 'actions' }, el('button', { textContent: t('Close'), onclick: () => dialog.close() })));
+    healthBox,
+    notifyBox,
+    el('section', { className: 'settings-part' },
+      el('h4', { textContent: t('Language') }),
+      el('label', { className: 'setting' }, el('span', { textContent: t('Language') }), pick),
+      el('p', { className: 'note', textContent: t('Language changes apply right away. “Follow system” uses your browser’s language: Chinese if it is Chinese, English otherwise.') })),
+    advancedBox,
+    el('div', { className: 'actions' }, el('button', { type: 'button', textContent: t('Close'), onclick: () => dialog.close() })));
+  showHealth();
   dialog.showModal();
+  call('/api/settings').then((v) => showNotify(v)).catch((err) => notifyBox.append(el('p', { className: 'note', textContent: err.message })));
+  if (!health || Date.now() + skew - health.at > 15_000) {
+    loadHealth().then(() => {
+      showHealth();
+      // Commands in the advanced part use the CLI as it runs here.
+      if (!advancedBox.open) { const next = advanced(); advancedBox.replaceWith(next); advancedBox = next; }
+    }).catch(() => {});
+  }
 };
 
 for (const id of ['notify', 'sound']) {
@@ -1409,6 +2188,8 @@ let wanted = decodeURIComponent(location.hash.slice(1)) || null;
 addEventListener('hashchange', () => { wanted = decodeURIComponent(location.hash.slice(1)) || null; render(); });
 
 translatePage();
+loadHealth().catch(() => {}); // marks ⚙ when a check fails
 setView(['board', 'office'].includes(prefs.get('view')) ? prefs.get('view') : 'inbox');
 setInterval(tickAges, 5000); // waiting timers tick without re-rendering anything // keep timers ticking
+$('#legend').replaceChildren(...legend());
 connect();

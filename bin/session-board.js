@@ -1,7 +1,25 @@
 #!/usr/bin/env node
-import { parseArgs } from 'node:util';
-import { homedir, hostname } from 'node:os';
-import { join } from 'node:path';
+// The version check comes before anything else is loaded: on an older Node an
+// import would fail first, with an error that does not say what to do. The
+// hook bridge and the status line need only fetch, so they run on any Node.
+import { MIN_NODE, nodeTooOld } from '../src/runtime.js';
+
+if (nodeTooOld() && !['hook', 'statusline'].includes(process.argv[2])) {
+  console.error(`session-board needs Node.js ${MIN_NODE} or newer; this is v${process.versions.node}.\n` +
+    'Install a current LTS from https://nodejs.org (or with your version manager, e.g. `nvm install --lts`), then run it again.');
+  process.exit(1);
+}
+// node:sqlite still prints an ExperimentalWarning on every start. It is noise
+// to someone running the board, so that one warning is dropped; every other
+// warning is printed as Node would.
+process.removeAllListeners('warning');
+process.on('warning', (w) => {
+  if (w.name === 'ExperimentalWarning' && /SQLite/i.test(w.message)) return;
+  console.warn(`${w.name}: ${w.message}`);
+});
+const { parseArgs } = await import('node:util');
+const { homedir, hostname } = await import('node:os');
+const { join } = await import('node:path');
 
 const { values: opt, positionals } = parseArgs({
   allowPositionals: true,
@@ -41,6 +59,7 @@ const HELP = `session-board — one place for all your coding-agent sessions
   session-board cloud-reporter            how to list all your Claude cloud sessions on the board
   session-board codex-cloud               show how Codex cloud tasks are read (enable with SESSION_BOARD_CODEX_CLOUD=1)
   session-board uninstall <claude|codex>  remove them again
+  session-board uninstall                 remove everything it added to Claude Code and Codex
   session-board doctor [--push-test]      check on this machine that every piece actually works
   session-board status                    is the hub up, are the hooks in place
   session-board backfill [--days 7]       import sessions that predate the hooks
@@ -54,7 +73,8 @@ Options: --port 4590  --bind 127.0.0.1  --db <file>  --url <hub url>
 Env:     SESSION_BOARD_TOKEN  require this bearer token on every request
          SESSION_BOARD_NTFY   push to this ntfy topic URL when a session needs you and you are away
          SESSION_BOARD_WEBHOOK  ...or POST JSON here; SESSION_BOARD_NOTIFY_DETAIL=1 includes the command text
-         SESSION_BOARD_HOME   where the database and endpoint file live`;
+         SESSION_BOARD_HOME   where the database, endpoint file and config.json live
+         Notification settings can also be changed in the board (Settings); a variable that is set wins.`;
 
 async function endpoint() {
   const { readEndpoint } = await import('../src/endpoint.js');
@@ -79,11 +99,18 @@ async function hook(agent) {
       // a newer one from this bridge.
       seq: String(Math.round((performance.timeOrigin + performance.now()) * 1000)),
     });
-    // Inside a Claude Code cloud container: say which cloud session this is.
-    if (process.env.CLAUDE_CODE_REMOTE_SESSION_ID) q.set('cloud', process.env.CLAUDE_CODE_REMOTE_SESSION_ID);
-    if (process.env.TMUX && process.env.TMUX_PANE) {
-      q.set('tmux_socket', process.env.TMUX.split(',')[0]);
-      q.set('tmux_pane', process.env.TMUX_PANE);
+    // Only Claude Code runs a hook in the session's own process, so only
+    // there does this environment describe the session. Codex runs hooks in a
+    // shared background server whose environment is that of whichever
+    // terminal started it (verified on 0.172: a TUI in tmux pane %2 reports
+    // pane %1). A Codex session is identified by the ids in its payload alone.
+    if (agent === 'claude') {
+      // Inside a Claude Code cloud container: say which cloud session this is.
+      if (process.env.CLAUDE_CODE_REMOTE_SESSION_ID) q.set('cloud', process.env.CLAUDE_CODE_REMOTE_SESSION_ID);
+      if (process.env.TMUX && process.env.TMUX_PANE) {
+        q.set('tmux_socket', process.env.TMUX.split(',')[0]);
+        q.set('tmux_pane', process.env.TMUX_PANE);
+      }
     }
     // A permission request waits for the human's answer; the rest must not.
     const waits = /"hook_event_name"\s*:\s*"PermissionRequest"/.test(body);
@@ -119,17 +146,24 @@ async function main() {
     const { install, configPath } = await import('../src/install.js');
     const { existsSync } = await import('node:fs');
     const { dirname } = await import('node:path');
-    const url = `http://127.0.0.1:${opt.port}`;
+    const { selfAddress } = await import('../src/endpoint.js');
+    const url = `http://${selfAddress(opt.bind)}:${opt.port}`;
     for (const agent of ['claude', 'codex']) {
       if (!existsSync(dirname(configPath(agent)))) { console.log(`${agent}: not found on this machine, skipped`); continue; }
       const { changed, path } = install(agent, { url, host: opt.host, token: process.env.SESSION_BOARD_TOKEN || null });
       console.log(`${agent}: hooks ${changed ? 'installed' : 'already in place'} (${path})`);
       if (agent === 'codex' && changed) console.log('  Codex asks you to review new hooks: run /hooks inside Codex once.');
     }
+    // Hooks that run a command point at this file. Under npx it lives in npm's
+    // cache, which npm may clear; running `up` again points them back.
+    if (/[\\/]_npx[\\/]/.test(process.argv[1] || '')) {
+      console.log('Running from the npx cache: hooks that run a command point into it. If npm clears that cache, run `npx session-board up` again,');
+      console.log('or install it for good with `npm install -g session-board` and use `session-board up`.');
+    }
   }
   if (cmd === 'serve' || cmd === 'up') {
     const { createHub } = await import('../src/hub.js');
-    const { writeEndpoint, home } = await import('../src/endpoint.js');
+    const { writeEndpoint, home, selfAddress } = await import('../src/endpoint.js');
     const { install, status } = await import('../src/install.js');
     const token = process.env.SESSION_BOARD_TOKEN || null;
     const local = opt.bind === '127.0.0.1' || opt.bind === 'localhost';
@@ -138,7 +172,9 @@ async function main() {
       process.exit(1);
     }
     const db = opt.db || process.env.SESSION_BOARD_DB || join(home(), 'board.db');
-    const url = `http://127.0.0.1:${opt.port}`;
+    // Where this machine's hooks and CLI reach the hub. Bound to one address
+    // (a tailnet or LAN IP), nothing listens on 127.0.0.1, so use that one.
+    const url = `http://${selfAddress(opt.bind)}:${opt.port}`;
     // Links in phone notifications must point somewhere the phone can reach.
     const boardUrl = (process.env.SESSION_BOARD_PUBLIC_URL || url).replace(/\/$/, '');
     const { triageDir } = await import('../src/triage.js');
@@ -156,17 +192,23 @@ async function main() {
     // extension use): on when Codex is installed, unless switched off.
     let codexApp = null;
     if (process.env.SESSION_BOARD_CODEX_APP !== 'off') {
-      const { connect, snapshot } = await import('../src/codexapp.js');
-      let conn = null;
-      codexApp = { poll: async () => {
-        if (!conn || conn.closed) conn = connect();
-        const snap = await snapshot(conn);
-        if (!snap) { conn.close(); conn = null; }
-        return snap;
-      } };
+      const { poller } = await import('../src/codexapp.js');
+      codexApp = poller();
     }
-    const hub = createHub({ dbPath: db, token, localHost: opt.host, boardUrl, ignoreCwds: [triageDir(home())], cloudGit, codexApp });
+    const { detectVersions, versionNotice } = await import('../src/versions.js');
+    const { createSettings } = await import('../src/settings.js');
+    const settings = createSettings({ file: join(home(), 'config.json') });
+    // Commands the board offers to copy use the same way of running this CLI.
+    const self = process.argv[1] || '';
+    const cli = /[\\/]_npx[\\/]/.test(self) ? 'npx session-board' : /[\\/]node_modules[\\/]|[\\/]session-board(\.cmd)?$/.test(self) ? 'session-board' : `node ${JSON.stringify(self)}`;
+    const hub = createHub({ dbPath: db, token, localHost: opt.host, boardUrl, hubUrl: url, settings, cli, ignoreCwds: [triageDir(home())], cloudGit, codexApp, versions: detectVersions });
     await hub.listen(Number(opt.port), opt.bind);
+    // A clean stop hands held requests back and saves a snapshot of the state,
+    // so the next start replays only what came after it.
+    for (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, () => {
+      setTimeout(() => process.exit(0), 3000).unref();
+      hub.close().finally(() => process.exit(0));
+    });
     writeEndpoint({ url, token });
     console.log(`session-board on ${url}${token ? '/?token=…' : ''}  (db: ${db})`);
     // A write-only door for cloud sessions and other machines; the board itself stays where it is.
@@ -176,7 +218,10 @@ async function main() {
       await hub.listenDropBox(Number(opt['drop-port']), opt['drop-bind'], dropToken);
       console.log(`drop box on ${opt['drop-bind']}:${opt['drop-port']}: accepts event deliveries only; nothing can be read or decided through it`);
     }
-    if (process.env.SESSION_BOARD_NTFY || process.env.SESSION_BOARD_WEBHOOK) console.log('phone notifications: on (sent when no board page is in view)');
+    const pushEnv = settings.env();
+    if (pushEnv.SESSION_BOARD_NTFY || pushEnv.SESSION_BOARD_WEBHOOK) console.log('phone notifications: on (sent when no board page is in view)');
+    // A board with nothing on it yet: bring in the last week of history.
+    hub.importIfEmpty({ days: 7 }).then((r) => r && console.log(`first run: imported ${r.imported} past session(s) from the last 7 days`)).catch(() => {});
     // Claude Code's HTTP hooks carry the hub address; follow the hub if it moved.
     // Keep installed hooks current: follow the hub if it moved, and add events
     // that a newer version of session-board listens for.
@@ -204,7 +249,9 @@ async function main() {
     if (cloudGit) {
       hub.scanCloudBranches().then((r) => r.sessions && console.log(`cloud sessions found through git: ${r.sessions} across ${r.remotes} repositor${r.remotes === 1 ? 'y' : 'ies'}`)).catch(() => {});
     }
-    hub.scanCodex().then((r) => r && console.log(`Codex local server: ${r.threads} thread(s)${r.limits ? ', usage windows available' : ''}`)).catch(() => {});
+    hub.scanCodex().then((r) => r && console.log(`Codex local server: ${r.threads} thread(s)${r.limits ? ', usage windows available' : ''}` +
+      (r.live ? ', live from the Codex daemon' : '; no Codex daemon running, so these are saved threads (live state comes from hooks)'))).catch(() => {});
+    for (const v of Object.values((await hub.checkVersions()) || {})) if (versionNotice(v)) console.log(`note: ${versionNotice(v)}`);
     const lost = await hub.reconcile().catch(() => 0);
     if (lost) console.log(`${lost} session(s) had no agent process left and were marked unknown`);
     const settled = await hub.settle().catch(() => 0);
@@ -212,6 +259,24 @@ async function main() {
     return;
   }
 
+  // Everything `up` and `install` added, gone in one step. The board's own
+  // data stays, and the last line says where it is.
+  if (cmd === 'uninstall' && !arg) {
+    const { install, installStatusline } = await import('../src/install.js');
+    const { forgetOriginal, originalCommand } = await import('../src/statusline.js');
+    const { home } = await import('../src/endpoint.js');
+    const dry = opt['dry-run'];
+    for (const agent of ['claude', 'codex']) {
+      const { path, changed } = install(agent, { remove: true, dryRun: dry });
+      console.log(`${agent}: ${changed ? `${dry ? 'would remove' : 'removed'} the hooks from ${path}` : 'nothing of ours installed'}`);
+    }
+    if (!dry) {
+      const out = installStatusline({ remove: true, forget: forgetOriginal, original: originalCommand });
+      if (out.changed) console.log(`claude: status line restored in ${out.path}`);
+    }
+    console.log(`The board's own data (database, settings) is in ${home()}; delete that folder to remove it as well.`);
+    return;
+  }
   if (cmd === 'install' || cmd === 'uninstall') {
     if (arg !== 'claude' && arg !== 'codex') throw new Error('specify claude or codex');
     const { install } = await import('../src/install.js');
@@ -262,8 +327,10 @@ async function main() {
 
   if (cmd === 'doctor') {
     const { doctor } = await import('../src/doctor.js');
+    const { createSettings } = await import('../src/settings.js');
     const { url, token } = await endpoint();
-    const { failed } = await doctor({ url, token, pushTest: opt['push-test'] });
+    // The same push settings the hub uses: the environment, then config.json.
+    const { failed } = await doctor({ url, token, env: createSettings().env(), pushTest: opt['push-test'] });
     process.exit(failed ? 1 : 0);
   }
 

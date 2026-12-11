@@ -2,22 +2,33 @@
 // carries the human's decisions back to the agents.
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID, timingSafeEqual, createHash } from 'node:crypto';
-import { basename, extname, join, normalize } from 'node:path';
+import { basename, extname, isAbsolute, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.js';
 import { fromHook } from './adapters/hooks.js';
-import { attentionQueue, prAlertKey } from './reduce.js';
-import { liveAgents, orphanReason } from './reconcile.js';
-import { scanHistory, usageFor } from './transcripts.js';
+import { attentionQueue, prAlertKey, trustOf, SILENT_MS, turnBase, summarizeToolInput, isRisky } from './reduce.js';
+import { liveAgents, orphanReason, livenessOf } from './reconcile.js';
+import { scanHistory, usageFor, transcriptTail } from './transcripts.js';
 import { createGitHub } from './github.js';
 import { ruleMatches, ruleProblem, stemOf } from './rules.js';
-import { createNotifier } from './notify.js';
+
+// Event types that record a decision or speak for the human. They are only
+// ever written by the board itself, never accepted from outside.
+const DECISION_TYPE = /^(human\.|rule\.|request\.resolved$|reply\.(queued|sent)$|task\.assigned$|triage\.noted$)/;
+import { createNotifier, testPush } from './notify.js';
+import { createSettings } from './settings.js';
+import { localChecks } from './doctor.js';
+import { install as installHooks, installStatusline } from './install.js';
+import { rememberOriginal, forgetOriginal, originalCommand } from './statusline.js';
+import { createAccounts } from './accounts.js';
 import { groupTasks } from './tasks.js';
+import { learn, LEARN_TYPES, WINDOW_MS } from './learn.js';
 import { lsRemote, readRemote, branchFiles, branchConflicts, branchDiff, remoteOf } from './cloudgit.js';
 import { parseRemote } from './github.js';
+import { resumeArgv, resumeCommand, shQuote, tmuxWindowArgs, tmuxSessionArgs, TMUX_SESSION } from './takeover.js';
 
 const PUBLIC = fileURLToPath(new URL('../public/', import.meta.url));
 const MIME = {
@@ -117,15 +128,35 @@ export function createHub({
   history = scanHistory,
   github = createGitHub(),
   notifier = null, // injectable; built from the environment by default
+  settings = createSettings({ file: null }), // the board's own settings (config.json); in memory unless given a file
+  hubUrl = null, // the address this machine's hooks should post to (offered fixes install hooks pointing here)
+  health = {}, // overrides for the health checks (tests)
+  fixes = null, // the one-click fixes the health panel offers; injectable for tests
+  cli = 'session-board', // how the human runs this CLI here, for commands the page offers to copy
   boardUrl = '',
+  turnSnapshotMs = 1500, // how long a prompt hook waits for the working-tree snapshot before going without it
   ignoreCwds = [], // sessions running here are not shown (the triage runner's own)
-  codexApp = null, // { poll: async () => ({ threads, limits }) | null } reads Codex's own local server
+  codexApp = null, // { poll: async () => ({ threads, limits, live }) | null, close? } reads Codex's own local server
   cloudGit = null, // { cacheRoot, dirs: () => [...] } turns on finding cloud sessions through git
-  launch = (cmd, args, cwd) => spawn(cmd, args, { cwd, detached: true, stdio: 'ignore' }).unref(),
+  versions = null, // async () => installed agent CLI versions (versions.js detectVersions); off by default
+  accounts = createAccounts(), // which subscription account each session runs under
+  launch = (cmd, args, cwd) => {
+    // An agent CLI that cannot be started (not on PATH; on Windows, an npm
+    // .cmd shim) must not take the hub down with it.
+    const child = spawn(cmd, args, { cwd, detached: true, stdio: 'ignore', windowsHide: true });
+    child.on('error', (err) => console.error(`could not start ${cmd}: ${err.message}`));
+    child.unref();
+  },
+  tmux = (args) => run('tmux', args), // opens resumed sessions in a new tmux window; injectable for tests
 } = {}) {
   const store = new Store(dbPath);
   const clients = new Set();
   const held = new Map(); // request id -> { res, key, tool, timer }
+  // Request ids this process handed out. A held request lives only in the
+  // process that holds it: one opened before a restart is still in the log,
+  // but its hook was answered (or cut off) when the old process went away.
+  const issued = new Set();
+  const bootTs = now();
   const hostNames = new Set([...LOCAL_NAMES, ...allowedHosts]);
 
   const isLocal = (s) => s.runtime !== 'cloud' && !!localHost && s.host === localHost;
@@ -153,9 +184,12 @@ export function createHub({
   const hookRoute = (s) => (s.agent === 'claude' && s.hooked && !s.exited && (s.state === 'working' || s.state === 'needs_input') ? 'hook' : null);
 
   // How an open request can still be answered: 'live' (its hook is waiting on
-  // us), 'message' (only by sending the session a message), or 'terminal'
-  // (only in the agent's own UI).
-  const capability = (s, r) => (r.id && held.has(r.id) ? 'live' : r.kind === 'pr' && replyRoute(s) ? 'message' : 'terminal');
+  // us), 'message' (only by sending the session a message), 'terminal' (only
+  // in the agent's own UI), or 'restarted' (it was held by the hub before it
+  // restarted, so only the agent's own UI can answer it now).
+  const capability = (s, r) => (r.id && held.has(r.id) ? 'live'
+    : r.id && !issued.has(r.id) && (r.ts ?? s.since) <= bootTs ? 'restarted'
+      : (r.kind === 'pr' || r.kind === 'rebase') && replyRoute(s) ? 'message' : 'terminal');
   const ATTENTION = new Set(['needs_input', 'review', 'failed', 'unknown']);
   const full = (s) => ({
     ...s,
@@ -165,7 +199,7 @@ export function createHub({
       // The kind of command this is, when a rule for the whole kind is possible.
       stem: s.waiting.kind === 'permission' ? stemOf(s.waiting.detail) : null,
     },
-    quiet: s.state === 'working' && now() - s.last_event_ts > QUIET_MS,
+    ...trustView(s),
     local: isLocal(s),
     reply: replyRoute(s),
     reply_blocked: isLocal(s) && !!s.tmux?.pane && promptOpen(s),
@@ -177,15 +211,70 @@ export function createHub({
     // Stopping works through hooks, so only for sessions that have them and are doing something.
     can_stop: s.agent === 'claude' && s.hooked && !s.exited && (s.state === 'working' || s.state === 'needs_input'),
     // Which task this belongs to, when it shares one with other sessions.
-    task: tasks.get(s.key)?.size > 1 ? { id: tasks.get(s.key).id, size: tasks.get(s.key).size, why: tasks.get(s.key).why } : null,
+    // role: { role: 'author' | 'reviewer', why } when it was paired with another session that way.
+    task: tasks.get(s.key)?.size > 1 ? { id: tasks.get(s.key).id, size: tasks.get(s.key).size, why: tasks.get(s.key).why, role: tasks.get(s.key).roles?.[s.key] || null } : null,
     context_pct: contextPct.get(s.key) ?? null,
+    account: accounts.of(s, isLocal(s)),
+    // Muted sessions still queue and keep their unseen dot; they just do not interrupt.
+    muted: !!mutedBy(s),
+    muted_by: mutedBy(s),
+    project: projectOf(s),
     overlap: overlaps.has(s.key) ? {
       files: overlaps.get(s.key).count, file: overlaps.get(s.key).file.split('/').pop(),
       with: [...overlaps.get(s.key).others.values()].slice(0, 2), sessions: overlaps.get(s.key).others.size,
     } : null,
     // A triage note counts only for the item it was written about.
     triage: s.triage && s.triage.for === itemId(s) ? s.triage : null,
+    takeover: takeover(s),
   });
+  // Continuing a session in a terminal: the command to copy, and whether the
+  // board can open it in a new tmux window here (local, folder known, tmux installed).
+  let tmuxHere = false;
+  tmux(['-V']).then((out) => { tmuxHere = out != null; }, () => {});
+  const stillRunning = (s) => !s.exited && !s.imported && s.state !== 'ended' && s.state !== 'unknown';
+  const takeover = (s) => {
+    const command = resumeCommand(s);
+    return command && { command, tmux: tmuxHere && isLocal(s) && !!s.cwd && existsSync(s.cwd), running: stillRunning(s) };
+  };
+  async function openInTmux(s, { anyway = false } = {}) {
+    const fail = (status, error, extra) => Object.assign(new Error(error), { status, extra });
+    const argv = resumeArgv(s);
+    if (!argv) throw fail(409, 'this session cannot be resumed in a terminal');
+    if (!isLocal(s)) throw fail(409, 'this session ran on another machine; resume it there');
+    if (!tmuxHere) throw fail(409, 'tmux is not installed on the machine the hub runs on');
+    let dir = false;
+    try { dir = !!s.cwd && isAbsolute(s.cwd) && statSync(s.cwd).isDirectory(); } catch { /* gone */ }
+    if (!dir) throw fail(409, 'the folder this session ran in no longer exists');
+    // A second copy of a live conversation is easy to start by accident.
+    if (stillRunning(s) && !anyway) throw fail(409, 'this session still looks active in another terminal', { running: true });
+    const socket = s.tmux?.socket && existsSync(s.tmux.socket) ? s.tmux.socket : null;
+    const tries = [
+      socket && { args: tmuxWindowArgs({ socket, cwd: s.cwd, argv }), attach: `tmux -S ${shQuote(socket)} attach` },
+      { args: tmuxWindowArgs({ cwd: s.cwd, argv }), attach: 'tmux attach' },
+      // No tmux server running: start a detached session to attach to later.
+      { args: tmuxSessionArgs({ cwd: s.cwd, argv }), attach: `tmux attach -t ${TMUX_SESSION}` },
+      { args: tmuxWindowArgs({ cwd: s.cwd, argv, target: `${TMUX_SESSION}:` }), attach: `tmux attach -t ${TMUX_SESSION}` },
+    ].filter(Boolean);
+    for (const { args, attach } of tries) {
+      const out = await tmux(args);
+      if (out != null) return { window: out.trim() || null, attach };
+    }
+    throw fail(502, 'tmux refused to open a window');
+  }
+  // How far its state can be trusted (reduce.js trustOf), with the evidence the
+  // hub has gathered since its hooks went silent. `quiet` is kept for readers
+  // of the API: it is the "unconfirmed" case.
+  const tails = new Map(); // key -> { at, mtime, pending, ended } transcript ends read while it was silent
+  const aliveAt = new Map(); // key -> when the process check last found its process (folder known)
+  const trustView = (s) => {
+    const heard = s.last_work_ts || s.last_event_ts;
+    const tail = tails.get(s.key);
+    const { trust, doubt } = trustOf(s, now(), { alive: aliveAt.get(s.key) >= heard ? true : null, tail: tail?.at >= heard ? tail : null });
+    // Held by its account's usage limit: it is expected to be silent until the
+    // reset, and the board already says why. The hold wins over the doubt.
+    if (trust === 'unconfirmed' && heldByLimit(s)) return { trust: 'confirmed', doubt: null, quiet: false };
+    return { trust, doubt, quiet: trust === 'unconfirmed' };
+  };
   // What a triage note is about: this state of this session, since this moment.
   const itemId = (s) => `${s.key}@${s.waiting?.kind || s.state}@${s.since}`;
   // The board row: everything a card, the queue and the office need, and
@@ -193,8 +282,8 @@ export function createHub({
   // the one session that is open. test/more.test.js holds this to a budget.
   const short = (t) => (typeof t === 'string' && t.length > ROW_TEXT ? `${t.slice(0, ROW_TEXT - 1)}…` : t);
   const view = (s) => {
-    const { files, transcript, auto_allow, acked, start_head, pr_alert, repo_id, viewed, baseline, first_prompt, commits, ...row } = full(s);
-    return { ...row, last_prompt: short(row.last_prompt), last_message: short(row.last_message), files_count: files.length };
+    const { files, transcript, auto_allow, acked, start_head, pr_alert, repo_id, viewed, baseline, first_prompt, commits, turn_trees, ...row } = full(s);
+    return { ...row, last_prompt: short(row.last_prompt), last_message: short(row.last_message), files_count: files.length, turn_diff: !!turnBase(s) };
   };
   // Task membership depends on every session, so it is recomputed as a whole
   // and the sessions whose task changed are re-sent.
@@ -238,7 +327,8 @@ export function createHub({
     const changed = [];
     for (const [key, t] of next) {
       const was = tasks.get(key);
-      if ((was?.size > 1 ? was.id : null) !== (t.size > 1 ? t.id : null) || (was?.size || 1) !== t.size) changed.push(key);
+      if ((was?.size > 1 ? was.id : null) !== (t.size > 1 ? t.id : null) || (was?.size || 1) !== t.size ||
+        JSON.stringify(was?.roles?.[key] || null) !== JSON.stringify(t.roles?.[key] || null) || String(was?.why) !== String(t.why)) changed.push(key);
     }
     tasks = next;
     return [...changed, ...refreshOverlaps(store.list().filter((s) => !s.archived))];
@@ -267,8 +357,39 @@ export function createHub({
     return burnCache.value;
   }
   // Usage-limit windows, as the agent itself reports them to its status line
-  // (Claude Code, subscribers only). One account, so one value for the fleet.
+  // (Claude Code, subscribers only) or Codex's local server reads them. Kept
+  // per account; `quota` is the latest Claude report, for the plain header.
   let quota = null; // { five_hour: { used, resets_at }, seven_day: {...}, at }
+  const limits = new Map(); // account id -> { kind: { used, resets_at, minutes } }
+  const MINUTES = { five_hour: 300, seven_day: 10_080 };
+  function noteLimits(id, windows) {
+    const next = {};
+    for (const [kind, w] of Object.entries(windows)) if (w) next[kind] = { used: w.used, resets_at: w.resets_at, minutes: w.minutes ?? MINUTES[kind] ?? null };
+    if (JSON.stringify(next) === JSON.stringify(limits.get(id))) return false;
+    limits.set(id, next);
+    return true;
+  }
+  const liveWindows = (id) => Object.entries(limits.get(id) || {})
+    .filter(([, w]) => !w.resets_at || w.resets_at > now()).map(([kind, w]) => ({ kind, ...w }));
+  // An account with a window used up: when the last such window resets.
+  const exhaustedUntil = (id) => {
+    const out = id ? liveWindows(id).filter((w) => w.used >= 100 && w.resets_at).map((w) => w.resets_at) : [];
+    return out.length ? Math.max(...out) : null;
+  };
+  // Sessions that cannot get anywhere until their account's limit resets:
+  // folded into one group on the board, and not pushed one by one.
+  const heldBy = (id, s, snoozed) => !s.archived && !snoozed &&
+    (s.state === 'working' || s.state === 'needs_input' || (s.state === 'failed' && s.rate_limited)) && !!exhaustedUntil(id);
+  const heldByLimit = (s) => heldBy(accounts.of(s, isLocal(s)), s, !!s.snoozed_until && now() < s.snoozed_until);
+  // The queue of what needs the human, without what is on hold (board rows).
+  const queueOf = (rows) => attentionQueue(rows.filter((r) => !heldBy(r.account, r, r.snoozed)), now()).map((x) => x.key);
+  // The accounts in use, with their windows, for the header.
+  const accountsView = (rows) => {
+    const ids = new Set(limits.keys());
+    for (const r of rows) if (r.account) ids.add(r.account);
+    return [...ids].map((id) => ({ id, agent: id.slice(0, id.indexOf(':')), label: accounts.label(id), windows: liveWindows(id), exhausted_until: exhaustedUntil(id) }))
+      .sort((a, b) => a.agent.localeCompare(b.agent) || String(a.label).localeCompare(String(b.label)));
+  };
   const contextPct = new Map(); // session key -> % of the context window in use
   function noteStatus(agent, p) {
     const key = p.session_id ? `${agent}:${p.session_id}` : null;
@@ -282,7 +403,10 @@ export function createHub({
     if (!next.five_hour && !next.seven_day) return;
     const same = JSON.stringify(next) === JSON.stringify({ five_hour: quota?.five_hour || null, seven_day: quota?.seven_day || null });
     quota = { ...next, at: now() };
-    if (!same) { dirty.add('__quota__'); broadcast({}); }
+    // The status line runs on this machine, inside the session it reports for.
+    const id = accounts.of({ agent, transcript: p.transcript_path || null, host: localHost, runtime: 'local' }, true);
+    const moved = id ? noteLimits(id, next) : false;
+    if (!same || moved) { dirty.add('__quota__'); broadcast({}); }
   }
   // A window whose reset time has passed is no longer true.
   const liveQuota = () => {
@@ -301,12 +425,30 @@ export function createHub({
   // Someone is "present" while a board page has reported itself visible lately.
   let lookedAt = 0;
   const present = () => now() - lookedAt < 75_000;
-  const push = notifier || createNotifier({ boardUrl, isPresent: present });
-  store.onChange((s) => push.consider(s));
+  // A project is what the board shows as one: the repository, or the folder's name.
+  const projectOf = (s) => s.repo || (s.cwd || '').split('/').filter(Boolean).pop() || null;
+  let mutedProjects = store.mutedProjects();
+  const mutedBy = (s) => (s.muted ? 'session' : mutedProjects.has(projectOf(s)) ? 'project' : null);
+  // Before anything is pushed it is checked against the session as stored now.
+  const push = notifier || createNotifier({ env: () => settings.env(), boardUrl, isPresent: present, held: (s) => heldByLimit(s) || !!mutedBy(s), current: (key) => store.get(key), clock: () => new Date(now()) });
+  store.onChange((s) => push.consider(mutedBy(s) ? { ...s, muted: true } : s));
+  // What the board has learned from how the human works (see learn.js).
+  // Recomputed at most once a minute, or right after something it depends on changes.
+  let learned = { at: 0, value: null };
+  const relearn = () => { learned = { at: 0, value: null }; };
+  function lessons() {
+    if (learned.value && now() - learned.at < 60_000) return learned.value;
+    const value = learn(store.eventsOfTypes(LEARN_TYPES, now() - WINDOW_MS), {
+      now: now(), rules, dismissed: store.dismissedSuggestions(), mutedProjects,
+      projectOf: (key) => { const s = store.get(key); return s ? projectOf(s) : null; },
+    });
+    learned = { at: now(), value };
+    return value;
+  }
   const snapshot = () => {
     refreshTasks();
     const sessions = store.list().filter((s) => !s.archived).map(view);
-    return { now: now(), sessions, queue: attentionQueue(sessions, now()).map((s) => s.key), rules: rules.length, burn: burn(), quota: allQuota() };
+    return { now: now(), sessions, queue: queueOf(sessions), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(sessions), liveness: livenessView(), cli_versions: cliVersions, suggestions: lessons().suggestions.length };
   };
 
   // Live updates are deltas: a client gets the full picture once, then only
@@ -343,7 +485,7 @@ export function createHub({
       dirty.clear();
       if (!clients.size || (!changed.length && !removed.length && !quotaChanged)) return;
       const live = store.list().filter((x) => !x.archived).map(view);
-      const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: attentionQueue(live, now()).map((x) => x.key), rules: rules.length, burn: burn(), quota: allQuota() })}\n\n`;
+      const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: queueOf(live), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(live), liveness: livenessView(), cli_versions: cliVersions, suggestions: lessons().suggestions.length })}\n\n`;
       for (const res of clients) res.write(msg);
     }, TICK_MS);
   };
@@ -461,6 +603,36 @@ export function createHub({
     if (files.length) emit(store.get(s.key), 'files.attributed', { files, via: 'shell' });
   }
 
+  // Turn snapshots: the working tree when a prompt is submitted and when the
+  // turn ends, taken the same way as the shared-folder ones above, so review
+  // can show only what the latest turn changed. Untracked files are not in a
+  // `git stash create` commit, so their content hashes are noted beside it.
+  async function snapshotTree(cwd) {
+    const state = await treeState(cwd);
+    if (!state.tree) return null;
+    const list = [...state.untracked].slice(0, 200);
+    const hashes = list.length ? ((await git(cwd, ['hash-object', '--', ...list])) || '').split('\n') : [];
+    return { tree: state.tree, untracked: Object.fromEntries(list.map((p, i) => [p, (hashes[i] || '').slice(0, 12)])) };
+  }
+  // At a prompt the hook's answer waits for this (the agent has not started
+  // yet); a snapshot that takes too long would be taken mid-turn, so it is
+  // dropped and the previous turn's end snapshot stands in.
+  async function snapTurn(s, at, turn, { wait = 0 } = {}) {
+    if (!isLocal(s) || !s.cwd || !existsSync(s.cwd)) return;
+    const taking = snapshotTree(s.cwd).catch(() => null);
+    let timer;
+    const late = new Promise((r) => { timer = setTimeout(() => r(null), wait); timer.unref?.(); });
+    const snap = wait ? await Promise.race([taking, late]) : await taking;
+    clearTimeout(timer);
+    if (!snap) return;
+    emit(store.get(s.key), 'tree.snapshot', { at, turn, ...snap });
+    // The first prompt's snapshot is taken before the agent may act, so it is
+    // also the best "since it started" baseline; the one taken when the session
+    // is first looked at runs after the hook has answered and can already
+    // contain the agent's first edits. The reducer keeps whichever came first.
+    if (at === 'start' && !store.get(s.key)?.baseline) emit(store.get(s.key), 'meta.updated', { baseline: snap.tree });
+  }
+
   function ingest(events) {
     let last = null;
     for (const ev of events) {
@@ -512,14 +684,22 @@ export function createHub({
     emit(s, 'request.resolved', { id, decision, by: 'human' });
     return true;
   }
+  // The whole text of a waiting request, as rules must see it.
+  const fullDetail = (tool, input, fallback) => (input ? summarizeToolInput(tool, input, Infinity) : null) ?? fallback;
   function holdPermission(req, res, event, input) {
     const id = randomUUID().slice(0, 8);
+    issued.add(id);
     event.data.request_id = id;
     const s = ingest([event]);
     if (!s) return json(res, 200, {});
     const asked = s.requests.find((r) => r.id === id);
-    const standing = asked && rules.some((r) => ruleMatches(r, asked.tool, asked.detail));
-    if ((event.data.tool && s.auto_allow.includes(event.data.tool)) || standing) {
+    // Rules are matched against the whole command, not the clipped summary the
+    // card shows: otherwise anything past the cut would ride along unseen.
+    const detail = asked ? fullDetail(asked.tool, input, asked.detail) : null;
+    const standing = asked && rules.some((r) => ruleMatches(r, asked.tool, detail));
+    // "Allow this tool for this session" never covers a command that looks drastic.
+    const perSession = event.data.tool && s.auto_allow.includes(event.data.tool) && !isRisky(detail ?? summarizeToolInput(event.data.tool, input, Infinity));
+    if (perSession || standing) {
       emit(s, 'request.resolved', { id, decision: 'allow', by: standing ? 'standing rule' : 'rule' });
       return json(res, 200, decisionBody('allow'));
     }
@@ -600,7 +780,10 @@ export function createHub({
       const out = await new Promise((resolve) => execFile('codex', ['queue', '--thread', s.session_id, '--message', text, '--resume'],
         { cwd: s.cwd && existsSync(s.cwd) ? s.cwd : undefined, timeout: 20_000 }, (err, stdout, stderr) => resolve({ err, text: `${stdout || ''}${stderr || ''}`.trim() })));
       if (out.err) throw Object.assign(new Error(`codex queue failed: ${out.text.split('\n').pop() || out.err.message}`), { status: 502 });
-      return done({ via: 'queue' });
+      // Queued, but no Codex server has the session open to run it (no
+      // daemon). Codex keeps it and runs it when the session is next opened
+      // (verified on 0.172); the board says so rather than "sent".
+      return done({ via: /could not resume/i.test(out.text) ? 'queue-held' : 'queue' });
     }
     if (route === 'headless') {
       if (!s.cwd || !existsSync(s.cwd)) throw Object.assign(new Error('the session directory no longer exists'), { status: 409 });
@@ -623,7 +806,9 @@ export function createHub({
   // scope 'session' narrows everything to the files this session's edit
   // tools touched. Changes it made through shell commands are not attributed,
   // so the whole-tree view stays one click away.
-  // Three ways to cut the diff:
+  // Four ways to cut the diff:
+  //   turn     what changed in the working tree during the latest turn: the
+  //            tree now against the snapshot taken when that turn began
   //   since    everything that changed in the working tree since the session
   //            was first seen, whoever or whatever changed it (shell commands
   //            included). Exact when the session has the directory to itself.
@@ -632,8 +817,11 @@ export function createHub({
   async function workingTree(s, scope = 'all') {
     if (!isLocal(s) && s.cloud_id) return branchReview(s);
     if (!isLocal(s) || !s.cwd || !existsSync(s.cwd)) return { available: false };
-    const sinceOk = scope === 'since' && !!s.baseline && (await run('git', ['-C', s.cwd, 'cat-file', '-e', `${s.baseline}^{commit}`])) != null;
-    const base = sinceOk ? s.baseline : 'HEAD';
+    const exists = async (ref) => (await run('git', ['-C', s.cwd, 'cat-file', '-e', `${ref}^{commit}`])) != null;
+    const sinceOk = scope === 'since' && !!s.baseline && (await exists(s.baseline));
+    const turn = scope === 'turn' ? turnBase(s) : null;
+    const turnOk = !!turn && (await exists(turn.tree));
+    const base = turnOk ? turn.tree : sinceOk ? s.baseline : 'HEAD';
     const own = scope === 'session' && s.files.length ? ['--', ...s.files] : [];
     const [status, stat, tracked] = await Promise.all([
       git(s.cwd, ['status', '--porcelain', '-uall', ...own]),
@@ -642,7 +830,15 @@ export function createHub({
     ]);
     if (status == null && tracked == null) return { available: false };
     // New files are not in `git diff HEAD`; show them as additions too.
-    const fresh = (status || '').split('\n').filter((l) => l.startsWith('?? ')).map((l) => l.slice(3)).slice(0, 30);
+    let fresh = (status || '').split('\n').filter((l) => l.startsWith('?? ')).map((l) => l.slice(3));
+    if (turnOk) {
+      // Leave out untracked files that were already there, unchanged, when the turn began.
+      const known = fresh.filter((f) => turn.untracked[f]);
+      const now = known.length ? ((await git(s.cwd, ['hash-object', '--', ...known])) || '').split('\n') : [];
+      const same = new Set(known.filter((f, i) => now[i] && now[i].startsWith(turn.untracked[f])));
+      fresh = fresh.filter((f) => !same.has(f));
+    }
+    fresh = fresh.slice(0, 30);
     const added = await Promise.all(
       fresh.map((f) => run('git', ['-C', s.cwd, 'diff', '--no-index', '--', '/dev/null', f], { okCodes: [1] })),
     );
@@ -659,8 +855,10 @@ export function createHub({
     });
     return {
       available: true,
-      scope: sinceOk ? 'since' : own.length ? 'session' : 'all',
+      scope: turnOk ? 'turn' : sinceOk ? 'since' : own.length ? 'session' : 'all',
       baseline: !!s.baseline,
+      turn_available: !!turnBase(s),
+      ...(turnOk ? { turn: s.turns, turn_since: turn.ts } : {}),
       files,
       attributed: s.files.length,
       status: status || '',
@@ -745,6 +943,8 @@ export function createHub({
             // Trees are fetched on demand for these; do them only when the branch moved.
             b.files = await branchFiles(read.dir, b.ref).catch(() => null);
             b.conflicts = seen.base ? await branchConflicts(read.dir, b.ref).catch(() => null) : null;
+            // Its own commits are as they were: what changed is the default branch.
+            b.base_moved = !!was && was.sha === b.sha && st.baseSha !== seen.baseSha;
           }
           branches.set(b.cloud_id, b);
         }
@@ -772,7 +972,7 @@ export function createHub({
           data: {
             branch: b.branch, repo, repo_id: repoId, github: slug ? `${slug.owner}/${slug.repo}` : null, tip: b.sha, subject: b.subject, ts: b.ts, recent,
             url: `https://claude.ai/code/session_${b.cloud_id}`, base: st.base, ahead: b.ahead, behind: b.behind,
-            files: b.files, conflicts: b.conflicts, commits: b.commits,
+            files: b.files, conflicts: b.conflicts, base_moved: !!b.base_moved, commits: b.commits,
           },
         });
         if (s) {
@@ -828,10 +1028,13 @@ export function createHub({
     }
     if (snap.limits && JSON.stringify(snap.limits) !== JSON.stringify(codexLimits)) {
       codexLimits = snap.limits;
+      // The local server runs with this hub's CODEX_HOME, so these are that account's.
+      const id = accounts.of({ agent: 'codex', host: localHost, runtime: 'local' }, true);
+      if (id) noteLimits(id, snap.limits);
       dirty.add('__quota__');
       broadcast({});
     }
-    return { threads: snap.threads.length, limits: !!snap.limits };
+    return { threads: snap.threads.length, limits: !!snap.limits, live: !!snap.live };
   }
   let codexLimits = null;
   const codexScanner = codexApp ? setInterval(() => scanCodex().catch(() => {}), 15_000) : null;
@@ -841,16 +1044,29 @@ export function createHub({
   // Reconciliation: a session we show as active, on this machine, silent for a
   // while, with no agent process behind it, is marked unknown instead of
   // being left "working" forever. Runs at startup and then every minute.
+  // How much the lost-session check can see on this machine (see reconcile.js):
+  // shown on the board when it is less than everything, never silently.
+  let liveness = null;
+  const livenessView = () => liveness && { mode: liveness, platform: process.platform };
   async function reconcile() {
     const suspects = store.list().filter(
       (s) => !s.archived && isLocal(s) && (s.state === 'working' || s.state === 'needs_input') &&
         now() - s.last_event_ts > SETTLE_MS,
     );
-    if (!suspects.length) return 0;
+    // The first run always looks, so the board can say what this check can see.
+    if (!suspects.length && liveness) return 0;
     const procs = await agents();
+    const mode = livenessOf(procs);
+    if (mode !== liveness) {
+      liveness = mode;
+      dirty.add('__quota__'); // re-sends the top-level fields
+      broadcast({});
+    }
     let lost = 0;
     for (const s of suspects) {
       const reason = orphanReason(s, procs);
+      // Seen running, in its own folder: its silence is not a crash.
+      if (!reason && mode === 'full') aliveAt.set(s.key, now());
       if (!reason) continue;
       emit(s, 'session.lost', { reason });
       lost += 1;
@@ -866,10 +1082,11 @@ export function createHub({
   // those the pull request's own state is the evidence. A PR counts only when
   // what was merged is exactly what this session left on its branch (same head
   // commit), so an old merged PR from a reused branch name settles nothing.
+  const baseRef = async (cwd) => (await git(cwd, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])) ||
+    (await git(cwd, ['rev-parse', '--verify', '--quiet', '--abbrev-ref', 'main'])) ||
+    (await git(cwd, ['rev-parse', '--verify', '--quiet', '--abbrev-ref', 'master']));
   async function mergedInto(cwd, branch) {
-    const base = (await git(cwd, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])) ||
-      (await git(cwd, ['rev-parse', '--verify', '--quiet', '--abbrev-ref', 'main'])) ||
-      (await git(cwd, ['rev-parse', '--verify', '--quiet', '--abbrev-ref', 'master']));
+    const base = await baseRef(cwd);
     if (!base || base === branch || base.endsWith(`/${branch}`)) return null;
     const tip = await git(cwd, ['rev-parse', '--verify', '--quiet', branch]);
     if (!tip) return null;
@@ -913,9 +1130,85 @@ export function createHub({
     return settled;
   }
 
+  // The default branch moved (a pull request was merged and pulled, or a
+  // session merged into it): the other live branches of the repository are
+  // dry-run merged into it again (`git merge-tree`, nothing is written). One
+  // that now conflicts gets a low-priority card offering to ask it to rebase.
+  // This reads the local copy of the default branch and never fetches, so a
+  // merge on github.com counts once something here has pulled it. (Cloud
+  // sessions are measured against the remote by the git scan above.)
+  const baseSeen = new Map(); // folder -> commit its default branch pointed at when last looked
+  async function checkBases() {
+    const live = store.list().filter((s) => !s.archived && s.state !== 'ended' && s.settled !== 'merged' && isLocal(s) &&
+      s.cwd && s.branch && s.branch !== 'HEAD' && existsSync(s.cwd));
+    const moved = new Map(); // folder -> base ref, for the folders whose base moved
+    for (const cwd of [...new Set(live.map((s) => s.cwd))].slice(0, 60)) {
+      const base = await baseRef(cwd);
+      const sha = base && (await git(cwd, ['rev-parse', '--verify', '--quiet', base]));
+      if (!sha) continue;
+      const was = baseSeen.get(cwd);
+      baseSeen.set(cwd, sha);
+      if (was && was !== sha) moved.set(cwd, base);
+    }
+    let checked = 0;
+    for (const s of live) {
+      const base = moved.get(s.cwd);
+      if (!base) continue;
+      const short = base.replace(/^origin\//, '');
+      if (s.branch === short) continue;
+      const res = await new Promise((resolve) => execFile('git', ['-C', s.cwd, 'merge-tree', '--write-tree', '--name-only', base, s.branch],
+        { timeout: 8000, maxBuffer: 4 << 20 }, (err, stdout) => resolve({ code: err ? err.code : 0, stdout: stdout || '' })));
+      if (res.code !== 0 && res.code !== 1) continue; // could not tell
+      const files = res.code === 0 ? [] : res.stdout.split('\n').slice(1).filter((l) => l && !l.includes(' ')).slice(0, 12);
+      const cur = store.get(s.key);
+      if (cur.base_branch === short && JSON.stringify(cur.base_conflicts) === JSON.stringify(files)) continue;
+      emit(cur, 'base.checked', { base: short, conflicts: files, moved: true });
+      checked += 1;
+    }
+    return checked;
+  }
+
+  // Sessions shown as working whose hooks went silent: read the end of their
+  // transcript (local ones only, 64 KB at most, a few per minute) for what
+  // the hooks did not say. Evidence for the human, never a state change.
+  async function probeSilent({ max = 20 } = {}) {
+    let read = 0;
+    for (const s of store.list()) {
+      const silent = !s.archived && s.hooked && s.state === 'working' && now() - (s.last_work_ts || s.last_event_ts) >= SILENT_MS;
+      if (!silent) {
+        tails.delete(s.key);
+        aliveAt.delete(s.key);
+        continue;
+      }
+      if (!isLocal(s) || !s.transcript || read >= max) continue;
+      read += 1;
+      const tail = await transcriptTail(s.agent, s.transcript).catch(() => null);
+      const was = tails.get(s.key);
+      if (tail) tails.set(s.key, { at: now(), ...tail });
+      else tails.delete(s.key);
+      const sig = (x) => (x ? JSON.stringify([x.mtime, x.pending, x.ended]) : '');
+      if (sig(tail) !== sig(was)) broadcast({ key: s.key });
+    }
+    return read;
+  }
+  // Installed agent CLI versions against the ones the board was verified with.
+  let cliVersions = null;
+  async function checkVersions() {
+    if (!versions) return null;
+    const next = await versions().catch(() => null);
+    if (next && JSON.stringify(next) !== JSON.stringify(cliVersions)) {
+      cliVersions = next;
+      dirty.add('__quota__'); // re-sends the top-level fields
+      broadcast({});
+    }
+    return cliVersions;
+  }
+  checkVersions();
+
   const reconciler = setInterval(() => {
-    reconcile().catch(() => {});
-    settle().catch(() => {});
+    reconcile().catch(() => {}).then(() => probeSilent()).catch(() => {});
+    settle().catch(() => {}).then(() => checkBases()).catch(() => {});
+    checkVersions();
   }, 60_000);
   reconciler.unref();
 
@@ -935,6 +1228,39 @@ export function createHub({
     return { scanned: found.length, imported };
   }
 
+  // First run: a board with nothing on it imports the last week of history by
+  // itself, so the human does not have to find a button for it.
+  let firstRun = null;
+  async function importIfEmpty({ days = 7 } = {}) {
+    if (store.list().length) return null;
+    firstRun = { days, ...(await backfill({ days })) };
+    return firstRun;
+  }
+
+  // --- health: doctor's read-only checks, for the Settings dialog ---------
+  // Running them starts a few short processes (agent --version, tmux, gh), so
+  // a result is reused for a little while.
+  let healthCache = null;
+  const healthCtx = () => ({ url: hubUrl, env: settings.env(), agents, verify: false, ...health });
+  async function healthReport({ fresh = false } = {}) {
+    if (!fresh && healthCache && now() - healthCache.at < 15_000) return healthCache;
+    const checks = (await localChecks(healthCtx(), health.checks))
+      .map((c) => (c.command?.startsWith('session-board ') ? { ...c, command: cli + c.command.slice('session-board'.length) } : c));
+    if (firstRun) {
+      checks.push(firstRun.imported
+        ? { id: 'history', section: 'history', status: 'ok', text: 'imported {n} past sessions from the last {days} days', vars: { n: firstRun.imported, days: firstRun.days } }
+        : { id: 'history', section: 'history', status: 'note', text: 'no past sessions from the last {days} days were found', vars: { days: firstRun.days }, fix: 'sessions appear here as soon as an agent with hooks installed starts' });
+    }
+    healthCache = { at: now(), cli, checks, failed: checks.filter((c) => c.status === 'fail').length };
+    return healthCache;
+  }
+  // Each one changes an agent's own config, so it runs only on an explicit click.
+  const doFix = fixes || {
+    'hooks:claude': () => installHooks('claude', { url: hubUrl, host: localHost || undefined, token }),
+    'hooks:codex': () => installHooks('codex', { url: hubUrl, host: localHost || undefined, token }),
+    statusline: () => installStatusline({ remember: rememberOriginal, forget: forgetOriginal, original: originalCommand }),
+  };
+
   // --- http -----------------------------------------------------------------
   function json(res, status, body) {
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
@@ -944,11 +1270,38 @@ export function createHub({
   // The board can approve commands, so a web page in the same browser must not
   // be able to drive it. Without a token we only answer requests addressed to
   // a local name (stops DNS rebinding) and refuse cross-origin ones (stops
-  // CSRF). With a token, the token is the gate.
-  function guard(req, url) {
+  // CSRF). With a token, the token is the gate: in the Authorization header
+  // (hooks, the command bridge, the CLI), or for the browser in a cookie it got
+  // in exchange for ?token= once, so the token does not stay in URLs where
+  // history and proxy logs keep it. Compared in constant time either way.
+  // The cookie is named after the token, so two hubs on one host do not
+  // overwrite each other's (cookies ignore the port).
+  const tokenCookie = token ? `session_board_${createHash('sha256').update(String(token)).digest('hex').slice(0, 12)}` : null;
+  const cookieOf = (req, name) => {
+    for (const part of String(req.headers.cookie || '').split(';')) {
+      const at = part.indexOf('=');
+      if (at > 0 && part.slice(0, at).trim() === name) {
+        try { return decodeURIComponent(part.slice(at + 1).trim()); } catch { return null; }
+      }
+    }
+    return null;
+  };
+  // SameSite treats every port on a host as one site, so a page served from
+  // another local port would still send the cookie: check the origin too.
+  const sameOrigin = (req) => {
+    const site = req.headers['sec-fetch-site'];
+    if (site && site !== 'same-origin' && site !== 'none') return false;
+    const origin = req.headers.origin;
+    if (!origin) return true;
+    try { return new URL(origin).host === req.headers.host; } catch { return false; }
+  };
+  function guard(req) {
     if (token) {
-      const header = req.headers.authorization || '';
-      return header === `Bearer ${token}` || url.searchParams.get('token') === token ? null : 401;
+      const header = String(req.headers.authorization || '');
+      if (header.startsWith('Bearer ') && sameToken(header.slice(7), token)) return null;
+      const cookie = cookieOf(req, tokenCookie);
+      if (cookie == null || !sameToken(cookie, token)) return 401;
+      return sameOrigin(req) ? null : 403;
     }
     const host = (req.headers.host || '').replace(/:\d+$/, '');
     if (!hostNames.has(host)) return 403;
@@ -969,7 +1322,7 @@ export function createHub({
     const body = async () => JSON.parse((await readBody(req)) || '{}');
 
     if (!admitted && (path.startsWith('/ingest/') || path.startsWith('/api/'))) {
-      const denied = guard(req, url);
+      const denied = guard(req);
       if (denied) return json(res, denied, { error: denied === 401 ? 'unauthorized' : 'forbidden' });
     }
 
@@ -987,7 +1340,10 @@ export function createHub({
       // The triage runner is itself an agent session; it stays off the board.
       if (payload.cwd && ignoreCwds.includes(payload.cwd)) return json(res, 200, {});
       const q = url.searchParams;
-      const tmux = q.get('tmux_pane') && q.get('tmux_socket')
+      // Codex runs hooks in a shared background server, so a terminal named
+      // in a Codex hook's environment belongs to whichever terminal started
+      // that server, not to this session. Never target it.
+      const tmux = hook[1] === 'claude' && q.get('tmux_pane') && q.get('tmux_socket')
         ? { socket: q.get('tmux_socket'), pane: q.get('tmux_pane') }
         : null;
       // A hook running inside a Claude Code cloud container names its cloud
@@ -1010,6 +1366,10 @@ export function createHub({
         return holdPermission(req, res, events[0], payload.tool_input);
       }
       const s = ingest(events);
+      // Snapshot the working tree at both edges of a turn (see snapTurn). The
+      // end is numbered now, before a queued reply below starts the next turn.
+      if (s && events.some((e) => e.type === 'turn.completed' || e.type === 'turn.failed')) snapTurn(s, 'end', s.turns).catch(() => {});
+      if (s && events.some((e) => e.type === 'prompt.submitted')) await snapTurn(s, 'start', s.turns, { wait: turnSnapshotMs }).catch(() => {});
       // Hooks are a two-way street. The answer to one can tell the agent to
       // stop, or, when its turn has just ended, hand it what the human
       // queued so that it carries on. (Claude Code; verified on 2.1.330.)
@@ -1035,8 +1395,13 @@ export function createHub({
     if (path === '/ingest/event' && req.method === 'POST') {
       // Normalized events from anything else (cloud sessions, other agents).
       const sent = await body();
+      // Only what an agent itself can report. Decisions (human.*, rules,
+      // resolved requests, queued replies, task assignments, triage notes) are
+      // made on the board's own API and never arrive this way, so a sender with
+      // the token (a cloud session, through the drop box) cannot approve its own
+      // commands or speak for the human.
       const list = (Array.isArray(sent) ? sent : [sent]).filter(
-        (e) => e && e.agent && e.session_id && typeof e.type === 'string',
+        (e) => e && e.agent && e.session_id && typeof e.type === 'string' && !DECISION_TYPE.test(e.type),
       );
       ingest(list.map(({ id, ...e }) => ({ ...e, ...(id != null ? { eid: String(id) } : {}), ts: now(), session_id: String(e.session_id) })));
       return json(res, 200, { accepted: list.length });
@@ -1159,6 +1524,22 @@ export function createHub({
       const { days } = await body();
       return json(res, 200, await backfill({ days: Number(days) > 0 ? Number(days) : 7 }));
     }
+    if (path === '/api/health' && req.method === 'GET') return json(res, 200, await healthReport({ fresh: url.searchParams.has('fresh') }));
+    if (path === '/api/health/fix' && req.method === 'POST') {
+      const { action } = await body();
+      if (!Object.hasOwn(doFix, action)) return json(res, 400, { error: 'unknown fix' });
+      if (action.startsWith('hooks:') && !hubUrl) return json(res, 409, { error: 'the hub does not know its own address; run the command instead' });
+      const out = await doFix[action]();
+      healthCache = null;
+      return json(res, 200, { ok: true, path: out?.path || null, changed: !!out?.changed });
+    }
+    if (path === '/api/health/push-test' && req.method === 'POST') return json(res, 200, await testPush(settings.env()));
+    if (path === '/api/settings' && req.method === 'GET') return json(res, 200, settings.view());
+    if (path === '/api/settings' && req.method === 'POST') {
+      const view = settings.update(await body());
+      healthCache = null;
+      return json(res, 200, view);
+    }
     if (path === '/api/cloud-scan' && req.method === 'POST') return json(res, 200, await scanCloudBranches());
     if (path === '/api/reconcile' && req.method === 'POST') {
       return json(res, 200, { lost: await reconcile(), settled: await settle() });
@@ -1175,17 +1556,48 @@ export function createHub({
       if (remember && d === 'allow') {
         const h = held.get(ids.find((id) => held.has(id)));
         const r = h && store.get(h.key).requests.find((x) => held.get(x.id) === h);
-        const wanted = remember === true ? r && { tool: r.tool, detail: r.detail, mode: 'exact' } : remember;
+        const whole = r && fullDetail(r.tool, h.input, r.detail);
+        const wanted = remember === true ? r && { tool: r.tool, detail: whole, mode: 'exact' } : remember;
         // The rule must cover the request it is being made from.
-        if (wanted && !ruleProblem(wanted) && r && ruleMatches(wanted, r.tool, r.detail)) {
+        if (wanted && !ruleProblem(wanted) && r && ruleMatches(wanted, r.tool, whole)) {
           store.addRule(wanted.tool, wanted.detail, now(), wanted.mode || 'exact');
           rules = store.rules();
+          relearn();
           rule = { tool: wanted.tool, detail: wanted.detail, mode: wanted.mode || 'exact' };
         }
       }
-      const done = ids.filter((id) => decide(id, d)).length;
+      // A drastic command is confirmed one at a time: alone it may be allowed
+      // once, but it is never merged into a decision about several.
+      const drastic = (id) => {
+        const h = held.get(id);
+        const r = h && store.get(h.key)?.requests.find((x) => x.id === id);
+        return !!r && isRisky(fullDetail(r.tool, h.input, r.detail));
+      };
+      const done = ids.filter((id) => !(d === 'allow' && ids.length > 1 && drastic(id)) && decide(id, d)).length;
       return json(res, 200, { decided: done, rule });
     }
+    if (path === '/api/learn' && req.method === 'GET') return json(res, 200, lessons());
+    if (path === '/api/learn/dismiss' && req.method === 'POST') {
+      const { id } = await body();
+      if (typeof id !== 'string' || !id) return json(res, 400, { error: 'id required' });
+      store.dismissSuggestion(id, now());
+      relearn();
+      broadcast();
+      return json(res, 200, lessons());
+    }
+
+    if (path === '/api/mutes') {
+      if (req.method === 'POST') {
+        const { project, muted } = await body();
+        if (typeof project !== 'string' || !project.trim()) return json(res, 400, { error: 'project required' });
+        store.muteProject(project.trim(), muted !== false, now());
+        mutedProjects = store.mutedProjects();
+        relearn();
+        broadcast();
+      } else if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' });
+      return json(res, 200, { projects: [...mutedProjects] });
+    }
+
     if (path === '/api/rules') {
       if (req.method === 'GET') return json(res, 200, rules);
       const { tool, detail, mode = 'exact' } = await body();
@@ -1197,7 +1609,7 @@ export function createHub({
         // Requests already waiting that the new rule covers are answered now.
         for (const [id, h] of [...held]) {
           const r = store.get(h.key).requests.find((x) => x.id === id);
-          if (r && ruleMatches({ tool, detail, mode }, r.tool, r.detail)) {
+          if (r && ruleMatches({ tool, detail, mode }, r.tool, fullDetail(r.tool, h.input, r.detail))) {
             release(id, decisionBody('allow'));
             emit(store.get(h.key), 'request.resolved', { id, decision: 'allow', by: 'standing rule' });
           }
@@ -1205,6 +1617,7 @@ export function createHub({
       } else if (req.method === 'DELETE') store.removeRule(tool, detail);
       else return json(res, 405, { error: 'method not allowed' });
       rules = store.rules();
+      relearn();
       broadcast();
       return json(res, 200, rules);
     }
@@ -1218,7 +1631,7 @@ export function createHub({
         : json(res, 410, { error: 'this request is no longer waiting on the board' });
     }
 
-    const act = path.match(/^\/api\/sessions\/([^/]+)\/(ack|unack|archive|unarchive|seen|unseen|snooze|unsnooze|events|message|diff|rule|detail|task|rename|viewed|stop)$/);
+    const act = path.match(/^\/api\/sessions\/([^/]+)\/(ack|unack|archive|unarchive|seen|unseen|snooze|unsnooze|mute|unmute|events|message|diff|rule|detail|task|rename|viewed|stop|terminal)$/);
     if (act) {
       const key = decodeURIComponent(act[1]);
       const s = store.get(key);
@@ -1250,6 +1663,14 @@ export function createHub({
           for (const r of store.get(key).requests) if (r.id && held.has(r.id)) decide(r.id, 'deny', { message: 'Stopped from session-board by the user.' });
           return json(res, 200, view(store.get(key)));
         }
+        if (verb === 'terminal') {
+          const { anyway } = await body();
+          try {
+            return json(res, 200, await openInTmux(s, { anyway: anyway === true }));
+          } catch (err) {
+            return json(res, err.status || 500, { error: err.message, ...err.extra });
+          }
+        }
         if (verb === 'rename') {
           const { title } = await body();
           if (typeof title !== 'string' || !title.trim()) return json(res, 400, { error: 'title required' });
@@ -1279,6 +1700,7 @@ export function createHub({
         const filing = {
           ack: 'human.acknowledged', unack: 'human.unacknowledged', archive: 'human.archived', unarchive: 'human.unarchived',
           seen: 'human.seen', unseen: 'human.unseen', unsnooze: 'human.unsnoozed',
+          mute: 'human.muted', unmute: 'human.unmuted',
         }[verb];
         if (filing) {
           emit(s, filing);
@@ -1288,6 +1710,19 @@ export function createHub({
     }
 
     // --- static ---------------------------------------------------------
+    // Opening the board with ?token=… once: swap it for a cookie and continue
+    // at the same address without the token in it.
+    if (req.method === 'GET' && token && url.searchParams.has('token') && sameToken(url.searchParams.get('token'), token)) {
+      url.searchParams.delete('token');
+      const secure = req.socket.encrypted || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+      res.writeHead(302, {
+        location: `/${path.replace(/^[/\\]+/, '')}${url.search || ''}`, // never //host: that would leave the board
+        'set-cookie': `${tokenCookie}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000${secure}`,
+        'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer',
+      });
+      return res.end();
+    }
     if (req.method === 'GET') {
       const rel = normalize(path === '/' ? '/index.html' : path).replace(/^(\.\.[/\\])+/, '');
       const file = join(PUBLIC, rel);
@@ -1351,11 +1786,16 @@ export function createHub({
     snapshot,
     ingest,
     reconcile,
+    probeSilent,
+    checkVersions,
     scanCodex,
     scanCloudBranches,
     settle,
+    checkBases,
     refreshPr: (key, opts) => refreshPr(store.get(key), opts),
     backfill,
+    importIfEmpty,
+    healthReport,
     decide,
     listen: (port, host) => new Promise((ok) => server.listen(port, host, () => ok(server.address()))),
     listenDropBox,
@@ -1365,6 +1805,7 @@ export function createHub({
         clearInterval(reconciler);
         clearInterval(cloudScanner);
         clearInterval(codexScanner);
+        codexApp?.close?.();
         clearTimeout(pending);
         clearTimeout(orphanTimer);
         for (const id of [...held.keys()]) release(id);

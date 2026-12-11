@@ -1,0 +1,20 @@
+{
+  "agent": "codex",
+  "version": "0.172.0",
+  "about": "The states the board derives from hooks.jsonl, session by session (the last line is a separate `codex exec` session).",
+  "states": [
+    "SessionStart:idle",
+    "UserPromptSubmit:working",
+    "PreToolUse:working",
+    "PostToolUse:working",
+    "Stop:review",
+    "UserPromptSubmit:working",
+    "PreToolUse:working",
+    "PermissionRequest:needs_input(permission)",
+    "Interrupt:idle",
+    "UserPromptSubmit:working",
+    "PreToolUse:working",
+    "Interrupt:idle",
+    "SessionEnd:ended"
+  ]
+}

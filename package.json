@@ -1,15 +1,20 @@
 {
   "name": "session-board",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "One inbox for all your coding-agent sessions (Claude Code, Codex; local and cloud)",
   "type": "module",
   "license": "MIT",
   "author": "Mira",
+  "repository": { "type": "git", "url": "git+https://github.com/Mira190/session-board.git" },
+  "homepage": "https://github.com/Mira190/session-board#readme",
+  "bugs": { "url": "https://github.com/Mira190/session-board/issues" },
+  "keywords": ["claude-code", "codex", "coding-agent", "agents", "hooks", "dashboard", "inbox", "session-manager", "cli"],
   "bin": { "session-board": "bin/session-board.js" },
-  "engines": { "node": ">=22.5" },
+  "files": ["bin/", "src/", "public/"],
+  "engines": { "node": ">=22.13" },
   "scripts": {
     "start": "node bin/session-board.js serve",
     "demo": "node bin/session-board.js demo",
-    "test": "node --test"
+    "test": "node --test --test-timeout=120000"
   }
 }

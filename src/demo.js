@@ -25,11 +25,11 @@ export async function demo(url, { speed = 1, headers = { 'content-type': 'applic
   const steps = [
     () => a('SessionStart', { source: 'startup' }),
     () => a('UserPromptSubmit', { prompt: '把登录接口改成支持 passkey，保留密码登录作为回退' }),
-    () => b('UserPromptSubmit', { prompt: 'Fix the flaky checkout integration test' }),
+    () => b('UserPromptSubmit', { prompt: 'Fix the flaky checkout integration test', permission_mode: 'bypassPermissions' }),
     () => c('UserPromptSubmit', { prompt: '把 API 文档里所有 v1 示例迁移到 v2' }),
     () => a('PreToolUse', { tool_name: 'Read', tool_input: { file_path: 'src/auth/login.ts' } }),
     () => d('UserPromptSubmit', { prompt: 'Write the migration that splits invoices.address into columns' }),
-    () => e('UserPromptSubmit', { prompt: '首页 LCP 从 3.1s 降到 2s 以内，先定位再改' }),
+    () => e('UserPromptSubmit', { prompt: '首页 LCP 从 3.1s 降到 2s 以内，先定位再改', permission_mode: 'acceptEdits' }),
     () => b('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'npm test -- checkout' } }),
     () => a('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'npm install @simplewebauthn/server' } }),
     () => a('PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'npm install @simplewebauthn/server' } }),

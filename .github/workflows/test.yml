@@ -1,12 +1,18 @@
 name: test
+
+# Pull requests, and pushes to main. A push to a PR branch is already tested
+# through its pull request, so it is not run twice.
 on:
   pull_request:
   push:
     branches: [main]
+
+# The token can read the code and nothing else; actions are pinned to commits.
 permissions: {}
+
 jobs:
   test:
-    name: test (node ${{ matrix.node }}, ${{ matrix.os }})
+    name: ${{ matrix.os }} / Node ${{ matrix.node }}
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -14,7 +20,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        node: ['22', '24']
+        # The oldest supported Node, the current LTS, and the newest release.
+        node: ['22.13.0', 'lts/*', 'latest']
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -22,6 +29,51 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ matrix.node }}
-      # no dependencies: the lockfile only pins that there are none
+      # No dependencies: the lockfile only pins that there are none.
       - run: npm ci --ignore-scripts
       - run: npm test
+      - name: Package contents
+        run: npm pack --dry-run
+
+  # Native Windows runs the suites that do not drive git working trees, tmux or
+  # POSIX paths: the reducer, rules, tasks, and the platform checks (which also
+  # exercise the real PowerShell process list). The git-based review, cloud and
+  # PR suites have not been made to run on Windows yet, so they are not run
+  # here rather than skipped inside the files.
+  windows:
+    name: windows-latest / Node lts (platform-neutral suites)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 'lts/*'
+      - run: node --test test/platform.test.js test/reduce.test.js test/rules.test.js test/tasks.test.js
+
+  # On a Node without node:sqlite the command must stop with a clear message,
+  # not an import error.
+  old-node:
+    name: ubuntu-latest / Node ${{ matrix.node }} (refuses clearly)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        node: ['18', '20', '22.12.0']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: session-board up says which Node it needs
+        shell: bash
+        run: |
+          if out=$(node bin/session-board.js up 2>&1); then echo "expected a refusal, got: $out"; exit 1; fi
+          echo "$out"
+          grep -q 'needs Node.js 22.13 or newer' <<<"$out"

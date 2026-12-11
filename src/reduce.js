@@ -2,6 +2,10 @@
 // Everything the UI shows is derived from the event log through this function,
 // so the projection can be rebuilt at any time (`session-board rebuild`).
 
+// The working tree as it was when the latest turn began: the snapshot taken
+// at its prompt, or else the one taken when the turn before it ended.
+export const turnBase = (s) => s.turn_trees?.[s.turns]?.start || s.turn_trees?.[s.turns - 1]?.end || null;
+
 export const STATES = ['working', 'needs_input', 'review', 'idle', 'failed', 'unknown', 'ended'];
 
 // Events that mean "the human has seen / handled the pending request".
@@ -41,6 +45,7 @@ function blank(ev) {
     // Filing is kept apart from state: these record what the human did with
     // the session, not what the agent is doing.
     seen_ts: 0, // when the human last looked at it
+    terminal_ts: 0, // when the human last acted in the session's own UI (typed a prompt, answered a request there)
     snoozed_until: null, // out of the queue until then, unless it needs them sooner
     acked: null, // { phase, since } before the last acknowledgement, for undo
     outgoing: null, // { text, via, ts } a reply sent from the board, not yet confirmed received
@@ -54,6 +59,9 @@ function blank(ev) {
     ahead: null, behind: null, // commits it has that the default branch lacks, and the reverse
     base_branch: null, // the repository's default branch
     base_conflicts: null, // files that would conflict merging into the default branch ([] = clean, null = unknown)
+    rebase_alert: null, // 'due' | 'open' | 'dismissed': the default branch moved and its branch now conflicts
+    rebase_ts: 0, // when that was first noticed
+    opened_pr: false, // it ran the command that opens a pull request
     git_recent: false, // committed within the "recently active" window
     listed: false, // seen in the vendor's session list (which knows its state better than git does)
     last_commit_ts: 0, // newest commit on its branch, for sessions known through git
@@ -66,6 +74,7 @@ function blank(ev) {
     title_manual: false, // the human named it; do not rename it for them
     compactions: 0, // times the agent's context was compacted
     baseline: null, // commit-ish of the working tree when the session was first seen
+    turn_trees: {}, // turn number -> { start, end }: working-tree snapshots { tree, untracked, ts } around the last two turns
     checks: [], // recent test / lint / type / build runs: { kind, cmd, ok, ts }
     last_edit_ts: 0, // last time an edit tool ran, to tell "tests passed" from "tests passed, then more edits"
     viewed: {}, // file -> content hash the human marked as reviewed
@@ -80,6 +89,7 @@ function blank(ev) {
     background: 0,
     subagents: 0,
     current_tool: null,
+    open_tool: null, // { tool, ts } a tool call whose start was reported and whose end was not yet
     last_prompt: null,
     last_message: null,
     error: null,
@@ -87,6 +97,9 @@ function blank(ev) {
     created_ts: ev.ts,
     last_event_ts: ev.ts,
     archived: false,
+    muted: false, // the human asked not to be interrupted by it (it still queues, without push or sound)
+    permission_mode: null, // what its own hooks report: default | acceptEdits | plan | auto | dontAsk | bypassPermissions
+    helpers_pending: false, // its turn ended while subagents were still running
   };
 }
 
@@ -96,7 +109,10 @@ function enter(s, phase, ts) {
     s.phase_since = ts;
   }
   if (phase !== 'failed' && phase !== 'unknown') s.error = null;
-  if (phase !== 'working') s.current_tool = null;
+  if (phase !== 'working') {
+    s.current_tool = null;
+    s.open_tool = null;
+  }
 }
 
 // Open a request, merging the duplicate reports one prompt produces
@@ -157,6 +173,19 @@ export function prProblem(pr) {
 }
 export const prAlertKey = (pr) => (prProblem(pr) ? `${pr.number}:${pr.head_sha || ''}:${prProblem(pr)}` : null);
 
+// A fresh answer to "would its branch merge cleanly into the default branch?".
+// Raised once, when the default branch moved under it and a branch that was
+// clean (or not yet checked) now conflicts; cleared when it is clean again.
+function noteBase(s, conflicts, moved, ts) {
+  const was = s.base_conflicts;
+  s.base_conflicts = Array.isArray(conflicts) ? conflicts.slice(0, 12) : null;
+  if (!s.base_conflicts?.length) s.rebase_alert = null;
+  else if (moved && !was?.length) {
+    s.rebase_alert = 'due';
+    s.rebase_ts = ts;
+  }
+}
+
 function derive(s) {
   const first = s.requests[0];
   if (first) {
@@ -208,20 +237,22 @@ export const checkKind = (command) => (typeof command === 'string' ? (CHECKS.fin
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const MAX_FILES = 300;
 
-export function summarizeToolInput(tool, input) {
+// `limit` is how much a card shows. Rules are matched with no limit (Infinity),
+// so nothing past the cut can ride along on a rule meant for its first part.
+export function summarizeToolInput(tool, input, limit = 400) {
   if (input == null) return null;
-  if (typeof input === 'string') return clip(input, 400);
-  if (typeof input.command === 'string') return clip(input.command, 400);
-  if (Array.isArray(input.command)) return clip(input.command.join(' '), 400);
+  if (typeof input === 'string') return clip(input, limit);
+  if (typeof input.command === 'string') return clip(input.command, limit);
+  if (Array.isArray(input.command)) return clip(input.command.join(' '), limit);
   if (typeof input.file_path === 'string') return input.file_path;
   if (typeof input.path === 'string') return input.path;
   if (typeof input.url === 'string') return input.url;
   if (Array.isArray(input.questions)) {
-    return clip(input.questions.map((q) => q.question).filter(Boolean).join(' / '), 400);
+    return clip(input.questions.map((q) => q.question).filter(Boolean).join(' / '), limit);
   }
-  if (typeof input.question === 'string') return clip(input.question, 400);
-  if (typeof input.description === 'string') return clip(input.description, 400);
-  return clip(JSON.stringify(input), 400);
+  if (typeof input.question === 'string') return clip(input.question, limit);
+  if (typeof input.description === 'string') return clip(input.description, limit);
+  return clip(JSON.stringify(input), limit);
 }
 
 export function reduce(prev, ev) {
@@ -239,8 +270,9 @@ export function reduce(prev, ev) {
     s.runtime = 'cloud';
   }
   if (ev.runtime) s.runtime = ev.runtime;
+  if (ev.permission_mode) s.permission_mode = ev.permission_mode;
   // Any sign of life un-archives a session, except the human's own actions.
-  if (!ev.type.startsWith('human.') && !['session.ended', 'session.lost', 'session.imported', 'session.settled', 'meta.updated', 'usage.updated', 'pr.updated', 'rule.added', 'rule.removed', 'request.resolved', 'reply.sent', 'task.assigned', 'triage.noted', 'cloud.snapshot', 'cloud.branch', 'cloud.branch.gone', 'codex.thread', 'files.attributed', 'context.compacted'].includes(ev.type)) s.archived = false;
+  if (!ev.type.startsWith('human.') && !['session.ended', 'session.lost', 'session.imported', 'session.settled', 'meta.updated', 'usage.updated', 'pr.updated', 'rule.added', 'rule.removed', 'request.resolved', 'reply.sent', 'task.assigned', 'triage.noted', 'cloud.snapshot', 'cloud.branch', 'cloud.branch.gone', 'codex.thread', 'files.attributed', 'context.compacted', 'base.checked'].includes(ev.type)) s.archived = false;
 
   const working = () => enter(s, 'working', ts);
 
@@ -272,13 +304,17 @@ export function reduce(prev, ev) {
       // "Sent" is not "received": a reply from the board counts as delivered
       // only when the agent's own hook reports that very prompt.
       if (s.outgoing && clip(d.prompt, 600) === s.outgoing.text) s.outgoing = null;
+      else s.terminal_ts = ts; // typed in the session's own terminal, not sent from the board
       s.turns += 1;
+      s.helpers_pending = false;
       s.last_prompt = clip(d.prompt, 600);
       if (!s.title && d.prompt) s.title = clip(String(d.prompt).split('\n')[0], 120);
       if (!s.first_prompt && d.prompt) s.first_prompt = clip(d.prompt, 600);
       s.background = 0;
       s.settled = null;
+      s.open_tool = null;
       s.requests = []; // the human is at the keyboard: nothing is pending
+      if (s.rebase_alert) s.rebase_alert = 'dismissed';
       working();
       break;
     }
@@ -288,6 +324,7 @@ export function reduce(prev, ev) {
         open(s, ts, 'question', d.tool, summarizeToolInput(d.tool, d.input), null, questionsOf(d.input));
       } else {
         s.current_tool = { tool: d.tool, detail: summarizeToolInput(d.tool, d.input) };
+        s.open_tool = { tool: d.tool ?? null, ts };
       }
       // Remember which files this session set out to change, so review can
       // show its own work apart from everything else in the working tree.
@@ -295,6 +332,19 @@ export function reduce(prev, ev) {
         const file = d.input?.file_path || d.input?.notebook_path;
         if (typeof file === 'string' && !s.files.includes(file) && s.files.length < MAX_FILES) s.files.push(file);
         s.last_edit_ts = ts;
+      } else {
+        // Codex edits through apply_patch, as a tool of its own or a shell command.
+        const text = typeof d.input === 'string' ? d.input : typeof d.input?.command === 'string' ? d.input.command
+          : Array.isArray(d.input?.command) ? d.input.command.join(' ') : typeof d.input?.input === 'string' ? d.input.input : '';
+        if (d.tool === 'apply_patch' || /^\s*apply_patch\b/.test(text)) {
+          for (const m of text.matchAll(/^\*\*\* (?:Update|Add|Delete) File: (.+)$/gm)) {
+            const f = m[1].trim();
+            const file = f.startsWith('/') || !s.cwd ? f : `${s.cwd}/${f}`;
+            if (!s.files.includes(file) && s.files.length < MAX_FILES) s.files.push(file);
+          }
+          s.last_edit_ts = ts;
+        }
+        if (/\bgh\s+pr\s+create\b/.test(text)) s.opened_pr = true;
       }
       working();
       break;
@@ -302,7 +352,10 @@ export function reduce(prev, ev) {
     case 'tool.finished':
       // Only the tool a request was about resolves it; parallel tool calls
       // (e.g. from subagents) leave other requests open.
-      resolve(s, { tool: d.tool });
+      // A request still open here was not decided on the board (that, or a
+      // rule, resolves it first): the human answered in the agent's own UI.
+      if (resolve(s, { tool: d.tool })) s.terminal_ts = ts;
+      if (!s.open_tool || !d.tool || s.open_tool.tool === d.tool) s.open_tool = null;
       // Keep the last few runs of anything that checks the work.
       if (d.ok !== undefined) {
         const cmd = typeof d.input?.command === 'string' ? d.input.command : Array.isArray(d.input?.command) ? d.input.command.join(' ') : null;
@@ -343,7 +396,7 @@ export function reduce(prev, ev) {
 
     case 'request.resolved':
       if (d.all) s.requests = [];
-      else resolve(s, { id: d.id, kind: d.kind, tool: d.tool });
+      else if (resolve(s, { id: d.id, kind: d.kind, tool: d.tool }) && !d.by) s.terminal_ts = ts; // reported by the agent, not decided here
       break;
 
     case 'rule.added':
@@ -358,14 +411,21 @@ export function reduce(prev, ev) {
       if (d.message) s.last_message = clip(d.message, 1200);
       s.background = d.background || 0;
       s.requests = [];
-      // With background work pending the agent will wake itself up again.
-      // Otherwise "agent says done" is not "human accepted": park for review.
-      enter(s, s.background > 0 ? 'working' : 'review', ts);
+      s.open_tool = null;
+      // With background work or subagents still running the agent is not done:
+      // the main loop can stop while its helpers carry on. Otherwise "agent
+      // says done" is not "human accepted": park for review.
+      s.helpers_pending = s.background === 0 && s.subagents > 0;
+      enter(s, s.background > 0 || s.subagents > 0 ? 'working' : 'review', ts);
       break;
 
     case 'turn.failed':
       if (d.message) s.last_message = clip(d.message, 1200);
       s.requests = [];
+      // Helpers do not outlive a failed or interrupted turn; a count left over
+      // (a missed SubagentStop) would keep every later turn out of review.
+      s.subagents = 0;
+      s.helpers_pending = false;
       enter(s, 'failed', ts);
       s.error = clip(d.error || 'unknown error', 300);
       s.rate_limited = /rate_limit|quota|billing|account_on_hold/.test(String(d.error));
@@ -373,7 +433,10 @@ export function reduce(prev, ev) {
 
     case 'turn.interrupted':
       // The human stopped it themselves; nothing to tell them.
+      s.terminal_ts = ts;
       s.requests = [];
+      s.subagents = 0;
+      s.helpers_pending = false;
       enter(s, 'idle', ts);
       break;
 
@@ -384,9 +447,15 @@ export function reduce(prev, ev) {
 
     case 'subagent.stopped':
       s.subagents = Math.max(0, s.subagents - 1);
+      // The turn already ended and the last helper just finished: now it is done.
+      if (s.helpers_pending && s.subagents === 0 && s.phase === 'working') {
+        s.helpers_pending = false;
+        enter(s, 'review', ts);
+      }
       break;
 
     case 'session.ended':
+      s.helpers_pending = false;
       s.subagents = 0;
       s.background = 0;
       s.requests = [];
@@ -403,6 +472,7 @@ export function reduce(prev, ev) {
       s.requests = [];
       s.subagents = 0;
       s.background = 0;
+      s.helpers_pending = false;
       enter(s, 'unknown', ts);
       s.error = clip(d.reason || 'agent process not found', 300);
       s.exited = true;
@@ -411,8 +481,10 @@ export function reduce(prev, ev) {
 
     case 'human.acknowledged':
       // Dismissing a PR alert is its own act: the work itself stays in review.
-      if (s.requests.some((r) => r.kind === 'pr')) s.requests = s.requests.filter((r) => r.kind !== 'pr');
-      else if (['review', 'failed', 'unknown'].includes(s.phase)) {
+      if (s.requests.some((r) => r.kind === 'pr' || r.kind === 'rebase')) {
+        s.requests = s.requests.filter((r) => r.kind !== 'pr' && r.kind !== 'rebase');
+        if (s.rebase_alert) s.rebase_alert = 'dismissed';
+      } else if (['review', 'failed', 'unknown'].includes(s.phase)) {
         s.acked = { phase: s.phase, since: s.phase_since, error: s.error };
         s.reviewed_tip = s.tip || null;
         enter(s, s.exited ? 'ended' : 'idle', ts);
@@ -452,6 +524,14 @@ export function reduce(prev, ev) {
       s.snoozed_until = null;
       break;
 
+    case 'human.muted':
+      s.muted = true;
+      break;
+
+    case 'human.unmuted':
+      s.muted = false;
+      break;
+
     case 'task.assigned':
       s.task_manual = d.task || null;
       s.task_reason = d.reason || null;
@@ -471,11 +551,12 @@ export function reduce(prev, ev) {
       s.ahead = d.ahead ?? null;
       s.behind = d.behind ?? null;
       s.base_branch = d.base || s.base_branch;
-      s.base_conflicts = d.conflicts ?? null;
+      noteBase(s, d.conflicts, !!d.base_moved, ts);
       s.git_recent = !!d.recent;
       // The branch is the record of what it changed: better than anything else we have for a cloud session.
       if (Array.isArray(d.files) && !s.cwd) s.files = d.files.slice(0, MAX_FILES);
-      if (!s.title_manual && !s.listed && !s.hooked && d.subject && !s.pr?.title) s.title = clip(d.subject, 120);
+      // Its name: the PR title when there is one (it may have arrived before the branch was found), else the commit subject.
+      if (!s.title_manual && !s.listed && !s.hooked && (s.pr?.title || d.subject)) s.title = clip(s.pr?.title || d.subject, 120);
       if (s.hooked || s.listed) break; // better sources decide its state
       s.last_message = clip(d.subject, 1200);
       gitState(s, ts);
@@ -487,6 +568,7 @@ export function reduce(prev, ev) {
       s.git_recent = false;
       if (s.hooked || s.listed) break;
       s.requests = s.requests.filter((r) => r.kind !== 'pr');
+      s.rebase_alert = null;
       if (s.pr?.state === 'merged') { enter(s, 'idle', ts); s.settled = 'merged'; } else enter(s, 'ended', ts);
       s.activity = 'gone';
       break;
@@ -548,7 +630,7 @@ export function reduce(prev, ev) {
         if (s.phase !== 'idle') enter(s, 'idle', ts);
         s.seen_ts = ts;
       }
-      if (d.bucket !== 'blocked') s.requests = s.requests.filter((r) => r.kind === 'pr');
+      if (d.bucket !== 'blocked') s.requests = s.requests.filter((r) => r.kind === 'pr' || r.kind === 'rebase');
       break;
     }
 
@@ -609,6 +691,18 @@ export function reduce(prev, ev) {
       }
       break;
 
+    case 'tree.snapshot': {
+      // Taken when a prompt is submitted ('start') and when a turn ends
+      // ('end'). Only the latest turn and the one before it are kept: the
+      // previous turn's end stands in for a start that could not be taken.
+      if (!d.tree || !Number.isInteger(d.turn)) break;
+      const keep = {};
+      for (const [n, v] of Object.entries(s.turn_trees || {})) if (Number(n) >= d.turn - 1) keep[n] = v;
+      keep[d.turn] = { ...keep[d.turn], [d.at === 'end' ? 'end' : 'start']: { tree: d.tree, untracked: d.untracked || {}, ts } };
+      s.turn_trees = keep;
+      break;
+    }
+
     case 'human.viewed':
       // hash null = "not reviewed after all"
       if (d.hash) s.viewed[d.path] = d.hash;
@@ -641,10 +735,16 @@ export function reduce(prev, ev) {
       s.usage = { ...s.usage, ...d };
       break;
 
+    case 'base.checked':
+      // The hub dry-ran merging its branch into the default branch again.
+      if (d.base) s.base_branch = d.base;
+      noteBase(s, d.conflicts, !!d.moved, ts);
+      break;
+
     default:
       break; // unknown event types are kept in the log but do not move state
   }
-  const passive = ['session.ended', 'session.lost', 'session.imported', 'session.settled', 'meta.updated', 'usage.updated', 'pr.updated', 'rule.added', 'rule.removed', 'request.resolved', 'reply.sent', 'task.assigned', 'triage.noted', 'context.compacted', 'files.attributed', 'cloud.snapshot', 'cloud.branch', 'cloud.branch.gone', 'reply.queued', 'reply.delivered', 'codex.thread'];
+  const passive = ['session.ended', 'session.lost', 'session.imported', 'session.settled', 'meta.updated', 'usage.updated', 'pr.updated', 'rule.added', 'rule.removed', 'request.resolved', 'reply.sent', 'task.assigned', 'triage.noted', 'context.compacted', 'files.attributed', 'cloud.snapshot', 'cloud.branch', 'cloud.branch.gone', 'reply.queued', 'reply.delivered', 'codex.thread', 'base.checked'];
   if (!passive.includes(ev.type) && !ev.type.startsWith('human.')) {
     s.last_work_ts = ts;
     if (ev.type !== 'heartbeat' && ev.type !== 'notification') s.hooked = true;
@@ -652,12 +752,54 @@ export function reduce(prev, ev) {
     s.imported = false;
   }
   if (s.phase !== 'failed') s.rate_limited = false;
+  // "The base moved and it now conflicts" is a request of its own, put to the
+  // human: not while the agent is mid-turn, and only until it is dismissed,
+  // answered or resolved. Whatever cleared the requests above, it stands.
+  s.requests = s.requests.filter((r) => r.kind !== 'rebase');
+  if ((s.rebase_alert === 'due' || s.rebase_alert === 'open') && s.phase !== 'working' && s.phase !== 'ended') {
+    s.rebase_alert = 'open';
+    s.requests.push({ id: null, kind: 'rebase', tool: null, detail: s.base_branch, ts: s.rebase_ts, questions: null });
+  }
   derive(s);
   // Snoozing covers what was on the table when the human snoozed. Anything
   // new (a request, a failure, a fresh result) brings the session back early.
   if (prev && ev.type !== 'human.snoozed' && (s.state !== prev.state || s.since !== prev.since)) s.snoozed_until = null;
   if (s.phase !== 'idle' && s.phase !== 'ended') s.acked = null;
   return s;
+}
+
+// How far the state on the board can be trusted. Hooks report what the agent
+// does, but not everything it does: a client where hooks do not fire, a hook
+// that failed, or a prompt raised somewhere hooks are not told about (such as a
+// subagent's permission request) all look the same from here: silence. Silence
+// only means something while the board says "working", since a working agent
+// reports every tool call. So, for a session whose own hooks report to us:
+//   confirmed    what is shown was last reported by its hooks, and nothing is overdue
+//   unconfirmed  shown as working, but no hook has arrived for SILENT_MS: it may
+//                be on a long command, or waiting on something hooks did not report
+//   lost         the process check found no agent process behind it
+// A session known only from a vendor listing or git makes no hook claim: null.
+// `alive` (process check saw it running) and `tail` (what its transcript ends
+// with, see transcripts.js) are optional evidence that explain the doubt; they
+// never make the board decide anything on the human's behalf.
+export const SILENT_MS = 3 * 60 * 1000;
+export function trustOf(s, now, { alive = null, tail = null } = {}) {
+  if (s.state === 'unknown') return { trust: 'lost', doubt: null };
+  if (!s.hooked) return { trust: null, doubt: null };
+  const heard = s.last_work_ts || s.last_event_ts;
+  // A turn that ended with background work pending is expected to be quiet.
+  if (s.state !== 'working' || s.background > 0 || now - heard < SILENT_MS) return { trust: 'confirmed', doubt: null };
+  let hint = null;
+  let tool = s.open_tool?.tool ?? null;
+  let since = s.open_tool?.ts ?? null;
+  if (tail?.pending) {
+    hint = 'tool';
+    tool = tail.pending.tool || tool;
+    since = tail.pending.ts || since;
+  } else if (tail?.ended) hint = 'ended';
+  else if (tail?.mtime > heard + 60_000) hint = 'writing';
+  else if (tool) hint = 'tool';
+  return { trust: 'unconfirmed', doubt: { heard, alive: alive ?? null, hint, tool: hint === 'tool' ? tool : null, since: hint === 'tool' ? since : null } };
 }
 
 // Attention ordering. Deliberately simple and explainable: a fixed tier per
@@ -668,9 +810,14 @@ export function attentionTier(s, now = 0) {
   if (s.snoozed_until && now < s.snoozed_until) return null;
   // Blocked agents first (a permission is the cheapest to clear), then broken
   // ones, then pull requests that need attention, then finished work.
-  if (s.state === 'needs_input') return s.waiting?.kind === 'permission' ? 0 : s.waiting?.kind === 'pr' ? 3 : 1;
+  // A branch that needs rebasing comes last of all, after the sessions that
+  // may be waiting: it is certain, but nothing is broken or blocked yet.
+  if (s.state === 'needs_input') return s.waiting?.kind === 'permission' ? 0 : s.waiting?.kind === 'pr' ? 3 : s.waiting?.kind === 'rebase' ? 6 : 1;
   if (s.state === 'failed' || s.state === 'unknown') return 2;
   if (s.state === 'review') return 4;
+  // Possibly waiting, not known to be: after everything that certainly needs
+  // the human, so a long build never pushes a real request down.
+  if (s.trust === 'unconfirmed') return 5;
   return null;
 }
 

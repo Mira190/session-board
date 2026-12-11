@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Session Board: one inbox for every coding-agent session</title>
+<meta name="description" content="See which Claude Code and Codex sessions are waiting for you, wherever they were started, and answer them in one place. Local-first, open source, no telemetry.">
+<style>
+  :root { --ink:#1d1b18; --muted:#6b665e; --bg:#faf8f4; --card:#fff; --line:#e6e1d8; --accent:#c2562f; }
+  @media (prefers-color-scheme: dark) { :root { --ink:#eeeae3; --muted:#a39e95; --bg:#181715; --card:#22201d; --line:#38352f; --accent:#e07a52; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--ink); background:var(--bg); }
+  main { max-width: 1040px; margin: 0 auto; padding: 48px 24px 80px; }
+  h1 { font-size: clamp(30px, 5vw, 48px); line-height:1.15; margin: 0 0 16px; letter-spacing: -.02em; }
+  h2 { font-size: 24px; margin: 56px 0 12px; }
+  .lede { font-size: 19px; color: var(--muted); max-width: 46ch; }
+  .cta { display:flex; flex-wrap:wrap; gap:12px; margin: 28px 0; align-items:center; }
+  code, pre { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  pre { background: var(--card); border:1px solid var(--line); border-radius:10px; padding: 12px 16px; margin:0; overflow-x:auto; }
+  a.button { display:inline-block; padding:10px 18px; border-radius:10px; background:var(--accent); color:#fff; text-decoration:none; font-weight:600; }
+  a { color: var(--accent); }
+  .shot { width:100%; border-radius:12px; border:1px solid var(--line); margin-top: 32px; }
+  .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px 20px; }
+  .card h3 { margin:0 0 6px; font-size:17px; }
+  .card p { margin:0; color:var(--muted); }
+  table { border-collapse: collapse; width:100%; font-size:15px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight:600; }
+  footer { margin-top:64px; color:var(--muted); font-size:14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Your agents are waiting on you.<br>See which one, and answer it here.</h1>
+  <p class="lede">Session Board is one inbox for every Claude Code and Codex session on your machine and in the cloud, no matter where it was started. Approve, answer, review and accept without hunting through terminals.</p>
+  <div class="cta">
+    <pre><code>npx session-board up</code></pre>
+    <a class="button" href="https://github.com/Mira190/session-board">View on GitHub</a>
+  </div>
+  <p style="color:var(--muted);margin:0">Open source (MIT). Runs on your machine. No account, no telemetry, no dependencies.</p>
+  <img class="shot" src="../docs/workbench.png" alt="The Workbench: a queue of sessions ordered by who needs you first, with the selected one's request on the right">
+
+  <h2>Where the time goes when you run many agents</h2>
+  <div class="grid">
+    <div class="card"><h3>Who is waiting?</h3><p>Hooks put every session's state in one queue, ordered by who should be handled first. Crashed ones are marked Lost, not left as "Working".</p></div>
+    <div class="card"><h3>Answer without switching</h3><p>Approve or deny permissions, answer multiple-choice questions, reply, stop a session, all from the board. The terminal still works too; whichever answers first counts.</p></div>
+    <div class="card"><h3>Decide once</h3><p>The same request from ten sessions is one card. Make it a standing rule if you like. Drastic commands are never merged and never become rules.</p></div>
+    <div class="card"><h3>Review faster</h3><p>See whether tests ran and passed, every change since the session started (shell edits included), and tick files off as you go.</p></div>
+    <div class="card"><h3>It learns how you work</h3><p>After a week it proposes rules for what you always approve and shows how long agents spent waiting for you. Nothing changes until you accept.</p></div>
+    <div class="card"><h3>Away from the desk</h3><p>A phone push when a session is blocked and no board is open. Command text stays out of the push unless you turn it on.</p></div>
+  </div>
+
+  <h2>How it compares</h2>
+  <table>
+    <tr><th></th><th>Session Board</th><th>Agent-first desktop apps</th><th>Vendor session lists</th></tr>
+    <tr><td>Sessions started anywhere (any terminal, IDE, cloud)</td><td>Yes, live</td><td>Mostly the ones they start</td><td>Their own agent only</td></tr>
+    <tr><td>Claude Code and Codex together</td><td>Yes</td><td>Often</td><td>No</td></tr>
+    <tr><td>Approve from one queue, with standing rules</td><td>Yes</td><td>Per session</td><td>Per session</td></tr>
+    <tr><td>Install</td><td>One command, no dependencies</td><td>Desktop app</td><td>Built in</td></tr>
+  </table>
+
+  <h2>Safe by default</h2>
+  <p>The board listens on <code>127.0.0.1</code> only, refuses cross-site requests, and will not start on another address without a token. Agents can read it through a read-only MCP server; deciding stays with you. Cloud sessions report through a write-only drop box that can add cards but cannot read anything or decide anything. See <a href="https://github.com/Mira190/session-board/blob/HEAD/SECURITY.md">SECURITY.md</a>.</p>
+
+  <footer>Claude and Claude Code are trademarks of Anthropic; Codex is a trademark of OpenAI. Session Board is independent and not affiliated with either.</footer>
+</main>
+</body>
+</html>

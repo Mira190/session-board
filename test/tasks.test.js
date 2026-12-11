@@ -98,3 +98,84 @@ test('a shared branch joins sessions that followed one another, not ones that ra
   m = groupTasks([at('a', 100, 300), at('b', 200, 400, { task_manual: 'a' })]);
   assert.deepEqual(m.get('a').why, ['manual']);
 });
+
+test('one session writes, another only reads: one task, with author and reviewer roles and the reason for each', () => {
+  const at = (key, from, to, over = {}) => ({ key, created_ts: from, last_work_ts: to, repo: 'api', branch: 'feat/x', title: `distinct work number ${key}`, hooked: true, turns: 1, phase: 'working', files: [], checks: [], ...over });
+  const edited = { files: ['/w/api/a.js'], last_edit_ts: 150 };
+  // Side by side on one branch: the writer and a reviewer that ran the tests.
+  let m = groupTasks([at('a', 100, 300, edited), at('b', 200, 400, { checks: [{ kind: 'test', ok: true }] })]);
+  assert.deepEqual([m.get('b').id, m.get('b').why], ['task:a', ['review']]);
+  assert.deepEqual(m.get('a').roles, { a: { role: 'author', why: 'edited' }, b: { role: 'reviewer', why: 'checks' } });
+  // Both wrote at once: parallel workers, still not one task.
+  m = groupTasks([at('a', 100, 300, edited), at('b', 200, 400, edited)]);
+  assert.equal(m.get('b').size, 1);
+  // Nothing done yet: no evidence either way, so no pairing.
+  m = groupTasks([at('a', 100, 300, edited), at('b', 200, 400)]);
+  assert.equal(m.get('b').size, 1, 'a session that has only just started is not called a reviewer');
+  // Being asked to review is the weakest sign, but enough with nothing against it.
+  m = groupTasks([at('a', 100, 300, edited), at('b', 200, 400, { title: 'Review the retry change on this branch' })]);
+  assert.deepEqual(m.get('b').roles.b, { role: 'reviewer', why: 'asked' });
+  // ...and it never outweighs edits: asked to review, but it edited, so it is a parallel writer.
+  m = groupTasks([at('a', 100, 300, edited), at('b', 200, 400, { ...edited, title: 'Review and fix the retry change' })]);
+  assert.equal(m.get('b').size, 1);
+  // Opening the pull request makes the author; a finished turn with no edits makes the reviewer.
+  m = groupTasks([at('a', 100, 300, { opened_pr: true }), at('b', 200, 400, { phase: 'review' })]);
+  assert.deepEqual(m.get('a').roles, { a: { role: 'author', why: 'opened_pr' }, b: { role: 'reviewer', why: 'read' } });
+  // Followed one another: the reviewer is still labelled as such.
+  m = groupTasks([at('a', 100, 200, edited), at('b', 300, 400, { phase: 'idle' })]);
+  assert.deepEqual([m.get('b').why, m.get('b').roles.b.role], [['review'], 'reviewer']);
+  // Asked about "PR #12" from the default branch, edited nothing: reviewer of whoever wrote PR #12.
+  m = groupTasks([at('a', 100, 300, { ...edited, pr: { number: 12 } }), at('b', 200, 400, { branch: 'main', title: 'Look at PR #12 and tell me what is wrong' })]);
+  assert.deepEqual([m.get('b').id, m.get('b').roles.b], ['task:a', { role: 'reviewer', why: 'pr_ref' }]);
+  m = groupTasks([at('a', 100, 300, { ...edited, pr: { number: 12 } }), at('b', 200, 400, { branch: 'main', repo: 'web', title: 'Look at PR #12 and tell me what is wrong' })]);
+  assert.equal(m.get('b').size, 1, 'PR #12 of another repository is another pull request');
+  // Pulled out by hand: no pairing.
+  m = groupTasks([at('a', 100, 300, edited), at('b', 200, 400, { checks: [{ kind: 'test', ok: true }], task_manual: 'solo' })]);
+  assert.deepEqual([m.get('b').size, m.get('a').roles], [1, null]);
+});
+
+test('after the default branch moves, a sibling branch that now conflicts gets a rebase card; a clean one does not', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, writeFileSync, realpathSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const git = (cwd, ...a) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { encoding: 'utf8' }).trim();
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sb-rebase-')));
+  const repo = join(root, 'repo');
+  execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+  writeFileSync(join(repo, 'app.txt'), 'v1\n'); writeFileSync(join(repo, 'other.txt'), 'o\n');
+  git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'init');
+  const wt = (name, file, text) => {
+    const dir = join(root, name);
+    git(repo, 'worktree', 'add', '-q', '-b', name, dir);
+    writeFileSync(join(dir, file), text); git(dir, 'commit', '-qam', name);
+    return dir;
+  };
+  const clash = wt('feat-clash', 'app.txt', 'v1 changed on the branch\n');
+  const clean = wt('feat-clean', 'other.txt', 'o changed\n');
+
+  const hub = createHub({ localHost: 'laptop', github: { findPr: async () => null } });
+  const { port } = await hub.listen(0, '127.0.0.1');
+  const hook = (id, cwd, name, extra = {}) => fetch(`http://127.0.0.1:${port}/ingest/claude?host=laptop`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session_id: id, cwd, hook_event_name: name, ...extra }),
+  });
+  for (const [id, cwd] of [['c1', clash], ['c2', clean]]) {
+    await hook(id, cwd, 'UserPromptSubmit', { prompt: `work in ${id} on its own branch` });
+    await hook(id, cwd, 'Stop', { last_assistant_message: 'done' });
+  }
+  const s = (id) => hub.store.get(`claude:${id}`);
+  for (let i = 0; i < 300 && !(s('c1').branch && s('c2').branch); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(await hub.checkBases(), 0, 'the first look only notes where the default branch is');
+  assert.equal(await hub.checkBases(), 0, 'nothing moved, nothing to check');
+
+  // Another branch is merged into main and it touched app.txt too.
+  git(repo, 'commit', '-qm', 'merged elsewhere', '--allow-empty');
+  writeFileSync(join(repo, 'app.txt'), 'v2 from the merged pull request\n'); git(repo, 'commit', '-qam', 'Merge PR #3');
+  assert.equal(await hub.checkBases(), 2);
+  assert.deepEqual([s('c1').state, s('c1').waiting?.kind, s('c1').base_conflicts, s('c1').base_branch], ['needs_input', 'rebase', ['app.txt'], 'main']);
+  assert.deepEqual([s('c2').state, s('c2').base_conflicts], ['review', []], 'merges cleanly: no card');
+  const row = (await (await fetch(`http://127.0.0.1:${port}/api/sessions`)).json()).sessions.find((x) => x.key === 'claude:c1');
+  assert.equal(row.waiting.capability, 'message', 'answered by sending it a message, which the board does only on a click');
+  assert.equal(await hub.checkBases(), 0, 'the same answer is not recorded twice');
+  await hub.close();
+});

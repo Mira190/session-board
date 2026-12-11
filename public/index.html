@@ -18,10 +18,11 @@
     </div>
     <input id="filter" type="search" placeholder="Filter sessions… (/)" data-i18n-placeholder="Filter sessions… (/)" aria-label="Filter sessions" data-i18n-aria-label="Filter sessions">
     <button id="rules" title="Commands that are auto-allowed in every session" data-i18n-title="Commands that are auto-allowed in every session">Auto rules 0</button>
-    <button id="backfill" title="Import sessions that existed before the hooks were installed, from their history files" data-i18n-title="Import sessions that existed before the hooks were installed, from their history files" data-i18n="Import history">Import history</button>
+    <button id="learn" title="Suggestions learned from what you decide, and last week's numbers" data-i18n-title="Suggestions learned from what you decide, and last week's numbers" data-i18n="Learned">Learned</button>
     <label><input type="checkbox" id="notify"> <span data-i18n="Desktop notifications">Desktop notifications</span></label>
     <label><input type="checkbox" id="sound"> <span data-i18n="Sound">Sound</span></label>
     <button id="settings" title="Settings" data-i18n-title="Settings" aria-label="Settings" data-i18n-aria-label="Settings">⚙</button>
+    <span id="cli-notice" class="cli-notice" hidden></span>
     <span id="conn" class="conn">Connecting…</span>
   </div>
 </header>
@@ -34,14 +35,15 @@
       <div class="you"></div>
       <div class="agents"></div>
     </div>
-    <p class="legend" data-i18n="Whoever is at their own desk needs nothing from you. Whoever walks over and queues at your desk is waiting for you; the one at the front needs you most. When the queue is full, the rest raise a red flag at their desks. Finished work goes into your in-tray. Each room is a project. Click anyone to handle it on the right.">Whoever is at their own desk needs nothing from you. Whoever walks over and queues at your desk is waiting for you; the one at the front needs you most. When the queue is full, the rest raise a red flag at their desks. Finished work goes into your in-tray. Each room is a project. Click anyone to handle it on the right.</p>
+    <p class="legend" data-i18n="Whoever is at their own desk needs nothing from you. Whoever walks over and queues at your desk is waiting for you; the one at the front needs you most. When the queue is full, the rest raise a red flag at their desks. An amber “?” on a desk means its hooks have gone silent: it may be waiting for you in its own terminal. Finished work goes into your in-tray. Each room is a project. Click anyone to handle it on the right.">Whoever is at their own desk needs nothing from you. Whoever walks over and queues at your desk is waiting for you; the one at the front needs you most. When the queue is full, the rest raise a red flag at their desks. An amber “?” on a desk means its hooks have gone silent: it may be waiting for you in its own terminal. Finished work goes into your in-tray. Each room is a project. Click anyone to handle it on the right.</p>
   </div>
   <section id="bench" aria-live="polite"></section>
 </main>
 <div id="toast" role="status" hidden></div>
 <dialog id="rules-dialog"><article></article></dialog>
+<dialog id="learn-dialog"><article></article></dialog>
 <dialog id="settings-dialog"><article></article></dialog>
-<footer><kbd>N</kbd> <span data-i18n="Next waiting">Next waiting</span> <kbd>A</kbd> <span data-i18n="Allow">Allow</span> <kbd>D</kbd> <span data-i18n="Deny">Deny</span> <kbd>E</kbd> <span data-i18n="Accepted">Accepted</span> <kbd>R</kbd> <span data-i18n="Reply">Reply</span> <kbd>/</kbd> <span data-i18n="Filter">Filter</span></footer>
+<footer><kbd>N</kbd> <span data-i18n="Next waiting">Next waiting</span> <kbd>A</kbd> <span data-i18n="Allow">Allow</span> <kbd>D</kbd> <span data-i18n="Deny">Deny</span> <kbd>E</kbd> <span data-i18n="Accepted">Accepted</span> <kbd>R</kbd> <span data-i18n="Reply">Reply</span> <kbd>/</kbd> <span data-i18n="Filter">Filter</span> <span id="legend" class="legend-tones" aria-label="What the colours mean" data-i18n-aria-label="What the colours mean"></span></footer>
 <script type="module" src="/app.js"></script>
 </body>
 </html>
