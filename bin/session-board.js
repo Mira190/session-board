@@ -9,6 +9,14 @@ if (nodeTooOld() && !['hook', 'statusline'].includes(process.argv[2])) {
     'Install a current LTS from https://nodejs.org (or with your version manager, e.g. `nvm install --lts`), then run it again.');
   process.exit(1);
 }
+// node:sqlite still prints an ExperimentalWarning on every start. It is noise
+// to someone running the board, so that one warning is dropped; every other
+// warning is printed as Node would.
+process.removeAllListeners('warning');
+process.on('warning', (w) => {
+  if (w.name === 'ExperimentalWarning' && /SQLite/i.test(w.message)) return;
+  console.warn(`${w.name}: ${w.message}`);
+});
 const { parseArgs } = await import('node:util');
 const { homedir, hostname } = await import('node:os');
 const { join } = await import('node:path');

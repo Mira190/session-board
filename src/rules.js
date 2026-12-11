@@ -17,6 +17,14 @@ const OPEN_ENDED = new Set([
   'ruby', 'perl', 'php', 'npx', 'pnpx', 'bunx', 'uvx', 'ssh', 'docker', 'kubectl', 'make', 'time', 'nohup', 'watch',
 ]);
 
+// These take their real work from later arguments (-exec, an inline script, a
+// command to run), so no prefix of them is a kind of command.
+const NO_KIND = new Set(['find', 'awk', 'gawk', 'mawk', 'sed', 'xargs', 'parallel']);
+// The second word must name what the command does, not set an option or a
+// variable that changes what it runs ("git -c core.pager=…", "env FOO=1 …",
+// "bash -c", "npx -y").
+const looseSecond = (w0, w1) => !w1 || w1.includes('=') || (w1.startsWith('-') && (OPEN_ENDED.has(w0) || w0 === 'git'));
+
 const words = (detail) => detail.trim().split(/\s+/);
 
 // The "kind of command": its first two words (one, if that is all there is).
@@ -26,7 +34,8 @@ export function stemOf(detail) {
   const w = words(detail);
   if (!w[0] || w[0].includes('=')) return null; // leading VAR=value
   if (w.length === 1) return null; // nothing varies: that is an exact rule
-  if (OPEN_ENDED.has(w[0])) return w.length > 2 && !w[1].startsWith('-') ? `${w[0]} ${w[1]}` : null;
+  if (NO_KIND.has(w[0]) || looseSecond(w[0], w[1])) return null;
+  if (OPEN_ENDED.has(w[0])) return w.length > 2 ? `${w[0]} ${w[1]}` : null;
   return `${w[0]} ${w[1]}`;
 }
 
@@ -38,8 +47,10 @@ export function ruleProblem({ tool, detail, mode = 'exact' }) {
   if (mode === 'prefix') {
     if (CHAIN.test(detail)) return 'a rule for a kind of command cannot contain ; & | < > or $(';
     const w = words(detail);
-    if (w.length < 2 && OPEN_ENDED.has(w[0])) return `"${w[0]} …" would allow running anything`;
+    if (w[0].includes('=')) return 'a rule for a kind of command cannot start with a variable';
+    if ((w.length < 2 && OPEN_ENDED.has(w[0])) || NO_KIND.has(w[0])) return `"${w[0]} …" would allow running anything`;
     if (w.length < 2) return 'a rule for a kind of command needs at least two words';
+    if (looseSecond(w[0], w[1])) return `"${w[0]} ${w[1]} …" would allow running anything`;
   }
   return null;
 }

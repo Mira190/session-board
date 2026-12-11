@@ -102,7 +102,7 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
   // Is this exactly the thing that was queued, still open?
   const stillOpen = (i, s) => {
     const kind = s && attentionKind(s);
-    return !!kind && kind === i.kind && sigOf(kind, s) === i.sig && (i.wid == null || s.waiting?.id == null || s.waiting.id === i.wid) && !held(s);
+    return !!kind && kind === i.kind && sigOf(kind, s) === i.sig && (i.wid == null || s.waiting?.id == null || s.waiting.id === i.wid) && !held(s) && !s.muted;
   };
   const sessionOf = (key) => current?.(key) ?? latest.get(key);
 

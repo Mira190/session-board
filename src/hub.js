@@ -9,11 +9,15 @@ import { basename, extname, isAbsolute, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.js';
 import { fromHook } from './adapters/hooks.js';
-import { attentionQueue, prAlertKey, trustOf, SILENT_MS, turnBase } from './reduce.js';
+import { attentionQueue, prAlertKey, trustOf, SILENT_MS, turnBase, summarizeToolInput, isRisky } from './reduce.js';
 import { liveAgents, orphanReason, livenessOf } from './reconcile.js';
 import { scanHistory, usageFor, transcriptTail } from './transcripts.js';
 import { createGitHub } from './github.js';
 import { ruleMatches, ruleProblem, stemOf } from './rules.js';
+
+// Event types that record a decision or speak for the human. They are only
+// ever written by the board itself, never accepted from outside.
+const DECISION_TYPE = /^(human\.|rule\.|request\.resolved$|reply\.(queued|sent)$|task\.assigned$|triage\.noted$)/;
 import { createNotifier, testPush } from './notify.js';
 import { createSettings } from './settings.js';
 import { localChecks } from './doctor.js';
@@ -426,7 +430,7 @@ export function createHub({
   let mutedProjects = store.mutedProjects();
   const mutedBy = (s) => (s.muted ? 'session' : mutedProjects.has(projectOf(s)) ? 'project' : null);
   // Before anything is pushed it is checked against the session as stored now.
-  const push = notifier || createNotifier({ env: () => settings.env(), boardUrl, isPresent: present, held: heldByLimit, current: (key) => store.get(key), clock: () => new Date(now()) });
+  const push = notifier || createNotifier({ env: () => settings.env(), boardUrl, isPresent: present, held: (s) => heldByLimit(s) || !!mutedBy(s), current: (key) => store.get(key), clock: () => new Date(now()) });
   store.onChange((s) => push.consider(mutedBy(s) ? { ...s, muted: true } : s));
   // What the board has learned from how the human works (see learn.js).
   // Recomputed at most once a minute, or right after something it depends on changes.
@@ -680,6 +684,8 @@ export function createHub({
     emit(s, 'request.resolved', { id, decision, by: 'human' });
     return true;
   }
+  // The whole text of a waiting request, as rules must see it.
+  const fullDetail = (tool, input, fallback) => (input ? summarizeToolInput(tool, input, Infinity) : null) ?? fallback;
   function holdPermission(req, res, event, input) {
     const id = randomUUID().slice(0, 8);
     issued.add(id);
@@ -687,8 +693,13 @@ export function createHub({
     const s = ingest([event]);
     if (!s) return json(res, 200, {});
     const asked = s.requests.find((r) => r.id === id);
-    const standing = asked && rules.some((r) => ruleMatches(r, asked.tool, asked.detail));
-    if ((event.data.tool && s.auto_allow.includes(event.data.tool)) || standing) {
+    // Rules are matched against the whole command, not the clipped summary the
+    // card shows: otherwise anything past the cut would ride along unseen.
+    const detail = asked ? fullDetail(asked.tool, input, asked.detail) : null;
+    const standing = asked && rules.some((r) => ruleMatches(r, asked.tool, detail));
+    // "Allow this tool for this session" never covers a command that looks drastic.
+    const perSession = event.data.tool && s.auto_allow.includes(event.data.tool) && !isRisky(detail ?? summarizeToolInput(event.data.tool, input, Infinity));
+    if (perSession || standing) {
       emit(s, 'request.resolved', { id, decision: 'allow', by: standing ? 'standing rule' : 'rule' });
       return json(res, 200, decisionBody('allow'));
     }
@@ -1384,8 +1395,13 @@ export function createHub({
     if (path === '/ingest/event' && req.method === 'POST') {
       // Normalized events from anything else (cloud sessions, other agents).
       const sent = await body();
+      // Only what an agent itself can report. Decisions (human.*, rules,
+      // resolved requests, queued replies, task assignments, triage notes) are
+      // made on the board's own API and never arrive this way, so a sender with
+      // the token (a cloud session, through the drop box) cannot approve its own
+      // commands or speak for the human.
       const list = (Array.isArray(sent) ? sent : [sent]).filter(
-        (e) => e && e.agent && e.session_id && typeof e.type === 'string',
+        (e) => e && e.agent && e.session_id && typeof e.type === 'string' && !DECISION_TYPE.test(e.type),
       );
       ingest(list.map(({ id, ...e }) => ({ ...e, ...(id != null ? { eid: String(id) } : {}), ts: now(), session_id: String(e.session_id) })));
       return json(res, 200, { accepted: list.length });
@@ -1540,16 +1556,24 @@ export function createHub({
       if (remember && d === 'allow') {
         const h = held.get(ids.find((id) => held.has(id)));
         const r = h && store.get(h.key).requests.find((x) => held.get(x.id) === h);
-        const wanted = remember === true ? r && { tool: r.tool, detail: r.detail, mode: 'exact' } : remember;
+        const whole = r && fullDetail(r.tool, h.input, r.detail);
+        const wanted = remember === true ? r && { tool: r.tool, detail: whole, mode: 'exact' } : remember;
         // The rule must cover the request it is being made from.
-        if (wanted && !ruleProblem(wanted) && r && ruleMatches(wanted, r.tool, r.detail)) {
+        if (wanted && !ruleProblem(wanted) && r && ruleMatches(wanted, r.tool, whole)) {
           store.addRule(wanted.tool, wanted.detail, now(), wanted.mode || 'exact');
           rules = store.rules();
           relearn();
           rule = { tool: wanted.tool, detail: wanted.detail, mode: wanted.mode || 'exact' };
         }
       }
-      const done = ids.filter((id) => decide(id, d)).length;
+      // A drastic command is confirmed one at a time: alone it may be allowed
+      // once, but it is never merged into a decision about several.
+      const drastic = (id) => {
+        const h = held.get(id);
+        const r = h && store.get(h.key)?.requests.find((x) => x.id === id);
+        return !!r && isRisky(fullDetail(r.tool, h.input, r.detail));
+      };
+      const done = ids.filter((id) => !(d === 'allow' && ids.length > 1 && drastic(id)) && decide(id, d)).length;
       return json(res, 200, { decided: done, rule });
     }
     if (path === '/api/learn' && req.method === 'GET') return json(res, 200, lessons());
@@ -1585,7 +1609,7 @@ export function createHub({
         // Requests already waiting that the new rule covers are answered now.
         for (const [id, h] of [...held]) {
           const r = store.get(h.key).requests.find((x) => x.id === id);
-          if (r && ruleMatches({ tool, detail, mode }, r.tool, r.detail)) {
+          if (r && ruleMatches({ tool, detail, mode }, r.tool, fullDetail(r.tool, h.input, r.detail))) {
             release(id, decisionBody('allow'));
             emit(store.get(h.key), 'request.resolved', { id, decision: 'allow', by: 'standing rule' });
           }

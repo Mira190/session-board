@@ -237,20 +237,22 @@ export const checkKind = (command) => (typeof command === 'string' ? (CHECKS.fin
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const MAX_FILES = 300;
 
-export function summarizeToolInput(tool, input) {
+// `limit` is how much a card shows. Rules are matched with no limit (Infinity),
+// so nothing past the cut can ride along on a rule meant for its first part.
+export function summarizeToolInput(tool, input, limit = 400) {
   if (input == null) return null;
-  if (typeof input === 'string') return clip(input, 400);
-  if (typeof input.command === 'string') return clip(input.command, 400);
-  if (Array.isArray(input.command)) return clip(input.command.join(' '), 400);
+  if (typeof input === 'string') return clip(input, limit);
+  if (typeof input.command === 'string') return clip(input.command, limit);
+  if (Array.isArray(input.command)) return clip(input.command.join(' '), limit);
   if (typeof input.file_path === 'string') return input.file_path;
   if (typeof input.path === 'string') return input.path;
   if (typeof input.url === 'string') return input.url;
   if (Array.isArray(input.questions)) {
-    return clip(input.questions.map((q) => q.question).filter(Boolean).join(' / '), 400);
+    return clip(input.questions.map((q) => q.question).filter(Boolean).join(' / '), limit);
   }
-  if (typeof input.question === 'string') return clip(input.question, 400);
-  if (typeof input.description === 'string') return clip(input.description, 400);
-  return clip(JSON.stringify(input), 400);
+  if (typeof input.question === 'string') return clip(input.question, limit);
+  if (typeof input.description === 'string') return clip(input.description, limit);
+  return clip(JSON.stringify(input), limit);
 }
 
 export function reduce(prev, ev) {
@@ -420,6 +422,10 @@ export function reduce(prev, ev) {
     case 'turn.failed':
       if (d.message) s.last_message = clip(d.message, 1200);
       s.requests = [];
+      // Helpers do not outlive a failed or interrupted turn; a count left over
+      // (a missed SubagentStop) would keep every later turn out of review.
+      s.subagents = 0;
+      s.helpers_pending = false;
       enter(s, 'failed', ts);
       s.error = clip(d.error || 'unknown error', 300);
       s.rate_limited = /rate_limit|quota|billing|account_on_hold/.test(String(d.error));
@@ -429,6 +435,8 @@ export function reduce(prev, ev) {
       // The human stopped it themselves; nothing to tell them.
       s.terminal_ts = ts;
       s.requests = [];
+      s.subagents = 0;
+      s.helpers_pending = false;
       enter(s, 'idle', ts);
       break;
 
