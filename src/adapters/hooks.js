@@ -30,6 +30,9 @@ export function fromHook(agent, p, { host, runtime, now = Date.now(), seq = null
     transcript: p.transcript_path || null,
     ...(cloudId ? { cloud_id: cloudId, runtime: 'cloud' } : {}),
     ...(seq != null ? { seq, source } : {}),
+    // Every Claude Code hook says which permission mode the session runs in.
+    // A session that approves everything by itself is worth knowing about.
+    ...(typeof p.permission_mode === 'string' && p.permission_mode ? { permission_mode: p.permission_mode.slice(0, 40) } : {}),
   };
   // Events that carry an id of their own can be recognised if delivered twice.
   const eid = p.tool_use_id && /ToolUse/.test(p.hook_event_name) ? `${p.hook_event_name}:${p.tool_use_id}`

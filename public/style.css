@@ -75,6 +75,9 @@ main[data-view="board"] .group { flex: 1 1 0; min-width: 0; background: var(--pa
 .meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
 .badge { font-weight: 600; border-radius: 5px; padding: 0 6px; color: #fff; background: var(--codex); }
 .badge.claude { background: var(--claude); }
+.mode { border: 1px solid currentColor; border-radius: 5px; padding: 0 5px; opacity: .8; }
+.mode.risky { color: #c2410c; opacity: 1; font-weight: 600; }
+.muted { opacity: .7; }
 @media (prefers-color-scheme: dark) { .badge { color: #171614; } }
 .where { overflow-wrap: anywhere; }
 .title { font-weight: 600; margin: 4px 0 2px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
@@ -251,7 +254,7 @@ main[data-view="office"] #office { display: block; }
 .rollup:empty { display: none; }
 .card.batch { cursor: default; border-color: var(--urgent); background: color-mix(in srgb, var(--urgent) 6%, var(--card)); }
 .peek.code { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--ink); }
-dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--ink); width: min(640px, calc(100vw - 32px)); max-height: 80vh; padding: 0; }
+dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--ink); width: min(640px, calc(100vw - 32px)); max-height: 80vh; overflow: auto; padding: 0; }
 dialog::backdrop { background: rgba(0,0,0,.45); }
 dialog article { padding: 18px 20px; }
 dialog h3 { margin: 0 0 6px; font-size: 16px; }
@@ -448,3 +451,12 @@ ul.health .is-fail .mark, ul.health .is-fail > div > span:first-child { color: v
   .phone-more > summary { font-size: 14px; padding: 12px 0; }
   pre.diff { max-height: 60vh; }
 }
+#learn.fresh { border-color: var(--claude); color: var(--claude); font-weight: 600; }
+#learn-dialog article { max-width: 640px; }
+.suggestions { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
+.suggestion { border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 8px; padding: 10px 12px; }
+.suggestion p { margin: 4px 0; }
+.suggestion pre { margin: 6px 0; padding: 8px; border-radius: 6px; background: color-mix(in srgb, currentColor 7%, transparent); font-size: 12px; overflow-x: auto; }
+.insights { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; margin: 0 0 8px; }
+.insights dt { opacity: .75; }
+.insights dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }

@@ -137,6 +137,9 @@ A few behaviors worth knowing:
 - **Sent is not delivered.** A message sent from the board only counts as delivered once the agent itself reports receiving the same sentence; with no confirmation after 20 seconds it is marked "not delivered".
 - **You cannot type into a terminal stopped at a confirmation prompt.** Text plus Enter would then be taken as the answer to that prompt, so the board refuses and asks you to handle the request first.
 - **It interrupts you only for things that block the agent.** Permissions, questions, failures and Lost sessions notify you; finished work awaiting review only adds to the count.
+- **Mute a session, or a whole project.** A muted session still queues and keeps its unseen dot, but never pushes to your phone or beeps. Muting a project also covers sessions started in it later, and survives a hub restart. Unmuting does not replay what you missed; only something new notifies again.
+- **Permission mode on the card.** Claude Code's hooks report the mode each session runs in. Sessions that act without asking show a badge (`Auto-accepts edits`, `Auto mode`), and the ones that skip approval entirely (`Does not ask`, `Approves everything itself`) are marked in red, because nothing from them will ever reach the board to approve.
+- **Not "done" while its subagents still run.** If the main turn ends while subagents are still working, the session stays in Working and moves to To review only when the last one stops.
 
 ## States, colours, and how sure the board is
 
@@ -192,7 +195,7 @@ A person can closely watch only a handful of sessions, so once the scale goes up
   ![The Workbench with 150 sessions](docs/workbench-fleet.png)
 
   *The end of the queue with 150 sessions: the 56 working ones are folded into one line per project.*
-- **Filter**: press `/` and type a project, title, machine or branch; all three views are filtered at the same time.
+- **Filter**: press `/` and type a project, title, machine, branch, PR number, or words from the last prompt, the last reply or the pending command; all three views are filtered at the same time.
 - **The Office has one room per project**: each room is labeled with how many are waiting for you, how many are to review, and how many are working. Past 16 sessions the desks automatically become compact. Your desk and the queue stay fixed at the top, the queue takes at most two rows, those that do not fit raise a red flag at their own desks, and the end of the queue shows how many more there are.
 
 Three things were done for performance: the live updates sent to the browser now carry only the sessions that changed; the page redraws only the cards whose content changed; and the PRs of one repository are queried together, with git subprocesses limited in concurrency.
@@ -243,6 +246,17 @@ The unit in your head is the task, while agents run sessions. The board groups s
 - **Grouped wrongly**: click "Split this session off". You can also merge two sessions into one task manually through the API.
 
 This is inference, not fact: two sessions that happen to use the same instruction for different things will also be grouped together, and you have to split them.
+
+## Learned: the board adapts to how you work
+
+The board watches what you decide and, once a pattern is clear, proposes a change under **Learned** in the header. It never applies one by itself: each proposal says what it was learned from, takes one click to accept, and **Not this** keeps it from coming back.
+
+- **Always allow what you always allow.** A command you approved at least 4 times in at least 2 sessions over the last 30 days, never refusing it, and still in the last 14 days, is offered as a standing rule. When the arguments vary (`npm test -- auth`, `npm test -- cart`) it is offered as a rule for the kind of command (`npm test …`). Approvals given in the terminal count too, approvals made by rules do not. The usual guardrails hold: anything that looks drastic is never offered, and neither is anything you refused even once. Undoing the rule under Auto rules brings the proposal back.
+- **Stop being asked what you always refuse.** A request refused at least 3 times and never allowed is offered as an entry for Claude Code's own deny list (`permissions.deny` in `~/.claude/settings.json` or the project's `.claude/settings.json`), so the agent is refused without asking you. The board only shows the snippet to copy; it does not edit your agent's settings.
+- **Mute what you keep putting off.** A project whose sessions you snoozed 3 times in a week is offered for muting.
+- **The last 7 days in numbers**: how many requests were decided on the board, in the terminal and by rules (the clicks the rules saved), how long you take to answer a permission or a question (median), how long agents spent stopped waiting for you in total, how long from "done" to accepted, and which requests come up most.
+
+Everything is computed from the event log on this machine (`src/learn.js`, a pure function); nothing is sent anywhere.
 
 ## Triage: let an agent read the queue for you first
 

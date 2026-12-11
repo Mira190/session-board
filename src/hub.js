@@ -21,6 +21,7 @@ import { install as installHooks, installStatusline } from './install.js';
 import { rememberOriginal, forgetOriginal, originalCommand } from './statusline.js';
 import { createAccounts } from './accounts.js';
 import { groupTasks } from './tasks.js';
+import { learn, LEARN_TYPES, WINDOW_MS } from './learn.js';
 import { lsRemote, readRemote, branchFiles, branchConflicts, branchDiff, remoteOf } from './cloudgit.js';
 import { parseRemote } from './github.js';
 import { resumeArgv, resumeCommand, shQuote, tmuxWindowArgs, tmuxSessionArgs, TMUX_SESSION } from './takeover.js';
@@ -210,6 +211,10 @@ export function createHub({
     task: tasks.get(s.key)?.size > 1 ? { id: tasks.get(s.key).id, size: tasks.get(s.key).size, why: tasks.get(s.key).why, role: tasks.get(s.key).roles?.[s.key] || null } : null,
     context_pct: contextPct.get(s.key) ?? null,
     account: accounts.of(s, isLocal(s)),
+    // Muted sessions still queue and keep their unseen dot; they just do not interrupt.
+    muted: !!mutedBy(s),
+    muted_by: mutedBy(s),
+    project: projectOf(s),
     overlap: overlaps.has(s.key) ? {
       files: overlaps.get(s.key).count, file: overlaps.get(s.key).file.split('/').pop(),
       with: [...overlaps.get(s.key).others.values()].slice(0, 2), sessions: overlaps.get(s.key).others.size,
@@ -416,13 +421,30 @@ export function createHub({
   // Someone is "present" while a board page has reported itself visible lately.
   let lookedAt = 0;
   const present = () => now() - lookedAt < 75_000;
+  // A project is what the board shows as one: the repository, or the folder's name.
+  const projectOf = (s) => s.repo || (s.cwd || '').split('/').filter(Boolean).pop() || null;
+  let mutedProjects = store.mutedProjects();
+  const mutedBy = (s) => (s.muted ? 'session' : mutedProjects.has(projectOf(s)) ? 'project' : null);
   // Before anything is pushed it is checked against the session as stored now.
   const push = notifier || createNotifier({ env: () => settings.env(), boardUrl, isPresent: present, held: heldByLimit, current: (key) => store.get(key), clock: () => new Date(now()) });
-  store.onChange((s) => push.consider(s));
+  store.onChange((s) => push.consider(mutedBy(s) ? { ...s, muted: true } : s));
+  // What the board has learned from how the human works (see learn.js).
+  // Recomputed at most once a minute, or right after something it depends on changes.
+  let learned = { at: 0, value: null };
+  const relearn = () => { learned = { at: 0, value: null }; };
+  function lessons() {
+    if (learned.value && now() - learned.at < 60_000) return learned.value;
+    const value = learn(store.eventsOfTypes(LEARN_TYPES, now() - WINDOW_MS), {
+      now: now(), rules, dismissed: store.dismissedSuggestions(), mutedProjects,
+      projectOf: (key) => { const s = store.get(key); return s ? projectOf(s) : null; },
+    });
+    learned = { at: now(), value };
+    return value;
+  }
   const snapshot = () => {
     refreshTasks();
     const sessions = store.list().filter((s) => !s.archived).map(view);
-    return { now: now(), sessions, queue: queueOf(sessions), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(sessions), liveness: livenessView(), cli_versions: cliVersions };
+    return { now: now(), sessions, queue: queueOf(sessions), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(sessions), liveness: livenessView(), cli_versions: cliVersions, suggestions: lessons().suggestions.length };
   };
 
   // Live updates are deltas: a client gets the full picture once, then only
@@ -459,7 +481,7 @@ export function createHub({
       dirty.clear();
       if (!clients.size || (!changed.length && !removed.length && !quotaChanged)) return;
       const live = store.list().filter((x) => !x.archived).map(view);
-      const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: queueOf(live), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(live), liveness: livenessView(), cli_versions: cliVersions })}\n\n`;
+      const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: queueOf(live), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(live), liveness: livenessView(), cli_versions: cliVersions, suggestions: lessons().suggestions.length })}\n\n`;
       for (const res of clients) res.write(msg);
     }, TICK_MS);
   };
@@ -1523,12 +1545,35 @@ export function createHub({
         if (wanted && !ruleProblem(wanted) && r && ruleMatches(wanted, r.tool, r.detail)) {
           store.addRule(wanted.tool, wanted.detail, now(), wanted.mode || 'exact');
           rules = store.rules();
+          relearn();
           rule = { tool: wanted.tool, detail: wanted.detail, mode: wanted.mode || 'exact' };
         }
       }
       const done = ids.filter((id) => decide(id, d)).length;
       return json(res, 200, { decided: done, rule });
     }
+    if (path === '/api/learn' && req.method === 'GET') return json(res, 200, lessons());
+    if (path === '/api/learn/dismiss' && req.method === 'POST') {
+      const { id } = await body();
+      if (typeof id !== 'string' || !id) return json(res, 400, { error: 'id required' });
+      store.dismissSuggestion(id, now());
+      relearn();
+      broadcast();
+      return json(res, 200, lessons());
+    }
+
+    if (path === '/api/mutes') {
+      if (req.method === 'POST') {
+        const { project, muted } = await body();
+        if (typeof project !== 'string' || !project.trim()) return json(res, 400, { error: 'project required' });
+        store.muteProject(project.trim(), muted !== false, now());
+        mutedProjects = store.mutedProjects();
+        relearn();
+        broadcast();
+      } else if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' });
+      return json(res, 200, { projects: [...mutedProjects] });
+    }
+
     if (path === '/api/rules') {
       if (req.method === 'GET') return json(res, 200, rules);
       const { tool, detail, mode = 'exact' } = await body();
@@ -1548,6 +1593,7 @@ export function createHub({
       } else if (req.method === 'DELETE') store.removeRule(tool, detail);
       else return json(res, 405, { error: 'method not allowed' });
       rules = store.rules();
+      relearn();
       broadcast();
       return json(res, 200, rules);
     }
@@ -1561,7 +1607,7 @@ export function createHub({
         : json(res, 410, { error: 'this request is no longer waiting on the board' });
     }
 
-    const act = path.match(/^\/api\/sessions\/([^/]+)\/(ack|unack|archive|unarchive|seen|unseen|snooze|unsnooze|events|message|diff|rule|detail|task|rename|viewed|stop|terminal)$/);
+    const act = path.match(/^\/api\/sessions\/([^/]+)\/(ack|unack|archive|unarchive|seen|unseen|snooze|unsnooze|mute|unmute|events|message|diff|rule|detail|task|rename|viewed|stop|terminal)$/);
     if (act) {
       const key = decodeURIComponent(act[1]);
       const s = store.get(key);
@@ -1630,6 +1676,7 @@ export function createHub({
         const filing = {
           ack: 'human.acknowledged', unack: 'human.unacknowledged', archive: 'human.archived', unarchive: 'human.unarchived',
           seen: 'human.seen', unseen: 'human.unseen', unsnooze: 'human.unsnoozed',
+          mute: 'human.muted', unmute: 'human.unmuted',
         }[verb];
         if (filing) {
           emit(s, filing);

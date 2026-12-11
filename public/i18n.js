@@ -205,7 +205,7 @@ const ZH = {
 
   // ---- static page
   'View': '视图', 'Workbench': '处理台', 'Board': '看板', 'Office': '办公室',
-  'Filter sessions… (/)': '筛选：项目、标题、机器…（/）', 'Filter sessions': '筛选会话',
+  'Filter sessions… (/)': '筛选：项目、标题、对话内容…（/）', 'Filter sessions': '筛选会话',
   'Auto rules {n}': '自动规则 {n}', 'Commands that are auto-allowed in every session': '在所有会话里自动允许的命令',
   'Import history': '导入历史', 'Import sessions that existed before the hooks were installed, from their history files': '把装 hooks 之前就存在的会话从历史文件里导入进来',
   'Desktop notifications': '桌面通知', 'Sound': '提示音', 'Connecting…': '连接中…', 'Live': '实时', 'Disconnected, reconnecting…': '断开，重连中…',
@@ -427,6 +427,27 @@ const ZH = {
   'Not touched': '没有改动', '{n} more lines: open the session to see the whole file.': '还有 {n} 行：打开这个会话查看完整文件。',
   'changes not available': '拿不到改动', 'cut off: too long': '太长，已截断', 'Adopt this one': '采用这个',
   'only in {who}': '只有 {who} 改了', '{n} more files not shown: open each session to see them.': '还有 {n} 个文件没有显示：分别打开各个会话查看。',
+  'Auto-accepts edits': '自动接受编辑', 'Auto mode': '自动模式', 'Does not ask': '不询问', 'Approves everything itself': '全部自行批准',
+  'Permission mode: {mode}': '权限模式：{mode}', 'Project muted: no push or sound': '项目已静音：不推送、不响铃', 'Muted: no push or sound': '已静音：不推送、不响铃',
+  'Unmute project {project}': '取消静音项目 {project}', 'Unmute': '取消静音', 'Mute': '静音', 'Mute project': '静音整个项目',
+  'No push or sound for this session; it still shows in the queue': '这个会话不再推送或响铃，但仍留在队列里',
+  'No push or sound for any session in {project}, including new ones': '{project} 里的所有会话（包括以后新开的）都不再推送或响铃',
+  'It runs in “{mode}” mode: it can run commands without asking, so nothing reaches this board to approve.': '它以“{mode}”模式运行：执行命令不会先问，所以看板上不会出现要你批准的请求。',
+  'Its turn ended, but {n} subagents are still running: it counts as done when they finish.': '它这一轮结束了，但还有 {n} 个子 agent 在跑：等它们跑完才算做完。',
+  'Learned {n}': '学到的建议 {n}', 'Learned': '学到的建议', "Suggestions learned from what you decide, and last week's numbers": '从你的决定里学到的建议，以及过去一周的数字',
+  '{n}s': '{n} 秒', '{n} min': '{n} 分钟', '{n} h': '{n} 小时',
+  'Not this': '不要这个', 'Do not suggest this again': '以后不再建议这一条', 'Always allow': '总是允许',
+  'You allowed it {n} times in {s} sessions in the last 30 days and never refused it. Median wait for you: {w}.': '过去 30 天你在 {s} 个会话里批准了 {n} 次，一次都没拒绝过。每次 agent 等你的中位时长：{w}。',
+  'For example: {list}': '例如：{list}', 'Make it a rule': '设为规则', 'Rule added. Undo it under Auto rules.': '已添加规则，可以在“自动规则”里撤销。',
+  'Stop it being asked': '别再问这个', 'Copy': '复制',
+  'Agents asked for this {n} times in {s} sessions and you refused every time. Put it on Claude Code’s deny list (~/.claude/settings.json, or the project’s .claude/settings.json) so it is refused without asking you:': 'agent 在 {s} 个会话里要了 {n} 次，你每次都拒绝了。把它加到 Claude Code 的拒绝列表（~/.claude/settings.json，或项目里的 .claude/settings.json），以后会直接拒绝，不再问你：',
+  'You put off its sessions {n} times this week. Muted, it still queues but no longer pushes or beeps.': '这周你把它的会话推迟了 {n} 次。静音后它照样排队，只是不再推送、不再响铃。',
+  'Mute it': '静音它', 'Learned from how you work': '从你的使用习惯里学到的',
+  'The board watches what you decide and proposes changes when a pattern is clear. Nothing changes until you accept it, and rules can be undone.': '看板会观察你的决定，规律明显时提出调整建议。你点确认之前什么都不会变，规则也可以撤销。',
+  'No suggestions right now. They appear once a pattern repeats across sessions.': '暂时没有建议。同样的情况在多个会话里重复出现后，建议就会出现。',
+  'The last 7 days': '过去 7 天', 'Decided on the board': '在看板上决定', 'Answered in the terminal': '在终端里回答', 'Handled by rules (clicks saved)': '规则自动处理（省下的点击）',
+  'Refused': '拒绝', 'Median time to answer a permission': '批准权限的中位用时', 'Median time to answer a question': '回答提问的中位用时',
+  'Time agents spent waiting for you': 'agent 等你的总时长', 'Median time from done to accepted': '从做完到验收的中位用时', 'Asked most often': '最常被要求的',
 };
 
 export function t(key, vars) {

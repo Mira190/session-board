@@ -173,6 +173,19 @@ function describeState(s) {
 const CLIENT = { vscode: 'IDE', appServer: 'desktop app', exec: 'headless' };
 const where = (s) => [s.client && CLIENT[s.client] ? t(CLIENT[s.client]) : null, s.host, s.repo || (s.cwd || '').split('/').pop(), s.branch].filter(Boolean).join(' · ');
 const agentName = (s) => (s.agent === 'claude' ? 'Claude' : s.agent === 'codex' ? 'Codex' : s.agent);
+// Permission modes the agent reports in its hooks. Only the ones that let it act
+// without asking are shown: the default needs no badge.
+const MODES = {
+  acceptEdits: ['Auto-accepts edits', ''],
+  auto: ['Auto mode', ''],
+  dontAsk: ['Does not ask', 'risky'],
+  bypassPermissions: ['Approves everything itself', 'risky'],
+};
+const modeBadge = (s) => {
+  const m = MODES[s.permission_mode];
+  return m && el('span', { className: `mode ${m[1]}`, textContent: t(m[0]), title: t('Permission mode: {mode}', { mode: s.permission_mode }) });
+};
+const muteMark = (s) => s.muted && el('span', { className: 'muted', textContent: '🔕', title: s.muted_by === 'project' ? t('Project muted: no push or sound') : t('Muted: no push or sound') });
 const prWhat = (problem) => ({
   checks: t('PR checks failing'), review: t('PR changes requested'), 'checks+review': t('PR checks failing and changes requested'),
 }[problem] || t('PR needs attention'));
@@ -320,7 +333,8 @@ const MANY = 12; // past this many sessions, the working group starts folded
 let filter = '';
 const repoOf = (s) => s.repo || (s.cwd || '').split('/').pop() || t('(unknown project)');
 const matches = (s) => !filter ||
-  [s.title, s.repo, s.cwd, s.host, s.agent, s.branch].filter(Boolean).join(' ').toLowerCase().includes(filter);
+  [s.title, s.repo, s.cwd, s.host, s.agent, s.branch, s.last_prompt, s.last_message, s.waiting?.detail, s.pr?.title, s.pr && `#${s.pr.number}`]
+    .filter(Boolean).join(' ').toLowerCase().includes(filter);
 const visible = () => (filter ? snap.sessions.filter(matches) : snap.sessions);
 const folded = (name) => {
   const saved = prefs.get(`fold:${name}`);
@@ -443,6 +457,8 @@ function card(s) {
       accountTag(s),
       s.runtime === 'cloud' && el('span', { textContent: t('Cloud') }),
       s.subagents > 0 && el('span', { textContent: t('{n} subagents', { n: s.subagents }) }),
+      modeBadge(s),
+      muteMark(s),
     ),
     el('div', { className: 'title' }, s.unseen && el('span', { className: 'dot', title: t('Not seen yet') }), s.title || t('(no task description yet)')),
     el('div', { className: 'status' },
@@ -1386,6 +1402,22 @@ function nowBlock(s, d) {
       onclick: () => call(`/api/sessions/${encodeURIComponent(s.key)}/stop`, {}).catch((e) => say(s.key, e.message)),
     }));
   }
+  // Muting is about interruptions only: it stays in the queue, keeps its dot, just never pushes or beeps.
+  const muteCall = (path, body) => () => call(path, body).catch((e) => say(s.key, e.message));
+  if (s.muted_by === 'project') {
+    actions.append(el('button', { textContent: t('Unmute project {project}', { project: s.project }), onclick: muteCall('/api/mutes', { project: s.project, muted: false }) }));
+  } else {
+    actions.append(el('button', {
+      textContent: s.muted ? t('Unmute') : t('Mute'), title: t('No push or sound for this session; it still shows in the queue'),
+      onclick: muteCall(`/api/sessions/${encodeURIComponent(s.key)}/${s.muted ? 'unmute' : 'mute'}`, {}),
+    }));
+    if (s.project && !s.muted) actions.append(el('button', {
+      textContent: t('Mute project'), title: t('No push or sound for any session in {project}, including new ones', { project: s.project }),
+      onclick: muteCall('/api/mutes', { project: s.project, muted: true }),
+    }));
+  }
+  if (MODES[s.permission_mode]?.[1] === 'risky') kids.push(el('div', { className: 'warn', textContent: t('It runs in “{mode}” mode: it can run commands without asking, so nothing reaches this board to approve.', { mode: s.permission_mode }) }));
+  if (s.helpers_pending) kids.push(el('div', { className: 'note', textContent: t('Its turn ended, but {n} subagents are still running: it counts as done when they finish.', { n: s.subagents }) }));
   if (s.snoozed) actions.append(el('button', { className: 'primary', textContent: t('Handle now'), onclick: () => call(`/api/sessions/${encodeURIComponent(s.key)}/unsnooze`, {}).catch((e) => say(s.key, e.message)) }));
   if (s.trust === 'unconfirmed') kids.push(el('div', { className: 'note unsure', textContent: t('The board cannot see what it is doing right now. If it is waiting for you, the prompt is in its own terminal: look there. This clears by itself with its next hook.') }));
   if (s.requests.length > 1) kids.push(el('div', { className: 'note', textContent: t('{n} more requests are queued behind this one.', { n: s.requests.length - 1 }) }));
@@ -1709,6 +1741,8 @@ function paint() {
   );
   $('#rules').textContent = t('Auto rules {n}', { n: snap.rules || 0 });
   cliNotice();
+  $('#learn').textContent = snap.suggestions ? t('Learned {n}', { n: snap.suggestions }) : t('Learned');
+  $('#learn').classList.toggle('fresh', !!snap.suggestions);
   document.title = `${count.attention ? `(${count.attention}) ` : ''}Session Board`;
 }
 
@@ -1722,7 +1756,7 @@ function alertNew(sessions) {
     if (before === undefined || before === sig) continue;
     // Only interrupt for things that block the agent. Finished work is
     // batchable: it shows up in the count, not as a popup.
-    if (column(s) !== 'attention' || heldUntil(s)) continue; // held ones are announced once per account
+    if (column(s) !== 'attention' || heldUntil(s) || s.muted) continue; // held ones are announced once per account; muted ones stay quiet
     const d = describe(s);
     if (prefs.get('sound') === '1') beep();
     if (prefs.get('notify') === '1' && document.hidden && Notification.permission === 'granted') {
@@ -1790,7 +1824,7 @@ function connect() {
       for (const s of msg.changed) all.set(s.key, s);
       for (const key of msg.removed) all.delete(key);
     }
-    snap = { now: msg.now, sessions: [...all.values()], queue: msg.queue, rules: msg.rules, burn: msg.burn, quota: msg.quota, accounts: msg.accounts || [], liveness: msg.liveness, cli_versions: msg.cli_versions };
+    snap = { now: msg.now, sessions: [...all.values()], queue: msg.queue, rules: msg.rules, burn: msg.burn, quota: msg.quota, accounts: msg.accounts || [], liveness: msg.liveness, cli_versions: msg.cli_versions, suggestions: msg.suggestions };
     skew = snap.now - Date.now();
     noteAccounts();
     alertNew(msg.sessions ? snap.sessions : msg.changed);
@@ -1998,6 +2032,64 @@ function notifySettings(view, rerender) {
       status));
 }
 
+// What the board learned from how you work: proposals you accept with one
+// click (never applied on its own), and last week's numbers.
+const mins = (ms) => (ms == null ? '–' : ms < 60_000 ? t('{n}s', { n: Math.round(ms / 1000) }) : ms < 3_600_000 ? t('{n} min', { n: Math.round(ms / 60_000) }) : t('{n} h', { n: (ms / 3_600_000).toFixed(1) }));
+function suggestionItem(sg, show) {
+  const dismiss = el('button', { textContent: t('Not this'), title: t('Do not suggest this again'), onclick: async () => show(await call('/api/learn/dismiss', { id: sg.id })) });
+  const ev = sg.evidence;
+  if (sg.kind === 'rule') {
+    const what = `${sg.rule.tool}: ${sg.rule.detail}${sg.rule.mode === 'prefix' ? t(' … (any arguments)') : ''}`;
+    return el('li', { className: 'suggestion' },
+      el('div', {}, el('strong', { textContent: t('Always allow') }), ' ', el('code', { textContent: what })),
+      el('p', { className: 'note', textContent: t('You allowed it {n} times in {s} sessions in the last 30 days and never refused it. Median wait for you: {w}.', { n: ev.allows, s: ev.sessions, w: mins(ev.median_wait_ms) }) }),
+      ev.examples.length > 1 && el('p', { className: 'note', textContent: t('For example: {list}', { list: ev.examples.join(' · ') }) }),
+      el('div', { className: 'actions' },
+        el('button', { className: 'primary', textContent: t('Make it a rule'), onclick: async () => {
+          await call('/api/rules', sg.rule); toast(t('Rule added. Undo it under Auto rules.')); show(await call('/api/learn'));
+        } }),
+        dismiss));
+  }
+  if (sg.kind === 'deny') {
+    return el('li', { className: 'suggestion' },
+      el('div', {}, el('strong', { textContent: t('Stop it being asked') }), ' ', el('code', { textContent: `${sg.tool}: ${sg.detail}` })),
+      el('p', { className: 'note', textContent: t('Agents asked for this {n} times in {s} sessions and you refused every time. Put it on Claude Code’s deny list (~/.claude/settings.json, or the project’s .claude/settings.json) so it is refused without asking you:', { n: ev.denies, s: ev.sessions }) }),
+      el('pre', { textContent: sg.snippet }),
+      el('div', { className: 'actions' },
+        el('button', { className: 'primary', textContent: t('Copy'), onclick: (e) => copy(sg.snippet, e.currentTarget) }),
+        dismiss));
+  }
+  return el('li', { className: 'suggestion' },
+    el('div', {}, el('strong', { textContent: t('Mute project') }), ' ', el('code', { textContent: sg.project })),
+    el('p', { className: 'note', textContent: t('You put off its sessions {n} times this week. Muted, it still queues but no longer pushes or beeps.', { n: ev.snoozes }) }),
+    el('div', { className: 'actions' },
+      el('button', { className: 'primary', textContent: t('Mute it'), onclick: async () => { await call('/api/mutes', { project: sg.project, muted: true }); show(await call('/api/learn')); } }),
+      dismiss));
+}
+$('#learn').onclick = async () => {
+  const dialog = $('#learn-dialog');
+  const show = ({ suggestions, insights: i }) => $('article', dialog).replaceChildren(
+    el('h3', { textContent: t('Learned from how you work') }),
+    el('p', { className: 'note', textContent: t('The board watches what you decide and proposes changes when a pattern is clear. Nothing changes until you accept it, and rules can be undone.') }),
+    suggestions.length ? el('ul', { className: 'suggestions' }, suggestions.map((sg) => suggestionItem(sg, show)))
+      : el('p', { className: 'empty', textContent: t('No suggestions right now. They appear once a pattern repeats across sessions.') }),
+    el('h4', { textContent: t('The last 7 days') }),
+    el('dl', { className: 'insights' },
+      el('dt', { textContent: t('Decided on the board') }), el('dd', { textContent: String(i.decided_on_board) }),
+      el('dt', { textContent: t('Answered in the terminal') }), el('dd', { textContent: String(i.decided_in_terminal) }),
+      el('dt', { textContent: t('Handled by rules (clicks saved)') }), el('dd', { textContent: String(i.decided_by_rules) }),
+      el('dt', { textContent: t('Refused') }), el('dd', { textContent: String(i.denied) }),
+      el('dt', { textContent: t('Median time to answer a permission') }), el('dd', { textContent: mins(i.median_permission_ms) }),
+      el('dt', { textContent: t('Median time to answer a question') }), el('dd', { textContent: mins(i.median_question_ms) }),
+      el('dt', { textContent: t('Time agents spent waiting for you') }), el('dd', { textContent: mins(i.agent_wait_ms) }),
+      el('dt', { textContent: t('Median time from done to accepted') }), el('dd', { textContent: mins(i.median_review_ms) }),
+    ),
+    i.top_asks.length > 0 && el('div', {}, el('h4', { textContent: t('Asked most often') }),
+      el('ul', { className: 'rules' }, i.top_asks.map((a) => el('li', {}, el('code', { textContent: a.label }), el('span', { textContent: `×${a.count}` }))))),
+    el('div', { className: 'actions' }, el('button', { textContent: t('Close'), onclick: () => dialog.close() })));
+  show(await call('/api/learn'));
+  dialog.showModal();
+};
 $('#settings').onclick = () => {
   const dialog = $('#settings-dialog');
   const article = $('article', dialog);

@@ -181,8 +181,9 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
       told.set(s.key, sig);
       forget(s.key); // whatever was queued for it before is not what is open now
       const o = opts();
-      if ((!o.ntfy && !o.webhook) || !o.kinds.has(kind) || isPresent() || held(s)) return;
-      // (held: its account's usage limit is used up; the board shows it in one group until the reset)
+      // held: its account's usage limit is used up; the board shows it in one group until the reset.
+      // muted (the session, or its whole project): it stays on the board, quietly.
+      if ((!o.ntfy && !o.webhook) || !o.kinds.has(kind) || isPresent() || held(s) || s.muted) return;
       const [label, priority] = KIND[o.lang][kind] || KIND[o.lang].question;
       const where = [s.repo, s.host].filter(Boolean).join(' · ');
       batch.push({
