@@ -5,7 +5,7 @@ import { createHub } from '../src/hub.js';
 import { createNotifier } from '../src/notify.js';
 import { reduce } from '../src/reduce.js';
 import { ruleProblem, stemOf, ruleMatches } from '../src/rules.js';
-import { learn } from '../src/learn.js';
+import { learn, LEARN_TYPES, LEARN_READ } from '../src/learn.js';
 
 const TOKEN = 'a-long-drop-box-token';
 
@@ -192,4 +192,83 @@ test('a learned rule for a long command holds the whole command, so it can match
   const { suggestions } = learn(events, { now });
   assert.ok(suggestions.length > 0);
   for (const s of suggestions) assert.equal(ruleMatches(s.rule, 'Bash', command), true, JSON.stringify(s.rule).slice(0, 80));
+});
+
+// Reads every message an open board receives.
+const watch = async (base, t) => {
+  const ctl = new AbortController();
+  t.after(() => ctl.abort());
+  const res = await fetch(base + '/api/stream', { signal: ctl.signal });
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  const msgs = [];
+  let buf = '';
+  (async () => {
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) { const m = buf.slice(0, i); buf = buf.slice(i + 2); if (m.startsWith('data: ')) msgs.push(JSON.parse(m.slice(6))); }
+      }
+    } catch {}
+  })();
+  return msgs;
+};
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('a task regrouped while answering another reader still reaches the open board', async (t) => {
+  const hub = createHub({ localHost: 'laptop' });
+  t.after(() => hub.close());
+  const { port } = await hub.listen(0, '127.0.0.1');
+  const M = `http://127.0.0.1:${port}`;
+  const post = (p, b) => fetch(M + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) }).then((r) => r.json());
+  const prompt = 'refactor the billing module to use the strategy pattern';
+  await post('/ingest/claude?host=laptop', { session_id: 'B', cwd: '/nonexistent/repo', hook_event_name: 'UserPromptSubmit', prompt });
+  const msgs = await watch(M, t);
+  await pause(300);
+  await post('/ingest/claude?host=laptop', { session_id: 'A', cwd: '/nonexistent/repo', hook_event_name: 'UserPromptSubmit', prompt });
+  await fetch(M + '/api/sessions').then((r) => r.json()); // another tab, the CLI, the MCP server
+  await pause(500);
+  const seen = msgs.flatMap((m) => m.changed || m.sessions || []).filter((s) => s.key === 'claude:B').map((s) => s.task?.size ?? null);
+  assert.equal(seen.at(-1), 2, `B is shown as part of the task (saw ${JSON.stringify(seen)})`);
+});
+
+test('archived sessions are not sent again as removed whenever the whole board is rechecked', async (t) => {
+  const hub = createHub({ localHost: 'laptop' });
+  t.after(() => hub.close());
+  let ts = Date.now() - 1e6;
+  for (let i = 0; i < 50; i++) {
+    const b = { agent: 'claude', session_id: `old-${i}`, host: 'laptop' };
+    hub.store.append({ ...b, ts: ts++, type: 'session.started', data: {} });
+    hub.store.append({ ...b, ts: ts++, type: 'human.archived', data: {} });
+  }
+  const { port } = await hub.listen(0, '127.0.0.1');
+  const M = `http://127.0.0.1:${port}`;
+  await pause(300);
+  const msgs = await watch(M, t);
+  await pause(200);
+  const before = msgs.length;
+  await fetch(M + '/api/mutes', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ project: 'nothing', muted: true }) });
+  await pause(400);
+  const removed = msgs.slice(before).flatMap((m) => m.removed || []);
+  assert.deepEqual(removed, []);
+});
+
+test('the learner reads only the tool runs it needs, and tool finishes without their inputs', () => {
+  const hub = createHub({ localHost: 'laptop' });
+  const base = { agent: 'claude', session_id: 's', host: 'laptop' };
+  let ts = Date.now() - 10_000;
+  const add = (type, data) => hub.store.append({ ...base, ts: ts++, type, data });
+  add('tool.started', { tool: 'Bash', input: { command: 'npm test' } });
+  add('tool.started', { tool: 'AskUserQuestion', input: { question: 'Which one?' } });
+  add('tool.finished', { tool: 'Bash', input: { command: 'x'.repeat(5000) }, ok: true });
+  add('turn.completed', {});
+  const got = hub.store.eventsOfTypes(LEARN_TYPES, 0, LEARN_READ);
+  assert.deepEqual(got.map((e) => e.type), ['tool.started', 'tool.finished', 'turn.completed']);
+  assert.equal(got[0].data.tool, 'AskUserQuestion');
+  assert.deepEqual(got[1], { agent: 'claude', session_id: 's', ts: got[1].ts, type: 'tool.finished', data: { tool: 'Bash' } });
+  assert.equal(typeof got[1].ts, 'number');
+  assert.deepEqual(hub.store.eventsOfTypes(['turn.completed'], 0).map((e) => e.type), ['turn.completed'], 'plain reads unchanged');
 });

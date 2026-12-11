@@ -27,6 +27,10 @@ export const LEARN_TYPES = [
   'human.acknowledged', 'human.snoozed',
 ];
 
+// How the hub reads them: a tool start matters only for a question tool, and
+// a tool finish only by its name.
+export const LEARN_READ = { only: { 'tool.started': [...QUESTION_TOOLS] }, slim: ['tool.finished'] };
+
 const median = (xs) => {
   if (!xs.length) return null;
   const v = [...xs].sort((a, b) => a - b);

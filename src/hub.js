@@ -25,7 +25,7 @@ import { install as installHooks, installStatusline } from './install.js';
 import { rememberOriginal, forgetOriginal, originalCommand } from './statusline.js';
 import { createAccounts } from './accounts.js';
 import { groupTasks } from './tasks.js';
-import { learn, LEARN_TYPES, WINDOW_MS } from './learn.js';
+import { learn, LEARN_TYPES, LEARN_READ, WINDOW_MS } from './learn.js';
 import { lsRemote, readRemote, branchFiles, branchConflicts, branchDiff, remoteOf } from './cloudgit.js';
 import { parseRemote } from './github.js';
 import { resumeArgv, resumeCommand, shQuote, tmuxWindowArgs, tmuxSessionArgs, TMUX_SESSION, SAFE_ID } from './takeover.js';
@@ -446,7 +446,7 @@ export function createHub({
   const relearn = () => { learned = { at: 0, value: null }; dirty.add('__quota__'); };
   function lessons() {
     if (learned.value && now() - learned.at < 60_000) return learned.value;
-    const value = learn(store.eventsOfTypes(LEARN_TYPES, now() - WINDOW_MS), {
+    const value = learn(store.eventsOfTypes(LEARN_TYPES, now() - WINDOW_MS, LEARN_READ), {
       now: now(), rules, dismissed: store.dismissedSuggestions(), mutedProjects,
       projectOf: (key) => { const s = store.get(key); return s ? projectOf(s) : null; },
     });
@@ -454,7 +454,9 @@ export function createHub({
     return value;
   }
   const snapshot = () => {
-    refreshTasks();
+    // Whatever the refresh regrouped must also reach the boards already open,
+    // which only hear of changes the tick sees.
+    for (const key of refreshTasks()) broadcast({ key });
     const sessions = store.list().filter((s) => !s.archived).map(view);
     return { now: now(), sessions, queue: queueOf(sessions), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(sessions), liveness: livenessView(), cli_versions: cliVersions, suggestions: lessons().suggestions.length };
   };
@@ -469,7 +471,9 @@ export function createHub({
   const TICK_MS = 120;
   const broadcast = (s) => {
     if (s?.key) dirty.add(s.key);
-    else if (!s || Object.keys(s).length) for (const x of store.list()) dirty.add(x.key); // unknown scope: recheck all
+    // Unknown scope: recheck everything on the board. An archived session left
+    // the board when it was archived (that change named it), so it is skipped.
+    else if (!s || Object.keys(s).length) for (const x of store.list()) if (!x.archived) dirty.add(x.key);
     if (pending) return;
     pending = setTimeout(() => {
       pending = null;
@@ -1469,7 +1473,7 @@ export function createHub({
     if (task && req.method === 'POST') {
       const id = decodeURIComponent(task[1]);
       const { adopt } = await body();
-      refreshTasks();
+      for (const key of refreshTasks()) broadcast({ key });
       const members = [...new Set([...tasks.values()].filter((t) => t.id === id).flatMap((t) => t.members))];
       if (!members.length) return json(res, 404, { error: 'no such task' });
       if (adopt && !members.includes(adopt)) return json(res, 400, { error: 'that session is not part of this task' });
