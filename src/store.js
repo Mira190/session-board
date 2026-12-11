@@ -110,7 +110,11 @@ export class Store {
 
   replay(after) {
     let n = 0;
-    for (const row of this.db.prepare('SELECT id, body FROM events WHERE id > ? ORDER BY id').iterate(after)) {
+    // Hold the statement for the whole loop: on Node 22.13 a statement that
+    // nothing references can be collected mid-iteration ("statement has been
+    // finalized"), which the macOS runner hits on long replays.
+    const rows = this.db.prepare('SELECT id, body FROM events WHERE id > ? ORDER BY id');
+    for (const row of rows.iterate(after)) {
       this.lastId = row.id;
       n++;
       const ev = JSON.parse(row.body);
