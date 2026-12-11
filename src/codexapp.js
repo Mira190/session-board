@@ -127,7 +127,7 @@ export function connect({ command = 'codex', daemon = false, launch = spawn } = 
     setTimeout(() => waiting.delete(id) && reject(new Error(`${method} timed out`)), 15_000).unref?.();
     write(JSON.stringify({ id, method, ...(params !== undefined ? { params } : {}) }));
   });
-  const ready = send('initialize', { clientInfo: { name: 'session_board', title: 'session-board', version: '0.1.0' } })
+  const ready = send('initialize', { clientInfo: { name: 'session_board', title: 'session-board', version: '0.2.0' } })
     .then(() => write(JSON.stringify({ method: 'initialized' })));
   ready.catch(() => {});
   return {

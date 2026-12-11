@@ -1,0 +1,23 @@
+name: Feature request
+description: Something that would save you time with many agent sessions
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What costs you time today
+      description: The situation, how many sessions, and what you do now.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help
+  - type: dropdown
+    id: who
+    attributes:
+      label: Who would use it
+      options:
+        - Just me
+        - My team (2–20 people)
+        - A larger organization
