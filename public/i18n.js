@@ -273,7 +273,7 @@ const ZH = {
   'It runs in “{mode}” mode: it can run commands without asking, so nothing reaches this board to approve.': '它以“{mode}”模式运行：执行命令不会先问，所以看板上不会出现要你批准的请求。',
   'Its turn ended, but {n} subagents are still running: it counts as done when they finish.': '它这一轮结束了，但还有 {n} 个子 agent 在跑：等它们跑完才算做完。',
   'Learned {n}': '学到的建议 {n}', 'Learned': '学到的建议', "Suggestions learned from what you decide, and last week's numbers": '从你的决定里学到的建议，以及过去一周的数字',
-  '{n}s': '{n} 秒', '{n} min': '{n} 分钟', '{n} h': '{n} 小时',
+  '{n} min': '{n} 分钟', '{n} h': '{n} 小时',
   'Not this': '不要这个', 'Do not suggest this again': '以后不再建议这一条', 'Always allow': '总是允许',
   'You allowed it {n} times in {s} sessions in the last 30 days and never refused it. Median wait for you: {w}.': '过去 30 天你在 {s} 个会话里批准了 {n} 次，一次都没拒绝过。每次 agent 等你的中位时长：{w}。',
   'For example: {list}': '例如：{list}', 'Make it a rule': '设为规则', 'Rule added. Undo it under Auto rules.': '已添加规则，可以在“自动规则”里撤销。',
@@ -286,6 +286,13 @@ const ZH = {
   'The last 7 days': '过去 7 天', 'Decided on the board': '在看板上决定', 'Answered in the terminal': '在终端里回答', 'Handled by rules (clicks saved)': '规则自动处理（省下的点击）',
   'Refused': '拒绝', 'Median time to answer a permission': '批准权限的中位用时', 'Median time to answer a question': '回答提问的中位用时',
   'Time agents spent waiting for you': 'agent 等你的总时长', 'Median time from done to accepted': '从做完到验收的中位用时', 'Asked most often': '最常被要求的',
+  'No activity for {age}, longer than is normal here': '{age}没有动静，比这里平时的都长', 'No activity for {age}': '{age}没有动静',
+  '{label} usually runs up to {usual} in this project ({n} runs seen)': '在这个项目里，{label} 通常最多跑 {usual}（见过 {n} 次）',
+  'In this project, pauses of up to {usual} are normal ({n} seen)': '在这个项目里，停 {usual} 以内是正常的（见过 {n} 次）',
+  'Silent for {age}, which is normal: {why}. It counts as quiet after {allow}.': '已经 {age}没有动静，属于正常：{why}。超过 {allow}才算异常安静。',
+  'Longer than usual: {why}.': '比平时长：{why}。', 'Normal silences learned': '学到的正常安静时长',
+  'A working session is flagged as quiet only after staying silent longer than this. Never less than 10 minutes.': '工作中的会话安静超过这个时长才会被标为“长时间没动静”，最短不低于 10 分钟。',
+  '{project} · pauses between steps': '{project} · 步骤之间的停顿', 'usually up to {usual}, quiet after {allow} ({n} seen)': '通常最多 {usual}，超过 {allow}才算安静（见过 {n} 次）',
 };
 
 export function t(key, vars) {

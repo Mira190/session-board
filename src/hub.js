@@ -16,7 +16,7 @@ import { createGitHub } from './github.js';
 import { ruleMatches, ruleProblem, stemOf } from './rules.js';
 import { createNotifier } from './notify.js';
 import { groupTasks } from './tasks.js';
-import { learn, LEARN_TYPES, WINDOW_MS } from './learn.js';
+import { learn, LEARN_TYPES, WINDOW_MS, quietNorms, quietAllowance, QUIET_TYPES } from './learn.js';
 import { lsRemote, readRemote, branchFiles, branchConflicts, branchDiff, remoteOf } from './cloudgit.js';
 import { parseRemote } from './github.js';
 
@@ -166,7 +166,9 @@ export function createHub({
       // The kind of command this is, when a rule for the whole kind is possible.
       stem: s.waiting.kind === 'permission' ? stemOf(s.waiting.detail) : null,
     },
-    quiet: s.state === 'working' && now() - s.last_event_ts > QUIET_MS,
+    // Silent for longer than is normal for what it is doing, in its project (learned; never less than QUIET_MS).
+    quiet: s.state === 'working' && now() - s.last_event_ts > quietFor(s).ms,
+    quiet_after: s.state === 'working' ? quietFor(s) : null,
     local: isLocal(s),
     reply: replyRoute(s),
     reply_blocked: isLocal(s) && !!s.tmux?.pane && promptOpen(s),
@@ -316,12 +318,28 @@ export function createHub({
   // Recomputed at most once a minute, or right after something it depends on changes.
   let learned = { at: 0, value: null };
   const relearn = () => { learned = { at: 0, value: null }; };
+  // Normal silences, per project and command, from the last 30 days. Slow to
+  // change, so recomputed every ten minutes.
+  let norms = { at: -Infinity, value: null };
+  function quietFor(s) {
+    if (now() - norms.at > 10 * 60_000) {
+      const value = quietNorms(store.eventsOfTypes(QUIET_TYPES, now() - WINDOW_MS), {
+        floor: QUIET_MS, projectOf: (key) => { const x = store.get(key); return x ? projectOf(x) : null; },
+      });
+      norms = { at: now(), value };
+    }
+    return quietAllowance(s, norms.value, projectOf(s));
+  }
   function lessons() {
     if (learned.value && now() - learned.at < 60_000) return learned.value;
     const value = learn(store.eventsOfTypes(LEARN_TYPES, now() - WINDOW_MS), {
       now: now(), rules, dismissed: store.dismissedSuggestions(), mutedProjects,
       projectOf: (key) => { const s = store.get(key); return s ? projectOf(s) : null; },
     });
+    // What it has learned about normal silences, where that moved the threshold.
+    quietFor({});
+    value.quiet_norms = [...norms.value.commands.values(), ...norms.value.projects.values()]
+      .filter((n) => n.allow_ms > QUIET_MS).sort((a, b) => b.allow_ms - a.allow_ms).slice(0, 12);
     learned = { at: now(), value };
     return value;
   }

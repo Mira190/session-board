@@ -134,3 +134,94 @@ test('the hub proposes, the human accepts or dismisses, and accepting a rule ret
   assert.deepEqual(learned.suggestions, []);
   await hub.close();
 });
+
+import { quietNorms, quietAllowance } from '../src/learn.js';
+import { QUIET_MS } from '../src/hub.js';
+
+const MIN = 60_000;
+// A turn that runs one command for `ms`, then finishes normally (or not).
+function runCmd(session, command, ms, { at, end = 'turn.completed', asked = false } = {}) {
+  const base = { agent: 'claude', session_id: session };
+  const evs = [
+    { ...base, ts: at, type: 'prompt.submitted', data: { prompt: 'go' } },
+    { ...base, ts: at + 1000, type: 'tool.started', data: { tool: 'Bash', input: { command } } },
+  ];
+  if (asked) evs.push({ ...base, ts: at + 2000, type: 'permission.requested', data: { tool: 'Bash', input: { command } } });
+  if (end === 'turn.completed') evs.push({ ...base, ts: at + 1000 + ms, type: 'tool.finished', data: { tool: 'Bash', input: { command }, ok: true } });
+  evs.push({ ...base, ts: at + 2000 + ms, type: end, data: {} });
+  return evs;
+}
+
+test('how long a command normally runs is learned per project, from runs that ended normally', () => {
+  const at = (i) => NOW - i * DAY;
+  const events = [
+    ...[18, 20, 22, 19].map((m, i) => runCmd(`e${i}`, `npm run e2e -- --shard=${i}`, m * MIN, { at: at(i + 1) })).flat(),
+    // Not evidence of "normal": it was stuck and lost, or the human was approving.
+    ...runCmd('x1', 'npm run e2e', 80 * MIN, { at: at(6), end: 'session.lost' }),
+    ...runCmd('x2', 'npm run e2e', 70 * MIN, { at: at(7), asked: true }),
+    // A different project with the same command is its own norm.
+    ...[1, 2].map((m, i) => runCmd(`w${i}`, 'npm run e2e', m * MIN, { at: at(i + 1) })).flat(),
+  ];
+  const projectOf = (key) => (key.includes(':w') ? 'web' : 'api');
+  const norms = quietNorms(events, { projectOf, floor: QUIET_MS });
+  const e2e = norms.commands.get('api\nnpm run e2e');
+  assert.equal(e2e.samples, 4, 'the lost run and the run with a human wait are left out');
+  assert.equal(e2e.usual_ms, 22 * MIN);
+  assert.equal(e2e.allow_ms, 33 * MIN);
+  assert.equal(norms.commands.has('web\nnpm run e2e'), false, 'two runs are too few');
+  const lint = { tool_running: true, current_tool: { tool: 'Bash', detail: 'npm run lint' } };
+  assert.equal(quietAllowance(lint, norms, 'api').basis, 'default', 'another script of the same runner is not the e2e suite');
+
+  const running = { tool_running: true, current_tool: { tool: 'Bash', detail: 'npm run e2e -- --shard=9' } };
+  assert.deepEqual(quietAllowance(running, norms, 'api'), { ms: 33 * MIN, basis: 'command', label: 'npm run e2e', usual_ms: 22 * MIN, samples: 4 });
+  assert.equal(quietAllowance(running, norms, 'web').ms, QUIET_MS, 'nothing learned: the fixed threshold');
+  // Between steps the project's pauses apply, once there are enough of them (five).
+  assert.equal(quietAllowance({ ...running, tool_running: false }, norms, 'api').basis, 'default', 'four long pauses are too few');
+  const more = quietNorms([...events, ...runCmd('e9', 'cargo build', 25 * MIN, { at: at(9) })], { projectOf, floor: QUIET_MS });
+  assert.deepEqual(quietAllowance({ ...running, tool_running: false }, more, 'api'), { ms: Math.round(25 * MIN * 1.5), basis: 'project', usual_ms: 25 * MIN, samples: 5 });
+});
+
+test('learning never lowers the threshold, and caps how far it raises it', () => {
+  const at = (i) => NOW - i * DAY;
+  const short = [1, 2, 1, 2, 1].map((m, i) => runCmd(`s${i}`, 'make', m * MIN, { at: at(i + 1) })).flat();
+  const huge = [300, 300, 300].map((m, i) => runCmd(`h${i}`, 'make', m * MIN, { at: at(i + 1) })).flat();
+  const one = (events) => quietNorms(events, { projectOf: () => 'p', floor: QUIET_MS, cap: 90 * MIN });
+  assert.equal(one(short).projects.get('p').allow_ms, QUIET_MS);
+  assert.equal(one(short).commands.get('p\nmake').allow_ms, QUIET_MS);
+  assert.equal(one(huge).commands.get('p\nmake').allow_ms, 90 * MIN);
+});
+
+test('a session silent for 15 minutes is quiet in a fresh project, and normal where 20-minute runs are usual', async () => {
+  let t = NOW;
+  const hub = createHub({ dbPath: ':memory:', now: () => t });
+  const { port } = await hub.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+  const hook = (s, cwd, name, extra = {}) => fetch(base + '/ingest/claude', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session_id: s, cwd, hook_event_name: name, ...extra }) });
+  const cmd = { tool_name: 'Bash', tool_input: { command: 'npm run e2e' } };
+  for (const [i, m] of [18, 20, 22].entries()) {
+    await hook(`old${i}`, '/w/shop', 'UserPromptSubmit', { prompt: 'e2e' });
+    await hook(`old${i}`, '/w/shop', 'PreToolUse', cmd);
+    t += m * MIN;
+    await hook(`old${i}`, '/w/shop', 'PostToolUse', cmd);
+    await hook(`old${i}`, '/w/shop', 'Stop', {});
+    t += MIN;
+  }
+  for (const [s, cwd] of [['now1', '/w/shop'], ['now2', '/w/fresh']]) {
+    await hook(s, cwd, 'UserPromptSubmit', { prompt: 'e2e' });
+    await hook(s, cwd, 'PreToolUse', cmd);
+  }
+  t += 15 * MIN;
+  const snap = await (await fetch(base + '/api/sessions')).json();
+  const row = (k) => snap.sessions.find((x) => x.key === `claude:${k}`);
+  assert.equal(row('now2').quiet, true);
+  assert.equal(row('now2').quiet_after.basis, 'default');
+  assert.equal(row('now1').quiet, false, '15 minutes of npm run e2e is normal in this project');
+  assert.equal(row('now1').quiet_after.basis, 'command');
+  assert.equal(row('now1').quiet_after.ms, 33 * MIN);
+  const learned = await (await fetch(base + '/api/learn')).json();
+  assert.deepEqual(learned.quiet_norms.map((q) => [q.project, q.label]), [['shop', 'npm run e2e']]);
+  t += 20 * MIN; // 35 minutes: longer than normal even here
+  const later = await (await fetch(base + '/api/sessions')).json();
+  assert.equal(later.sessions.find((x) => x.key === 'claude:now1').quiet, true);
+  await hub.close();
+});

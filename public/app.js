@@ -415,7 +415,9 @@ function card(s) {
     s.state === 'review' && s.runtime !== 'cloud' && checkLine(s),
     s.context_pct >= 85 && el('div', { className: 'warn', textContent: t('Context {n}% full: it will compact soon and may lose early details', { n: s.context_pct }) }),
     s.pr && el('div', { className: `pr ${prTone(s.pr)}`, textContent: prLine(s.pr) }),
-    s.quiet && el('div', { className: 'warn', textContent: t('No activity for over 10 minutes') }),
+    s.quiet && el('div', { className: 'warn', textContent: s.quiet_after?.basis && s.quiet_after.basis !== 'default'
+      ? t('No activity for {age}, longer than is normal here', { age: age(s.last_event_ts) })
+      : t('No activity for {age}', { age: age(s.last_event_ts) }) }),
   );
 }
 
@@ -1085,6 +1087,15 @@ function nowBlock(s, d) {
   if (MODES[s.permission_mode]?.[1] === 'risky') kids.push(el('div', { className: 'warn', textContent: t('It runs in “{mode}” mode: it can run commands without asking, so nothing reaches this board to approve.', { mode: s.permission_mode }) }));
   if (s.helpers_pending) kids.push(el('div', { className: 'note', textContent: t('Its turn ended, but {n} subagents are still running: it counts as done when they finish.', { n: s.subagents }) }));
   if (s.snoozed) actions.append(el('button', { className: 'primary', textContent: t('Handle now'), onclick: () => call(`/api/sessions/${encodeURIComponent(s.key)}/unsnooze`, {}).catch((e) => say(s.key, e.message)) }));
+  // Why it is, or is not yet, counted as quiet: the learned normal for what it is doing.
+  const qa = s.quiet_after;
+  const normal = qa && qa.basis !== 'default' && (qa.basis === 'command'
+    ? t('{label} usually runs up to {usual} in this project ({n} runs seen)', { label: qa.label, usual: mins(qa.usual_ms), n: qa.samples })
+    : t('In this project, pauses of up to {usual} are normal ({n} seen)', { usual: mins(qa.usual_ms), n: qa.samples }));
+  if (normal && !s.quiet && Date.now() + skew - s.last_event_ts > 10 * 60_000) {
+    kids.push(el('div', { className: 'note', textContent: t('Silent for {age}, which is normal: {why}. It counts as quiet after {allow}.', { age: age(s.last_event_ts), why: normal, allow: mins(qa.ms) }) }));
+  }
+  if (s.quiet && normal) kids.push(el('div', { className: 'note', textContent: t('Longer than usual: {why}.', { why: normal }) }));
   if (s.quiet) kids.push(el('div', { className: 'warn', textContent: t('No activity for {age}: the process is still there; it may be on a long task or stuck.', { age: age(s.last_event_ts) }) }));
   if (s.requests.length > 1) kids.push(el('div', { className: 'note', textContent: t('{n} more requests are queued behind this one.', { n: s.requests.length - 1 }) }));
   if (actions.childNodes.length) kids.push(actions);
@@ -1442,7 +1453,7 @@ function suggestionItem(sg, show) {
 }
 $('#learn').onclick = async () => {
   const dialog = $('#learn-dialog');
-  const show = ({ suggestions, insights: i }) => $('article', dialog).replaceChildren(
+  const show = ({ suggestions, insights: i, quiet_norms = [] }) => $('article', dialog).replaceChildren(
     el('h3', { textContent: t('Learned from how you work') }),
     el('p', { className: 'note', textContent: t('The board watches what you decide and proposes changes when a pattern is clear. Nothing changes until you accept it, and rules can be undone.') }),
     suggestions.length ? el('ul', { className: 'suggestions' }, suggestions.map((sg) => suggestionItem(sg, show)))
@@ -1458,6 +1469,11 @@ $('#learn').onclick = async () => {
       el('dt', { textContent: t('Time agents spent waiting for you') }), el('dd', { textContent: mins(i.agent_wait_ms) }),
       el('dt', { textContent: t('Median time from done to accepted') }), el('dd', { textContent: mins(i.median_review_ms) }),
     ),
+    quiet_norms.length > 0 && el('div', {}, el('h4', { textContent: t('Normal silences learned') }),
+      el('p', { className: 'note', textContent: t('A working session is flagged as quiet only after staying silent longer than this. Never less than 10 minutes.') }),
+      el('ul', { className: 'rules' }, quiet_norms.map((q) => el('li', {},
+        el('code', { textContent: q.label ? `${q.project} · ${q.label}` : t('{project} · pauses between steps', { project: q.project }) }),
+        el('span', { textContent: t('usually up to {usual}, quiet after {allow} ({n} seen)', { usual: mins(q.usual_ms), allow: mins(q.allow_ms), n: q.samples }) }))))),
     i.top_asks.length > 0 && el('div', {}, el('h4', { textContent: t('Asked most often') }),
       el('ul', { className: 'rules' }, i.top_asks.map((a) => el('li', {}, el('code', { textContent: a.label }), el('span', { textContent: `×${a.count}` }))))),
     el('div', { className: 'actions' }, el('button', { textContent: t('Close'), onclick: () => dialog.close() })));

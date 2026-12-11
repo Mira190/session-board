@@ -221,3 +221,94 @@ export function learn(events, { now = Date.now(), rules = [], dismissed = new Se
   live.sort((a, b) => weight(b) - weight(a));
   return { suggestions: live, insights };
 }
+
+// --- normal silence -------------------------------------------------------
+// "No activity for 10 minutes" is a false alarm in a project whose test suite
+// runs for twenty. So the board learns, per project, how long silences
+// normally last: how long each command usually runs, and the longest gaps
+// between events in turns that carried on normally afterwards. A session is
+// flagged as quiet only once it is silent for longer than that. The fixed
+// threshold stays the floor: learning only ever removes alarms, never adds.
+export const QUIET_TYPES = [
+  'prompt.submitted', 'tool.started', 'tool.finished', 'subagent.started', 'subagent.stopped', 'heartbeat',
+  'permission.requested', 'question.asked', 'request.resolved', 'permission.denied',
+  'turn.completed', 'turn.failed', 'turn.interrupted', 'session.ended', 'session.lost', 'human.stop_requested',
+];
+const MIN_COMMAND_RUNS = 3;
+const MIN_GAPS = 5;
+const LONG_GAP_MS = 60_000; // shorter pauses say nothing about long ones
+const SLACK = 1.5; // how far past the usual worst case before calling it quiet
+
+const p90 = (xs) => {
+  const v = [...xs].sort((a, b) => a - b);
+  return v[Math.max(0, Math.ceil(v.length * 0.9) - 1)];
+};
+// What the board calls a command when learning how long it takes: its kind,
+// plus the script name for runners, so "npm run lint" and "npm run e2e" are
+// learned apart. Other tools (a subagent, a web fetch) by their name.
+const RUNNERS = new Set(['run', 'run-script', 'exec', 'x', 'dlx']);
+export function commandLabel(tool, detail) {
+  if (!SHELL.has(tool) || typeof detail !== 'string') return tool || null;
+  const stem = stemOf(detail);
+  if (!stem) return detail.trim().split(/\s+/).slice(0, 3).join(' ').slice(0, 80);
+  const w = detail.trim().split(/\s+/);
+  return RUNNERS.has(w[1]) && w[2] && !w[2].startsWith('-') ? `${stem} ${w[2]}` : stem;
+}
+
+export function quietNorms(events, { projectOf = () => null, floor = 10 * 60_000, cap = 90 * 60_000 } = {}) {
+  const state = new Map(); // session key -> { working, last, tool: { name, label, start, asked } }
+  const runs = new Map(); // project \n label -> [ms]
+  const gaps = new Map(); // project -> [ms]
+  const push = (m, k, v) => (m.get(k) || m.set(k, []).get(k)).push(v);
+  // A silence that ended in these was not normal: it was stuck, lost, or given up on.
+  const BAD_END = new Set(['session.lost', 'turn.interrupted', 'human.stop_requested', 'turn.failed']);
+  const WAITING = new Set(['permission.requested', 'question.asked']);
+  const IDLE = new Set(['turn.completed', 'turn.failed', 'turn.interrupted', 'session.ended', 'session.lost']);
+  for (const ev of events) {
+    const k = `${ev.agent}:${ev.session_id}`;
+    const d = ev.data || {};
+    const st = state.get(k) || state.set(k, { working: false, last: 0, tool: null }).get(k);
+    const project = projectOf(k);
+    if (st.working && st.last && project && !BAD_END.has(ev.type)) {
+      const gap = ev.ts - st.last;
+      if (gap >= LONG_GAP_MS) push(gaps, project, gap);
+    }
+    if (ev.type === 'tool.started' && !QUESTION_TOOLS.has(d.tool)) {
+      st.tool = { name: d.tool, label: commandLabel(d.tool, summarizeToolInput(d.tool, d.input)), start: ev.ts, asked: false };
+    } else if (WAITING.has(ev.type) && st.tool) {
+      st.tool.asked = true; // its run time includes the human's, so it says nothing about the command
+    } else if (ev.type === 'tool.finished' && st.tool?.name === d.tool) {
+      if (!st.tool.asked && project && st.tool.label) push(runs, `${project}\n${st.tool.label}`, ev.ts - st.tool.start);
+      st.tool = null;
+    }
+    if (IDLE.has(ev.type)) { st.working = false; st.tool = null; }
+    else if (WAITING.has(ev.type) || (ev.type === 'tool.started' && QUESTION_TOOLS.has(d.tool))) st.working = false;
+    else st.working = true;
+    st.last = ev.ts;
+  }
+  const allow = (xs) => Math.min(cap, Math.max(floor, Math.round(p90(xs) * SLACK)));
+  const commands = new Map();
+  for (const [key, xs] of runs) {
+    if (xs.length < MIN_COMMAND_RUNS) continue;
+    const [project, label] = key.split('\n');
+    commands.set(key, { project, label, samples: xs.length, usual_ms: p90(xs), allow_ms: allow(xs) });
+  }
+  const projects = new Map();
+  for (const [project, xs] of gaps) {
+    if (xs.length < MIN_GAPS) continue;
+    projects.set(project, { project, samples: xs.length, usual_ms: p90(xs), allow_ms: allow(xs) });
+  }
+  return { commands, projects, floor };
+}
+
+// How long this session may stay silent before it counts as quiet, and why.
+export function quietAllowance(s, norms, project) {
+  const floor = norms?.floor ?? 10 * 60_000;
+  if (!norms || !project) return { ms: floor, basis: 'default' };
+  const label = s.tool_running && s.current_tool ? commandLabel(s.current_tool.tool, s.current_tool.detail) : null;
+  const cmd = label && norms.commands.get(`${project}\n${label}`);
+  if (cmd) return { ms: cmd.allow_ms, basis: 'command', label, usual_ms: cmd.usual_ms, samples: cmd.samples };
+  const p = norms.projects.get(project);
+  if (p) return { ms: p.allow_ms, basis: 'project', usual_ms: p.usual_ms, samples: p.samples };
+  return { ms: floor, basis: 'default' };
+}

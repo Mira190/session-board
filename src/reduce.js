@@ -80,6 +80,7 @@ function blank(ev) {
     background: 0,
     subagents: 0,
     current_tool: null,
+    tool_running: false, // current_tool has started and not finished yet
     last_prompt: null,
     last_message: null,
     error: null,
@@ -99,7 +100,7 @@ function enter(s, phase, ts) {
     s.phase_since = ts;
   }
   if (phase !== 'failed' && phase !== 'unknown') s.error = null;
-  if (phase !== 'working') s.current_tool = null;
+  if (phase !== 'working') { s.current_tool = null; s.tool_running = false; }
 }
 
 // Open a request, merging the duplicate reports one prompt produces
@@ -293,6 +294,7 @@ export function reduce(prev, ev) {
         open(s, ts, 'question', d.tool, summarizeToolInput(d.tool, d.input), null, questionsOf(d.input));
       } else {
         s.current_tool = { tool: d.tool, detail: summarizeToolInput(d.tool, d.input) };
+        s.tool_running = true;
       }
       // Remember which files this session set out to change, so review can
       // show its own work apart from everything else in the working tree.
@@ -308,6 +310,7 @@ export function reduce(prev, ev) {
       // Only the tool a request was about resolves it; parallel tool calls
       // (e.g. from subagents) leave other requests open.
       resolve(s, { tool: d.tool });
+      if (s.current_tool?.tool === d.tool) s.tool_running = false;
       // Keep the last few runs of anything that checks the work.
       if (d.ok !== undefined) {
         const cmd = typeof d.input?.command === 'string' ? d.input.command : Array.isArray(d.input?.command) ? d.input.command.join(' ') : null;
