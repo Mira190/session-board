@@ -1,6 +1,7 @@
 // Pure state machine: (session | undefined, event) -> session.
 // Everything the UI shows is derived from the event log through this function,
-// so the projection can be rebuilt at any time (`session-board rebuild`).
+// so the projection can be rebuilt at any time by replaying the log (the store
+// does this on start, from its last snapshot).
 
 // The working tree as it was when the latest turn began: the snapshot taken
 // at its prompt, or else the one taken when the turn before it ended.

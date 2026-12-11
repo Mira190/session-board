@@ -39,6 +39,15 @@ result closed several ways around the board's own promises.
 - "Allow for this session" never covers a command that looks drastic, and a
   drastic command is never part of a batch decision.
 - The board token stays out of URLs and is compared in constant time.
+- What the drop box delivers is always treated as a cloud session and can
+  never reach a session that reports through the main port: a leaked token
+  cannot read replies queued for a local session, redirect its typing, hold
+  back its reports, or have the board run a command for it.
+- A permission request is checked for risk across its whole command, so a
+  drastic tail past what the card shows is flagged; a command cut short on
+  the card is decided one at a time.
+- A session id that could be read as a command-line option gets no reply
+  route that puts it on a command line.
 
 ### Fixed
 
@@ -48,6 +57,16 @@ result closed several ways around the board's own promises.
 - Four display bugs: queue bubbles, diff line numbers, cloud titles, account
   tags.
 - The SQLite ExperimentalWarning is no longer printed on every start.
+- Open boards hear of task regrouping and of changes to the header counts
+  even when no session row moved.
+- Archived sessions are no longer re-sent to every open board on each full
+  recheck, and learned suggestions read half as much of the log.
+- Learned rules for long commands now match them.
+- Screen readers hear a short line when the open session changes, not the
+  whole drawer; keyboard focus stays on its button across live updates.
+- Higher contrast for primary buttons in dark mode and the Claude badge in
+  light mode; two missing Chinese strings, now checked by a test.
+- Every environment variable is documented.
 
 ## 0.1.0
 

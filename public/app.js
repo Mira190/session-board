@@ -1445,10 +1445,11 @@ function renderBench() {
   s = { ...row, files: detail.files || [], auto_allow: detail.auto_allow || [],
     last_prompt: detail.last_prompt ?? row.last_prompt, last_message: detail.last_message ?? row.last_message };
   const d = describe(s);
-  // Typing must survive live re-renders.
+  // Typing, and the place of a keyboard user, must survive live re-renders.
   const active = document.activeElement;
   const typing = active?.id && active.matches('input[type="text"], textarea')
     ? { id: active.id, start: active.selectionStart, end: active.selectionEnd } : null;
+  const pressing = !typing && active && active !== bench && bench.contains(active) && active.matches('button, a, summary, select, input') ? focusMark(bench, active) : null;
   const scope = scopeOf(s);
 
   const diff = more.diff;
@@ -1513,7 +1514,28 @@ function renderBench() {
   if (typing) {
     const field = document.getElementById(typing.id);
     if (field) { field.focus(); field.setSelectionRange(typing.start, typing.end); }
+  } else if (pressing) {
+    focusBack(bench, pressing);
   }
+  // A screen reader hears what changed about this session, not the whole
+  // drawer each time it is drawn again.
+  const said = `${agentName(s)}: ${d.what}`;
+  const live = $('#bench-said');
+  if (live && live.dataset.key === s.key && live.textContent !== said) live.textContent = said;
+  if (live) live.dataset.key = s.key;
+}
+
+// Where the focus was, as something that can be found again after a redraw:
+// the element's kind and words, and which of its look-alikes it was.
+function focusMark(root, node) {
+  const tag = node.tagName;
+  const words = node.textContent.trim();
+  const same = [...root.querySelectorAll(tag)].filter((x) => x.textContent.trim() === words);
+  return { tag, words, i: same.indexOf(node) };
+}
+function focusBack(root, { tag, words, i }) {
+  const same = [...root.querySelectorAll(tag)].filter((x) => x.textContent.trim() === words);
+  (same[i] || same[0])?.focus({ preventScroll: true });
 }
 
 // Diff and event history are fetched when a session is opened and again
