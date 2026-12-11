@@ -70,3 +70,35 @@ test('muting before a queued push goes out cancels it', async () => {
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(posted, 0);
 });
+
+test('the header counts reach an open board even when no session row changed', async () => {
+  const hub = createHub({ localHost: 'laptop', holdMs: 300 });
+  const { port } = await hub.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+  const board = new AbortController();
+  const res = await fetch(base + '/api/stream', { signal: board.signal });
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  const next = async () => {
+    for (;;) {
+      const i = buf.indexOf('\n\n');
+      if (i >= 0) { const m = buf.slice(0, i); buf = buf.slice(i + 2); if (m.startsWith('data: ')) return JSON.parse(m.slice(6)); continue; }
+      const { value, done } = await reader.read();
+      if (done) throw new Error('stream closed');
+      buf += decoder.decode(value, { stream: true });
+    }
+  };
+  assert.equal((await next()).rules, 0, 'first picture');
+  await fetch(base + '/api/rules', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ tool: 'Bash', detail: 'npm test', mode: 'prefix' }) });
+  const update = await Promise.race([next(), new Promise((_, no) => setTimeout(() => no(new Error('no update sent')), 2000))]);
+  assert.equal(update.rules, 1);
+  board.abort();
+  await hub.close();
+});
+
+test('the learner reads the log through an index on event type', () => {
+  const hub = createHub({ localHost: 'laptop' });
+  const plan = hub.store.db.prepare("EXPLAIN QUERY PLAN SELECT body FROM events WHERE ts > ? AND type IN ('turn.completed') ORDER BY id").all(0);
+  assert.match(plan.map((r) => r.detail).join(' '), /events_type_ts/);
+});
