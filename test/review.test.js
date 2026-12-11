@@ -136,12 +136,16 @@ test('two live sessions editing the same file are flagged, and a merge dry run n
   await hub.close();
 });
 
-test('the board will not type into a pane where the agent is no longer what is running', { skip: spawnSync('tmux', ['-V']).status !== 0 }, async () => {
+test('the board will not type into a pane where the agent is no longer what is running', { skip: spawnSync('tmux', ['-V']).status !== 0 }, async (t) => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sb-tmux-')));
   const sock = join(dir, 'sock');
   execFileSync('tmux', ['-S', sock, 'new-session', '-d', '-s', 't', '-c', dir, 'sh']);
+  // A failed assertion must not leave the tmux server and the hub running,
+  // or the test process never exits and the run hangs instead of failing.
+  t.after(() => spawnSync('tmux', ['-S', sock, 'kill-server']));
   const pane = execFileSync('tmux', ['-S', sock, 'display-message', '-p', '-t', 't', '#{pane_id}'], { encoding: 'utf8' }).trim();
   const { hub, post } = await start();
+  t.after(() => hub.close());
   const q = `&tmux_socket=${encodeURIComponent(sock)}&tmux_pane=${encodeURIComponent(pane)}`;
   await post(`/ingest/claude?host=laptop${q}`, { session_id: 't', cwd: dir, hook_event_name: 'SessionStart', source: 'startup' });
   const res = await post(`/api/sessions/${encodeURIComponent('claude:t')}/message`, { text: 'echo typed-by-the-board' });
@@ -154,8 +158,6 @@ test('the board will not type into a pane where the agent is no longer what is r
   const other = await post(`/api/sessions/${encodeURIComponent('claude:t')}/message`, { text: 'hello' });
   assert.equal(other.status, 409);
   assert.match((await other.json()).error, /different directory/);
-  execFileSync('tmux', ['-S', sock, 'kill-server']);
-  await hub.close();
 });
 
 test('quiet hours', () => {
