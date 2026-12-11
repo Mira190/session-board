@@ -223,7 +223,7 @@ const ZH = {
 
   // ---- states
   'Snoozed until {at}': '稍后处理（到 {at}）',
-  'Needs permission': '要权限', 'Needs permission: {tool}': '要权限：{tool}', 'Asking you': '在问你',
+  'Needs permission': '要权限', 'Needs permission: {tool}': '要权限：{tool}', 'Asking you': '在问你', 'Has a question': '有问题问你',
   'Stopped: rate limited or out of quota': '被限流或额度用完，停下了', 'Stopped on an error': '出错停下了',
   'Lost: its process is gone': '失联：找不到它的进程了',
   'Finished and exited, awaiting review': '做完并退出了，待验收', 'Finished, awaiting review': '做完了，待验收',
@@ -339,7 +339,7 @@ const ZH = {
   // ---- settings dialog: health, phone push, advanced
   'Runtime': '运行环境', 'Crashed-session detection': '崩溃会话检测', 'Agents': 'Agent', 'Usage windows': '额度窗口',
   'Replying into live sessions': '向运行中的会话回复', 'Pull requests': 'Pull Request', 'Phone notifications': '手机推送', 'History': '历史',
-  'Install hooks': '安装 hooks', 'Turn on': '开启', 'Fix': '修复', 'Note': '提示', 'Needs fixing': '需要修复', 'Copy': '复制',
+  'Install hooks': '安装 hooks', 'Turn on': '开启', 'Fix': '修复', 'OK': '正常', 'Note': '提示', 'Needs fixing': '需要修复', 'Copy': '复制',
   'Settings · {n} check(s) need attention': '设置 · {n} 项检查需要处理',
   'Checking this machine…': '正在检查这台机器…', 'Getting started': '开始使用', 'Optional extras ({n})': '可选项（{n}）',
   'This list goes away once the first session shows up. The full check is under Settings (⚙).': '第一个会话出现后这份清单就会消失。完整的检查在“设置”（⚙）里。',

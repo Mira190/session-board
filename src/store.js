@@ -221,9 +221,21 @@ export class Store {
     this.db.prepare('INSERT OR REPLACE INTO dismissed_suggestions (id, created) VALUES (?, ?)').run(id, created);
   }
   // Events of the given types since `since`, in order, for the learner.
-  eventsOfTypes(types, since) {
-    const marks = types.map(() => '?').join(', ');
-    return this.db.prepare(`SELECT body FROM events WHERE ts > ? AND type IN (${marks}) ORDER BY id`).all(since, ...types).map((r) => JSON.parse(r.body));
+  // `only` keeps a type to the named tools (most tool runs are not questions).
+  // `slim` types come back with only who, when and which tool: their inputs
+  // can be long commands the reader does not need, and parsing them was most
+  // of the cost.
+  eventsOfTypes(types, since, { only = {}, slim = [] } = {}) {
+    const marks = (xs) => xs.map(() => '?').join(', ');
+    const plain = types.filter((t) => !only[t]);
+    const kept = Object.entries(only).filter(([t]) => types.includes(t));
+    const where = [`type IN (${marks(plain)})`, ...kept.map(([, tools]) => `(type = ? AND json_extract(body, '$.data.tool') IN (${marks(tools)}))`)].join(' OR ');
+    const body = slim.length
+      ? `CASE WHEN type IN (${marks(slim)}) THEN json_object('agent', json_extract(body, '$.agent'), 'session_id', json_extract(body, '$.session_id'), 'ts', json_extract(body, '$.ts'), 'type', type, 'data', json_object('tool', json_extract(body, '$.data.tool'))) ELSE body END`
+      : 'body';
+    return this.db.prepare(`SELECT ${body} AS body FROM events WHERE ts > ? AND (${where}) ORDER BY id`)
+      .all(...slim, since, ...plain, ...kept.flatMap(([t, tools]) => [t, ...tools]))
+      .map((r) => JSON.parse(r.body));
   }
 
   onChange(fn) {

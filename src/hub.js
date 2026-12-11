@@ -9,7 +9,7 @@ import { basename, extname, isAbsolute, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.js';
 import { fromHook } from './adapters/hooks.js';
-import { attentionQueue, prAlertKey, trustOf, SILENT_MS, turnBase, summarizeToolInput, isRisky } from './reduce.js';
+import { attentionQueue, prAlertKey, trustOf, SILENT_MS, turnBase, summarizeToolInput, isRisky, sessionKey } from './reduce.js';
 import { liveAgents, orphanReason, livenessOf } from './reconcile.js';
 import { scanHistory, usageFor, transcriptTail } from './transcripts.js';
 import { createGitHub } from './github.js';
@@ -25,10 +25,10 @@ import { install as installHooks, installStatusline } from './install.js';
 import { rememberOriginal, forgetOriginal, originalCommand } from './statusline.js';
 import { createAccounts } from './accounts.js';
 import { groupTasks } from './tasks.js';
-import { learn, LEARN_TYPES, WINDOW_MS } from './learn.js';
+import { learn, LEARN_TYPES, LEARN_READ, WINDOW_MS } from './learn.js';
 import { lsRemote, readRemote, branchFiles, branchConflicts, branchDiff, remoteOf } from './cloudgit.js';
 import { parseRemote } from './github.js';
-import { resumeArgv, resumeCommand, shQuote, tmuxWindowArgs, tmuxSessionArgs, TMUX_SESSION } from './takeover.js';
+import { resumeArgv, resumeCommand, shQuote, tmuxWindowArgs, tmuxSessionArgs, TMUX_SESSION, SAFE_ID } from './takeover.js';
 
 const PUBLIC = fileURLToPath(new URL('../public/', import.meta.url));
 const MIME = {
@@ -116,6 +116,23 @@ const run = async (cmd, args, { okCodes = [], ...opts } = {}) => {
   });
 };
 const git = async (cwd, args) => (await run('git', ['-C', cwd, ...args]))?.trim() || null;
+// `git stash create` refreshes the index and so takes its lock: two at once
+// in one repository and one of them fails. One at a time per folder, then.
+// Answers the snapshot's ref, the HEAD it stands for when nothing has
+// changed, or null when git failed (never HEAD: that would claim the
+// uncommitted changes were not there).
+const stashing = new Map();
+const stashCreate = (cwd, message) => {
+  const turn = (stashing.get(cwd) || Promise.resolve()).then(async () => {
+    const out = await run('git', ['-C', cwd, 'stash', 'create', message]);
+    if (out == null) return null;
+    return out.trim() || git(cwd, ['rev-parse', 'HEAD']);
+  });
+  const settled = turn.catch(() => null);
+  stashing.set(cwd, settled);
+  settled.then(() => { if (stashing.get(cwd) === settled) stashing.delete(cwd); });
+  return turn;
+};
 
 export function createHub({
   dbPath = ':memory:',
@@ -172,6 +189,10 @@ export function createHub({
     if (s.runtime === 'cloud' && s.agent === 'claude' && hookRoute(s)) return 'hook';
     if (s.runtime === 'cloud' && s.agent === 'claude' && s.cloud_id) return 'cloud';
     if (!isLocal(s)) return null;
+    // Both routes below put the session id on a command line. An id that
+    // does not look like one an agent makes (a dash in front would be read as
+    // an option) gets no command at all.
+    if (!SAFE_ID.test(String(s.session_id || ''))) return s.tmux?.pane ? (promptOpen(s) ? null : 'tmux') : hookRoute(s);
     // Codex has an official way to hand a message to an existing session
     // (`codex queue`), so it needs neither tmux nor a guess about the terminal.
     if (s.agent === 'codex' && !s.imported) return 'queue';
@@ -197,7 +218,9 @@ export function createHub({
     waiting: s.waiting && {
       ...s.waiting, decidable: !!s.waiting.id && held.has(s.waiting.id), capability: capability(s, s.waiting),
       // The kind of command this is, when a rule for the whole kind is possible.
-      stem: s.waiting.kind === 'permission' ? stemOf(s.waiting.detail) : null,
+      // Not offered for a command cut short on the card: the kind would be
+      // read from a part of it only.
+      stem: s.waiting.kind === 'permission' && !s.waiting.clipped ? stemOf(s.waiting.detail) : null,
     },
     ...trustView(s),
     local: isLocal(s),
@@ -440,7 +463,7 @@ export function createHub({
   const relearn = () => { learned = { at: 0, value: null }; dirty.add('__quota__'); };
   function lessons() {
     if (learned.value && now() - learned.at < 60_000) return learned.value;
-    const value = learn(store.eventsOfTypes(LEARN_TYPES, now() - WINDOW_MS), {
+    const value = learn(store.eventsOfTypes(LEARN_TYPES, now() - WINDOW_MS, LEARN_READ), {
       now: now(), rules, dismissed: store.dismissedSuggestions(), mutedProjects,
       projectOf: (key) => { const s = store.get(key); return s ? projectOf(s) : null; },
     });
@@ -448,7 +471,9 @@ export function createHub({
     return value;
   }
   const snapshot = () => {
-    refreshTasks();
+    // Whatever the refresh regrouped must also reach the boards already open,
+    // which only hear of changes the tick sees.
+    for (const key of refreshTasks()) broadcast({ key });
     const sessions = store.list().filter((s) => !s.archived).map(view);
     return { now: now(), sessions, queue: queueOf(sessions), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(sessions), liveness: livenessView(), cli_versions: cliVersions, suggestions: lessons().suggestions.length };
   };
@@ -463,7 +488,9 @@ export function createHub({
   const TICK_MS = 120;
   const broadcast = (s) => {
     if (s?.key) dirty.add(s.key);
-    else if (!s || Object.keys(s).length) for (const x of store.list()) dirty.add(x.key); // unknown scope: recheck all
+    // Unknown scope: recheck everything on the board. An archived session left
+    // the board when it was archived (that change named it), so it is skipped.
+    else if (!s || Object.keys(s).length) for (const x of store.list()) if (!x.archived) dirty.add(x.key);
     if (pending) return;
     pending = setTimeout(() => {
       pending = null;
@@ -524,7 +551,7 @@ export function createHub({
     // A snapshot of the working tree as it was when we first saw the session,
     // uncommitted changes included. `git stash create` writes a commit object
     // and nothing else: no ref, no change to the index or the files.
-    const baseline = s.baseline || !head ? null : (await git(s.cwd, ['stash', 'create', 'session-board baseline'])) || head;
+    const baseline = s.baseline || !head ? null : await stashCreate(s.cwd, 'session-board baseline');
     const repo = top ? basename(top) : basename(s.cwd);
     // Worktrees of one repository have different folders but share a remote
     // (or at least a git directory): that is what makes them the same repo.
@@ -579,12 +606,11 @@ export function createHub({
   const shared = (s) => isLocal(s) && s.cwd && existsSync(s.cwd) &&
     store.list().some((o) => o.key !== s.key && !o.archived && o.cwd === s.cwd && o.host === s.host && o.state !== 'ended' && now() - o.last_event_ts < QUIET_MS * 6);
   async function treeState(cwd) {
-    const [tree, head, untracked] = await Promise.all([
-      git(cwd, ['stash', 'create', 'session-board attribution']),
-      git(cwd, ['rev-parse', 'HEAD']),
+    const [tree, untracked] = await Promise.all([
+      stashCreate(cwd, 'session-board attribution'),
       git(cwd, ['ls-files', '--others', '--exclude-standard']),
     ]);
-    return { tree: tree || head, untracked: new Set((untracked || '').split('\n').filter(Boolean)) };
+    return { tree, untracked: new Set((untracked || '').split('\n').filter(Boolean)) };
   }
   const before = new Map(); // tool_use_id -> tree state when the command began
   async function noteShellStart(s, id) {
@@ -1318,7 +1344,7 @@ export function createHub({
     return null;
   }
 
-  async function handle(req, res, { admitted = false } = {}) {
+  async function handle(req, res, { admitted = false, dropBox: viaDrop = false } = {}) {
     const url = new URL(req.url, 'http://localhost');
     const path = url.pathname;
     const body = async () => JSON.parse((await readBody(req)) || '{}');
@@ -1355,7 +1381,7 @@ export function createHub({
       // the repository is opened locally, where the machine's own hooks
       // already report. Those are marked only=cloud and ignored off-cloud.
       if (q.get('only') === 'cloud' && !cloudId) return json(res, 200, {});
-      const events = fromHook(hook[1], payload, {
+      const raw = fromHook(hook[1], payload, {
         host: cloudId ? 'claude-cloud' : q.get('host'),
         runtime: q.get('runtime'),
         cloudId,
@@ -1364,6 +1390,8 @@ export function createHub({
         source: q.get('source'),
         tmux,
       });
+      const events = viaDrop ? raw.map(dropped).filter(dropMayTouch) : raw;
+      if (viaDrop && raw.length && !events.length) return json(res, 200, {});
       if (payload.hook_event_name === 'PermissionRequest' && events.length) {
         return holdPermission(req, res, events[0], payload.tool_input);
       }
@@ -1402,9 +1430,10 @@ export function createHub({
       // made on the board's own API and never arrive this way, so a sender with
       // the token (a cloud session, through the drop box) cannot approve its own
       // commands or speak for the human.
-      const list = (Array.isArray(sent) ? sent : [sent]).filter(
+      let list = (Array.isArray(sent) ? sent : [sent]).filter(
         (e) => e && e.agent && e.session_id && typeof e.type === 'string' && !DECISION_TYPE.test(e.type),
       );
+      if (viaDrop) list = list.map(dropped).filter(dropMayTouch);
       ingest(list.map(({ id, ...e }) => ({ ...e, ...(id != null ? { eid: String(id) } : {}), ts: now(), session_id: String(e.session_id) })));
       return json(res, 200, { accepted: list.length });
     }
@@ -1460,7 +1489,7 @@ export function createHub({
     if (task && req.method === 'POST') {
       const id = decodeURIComponent(task[1]);
       const { adopt } = await body();
-      refreshTasks();
+      for (const key of refreshTasks()) broadcast({ key });
       const members = [...new Set([...tasks.values()].filter((t) => t.id === id).flatMap((t) => t.members))];
       if (!members.length) return json(res, 404, { error: 'no such task' });
       if (adopt && !members.includes(adopt)) return json(res, 400, { error: 'that session is not part of this task' });
@@ -1760,6 +1789,21 @@ export function createHub({
     const [x, y] = [a, b].map((v) => createHash('sha256').update(String(v)).digest());
     return timingSafeEqual(x, y);
   };
+  // The drop box speaks for cloud sessions only. Whatever it delivers is
+  // marked as remote and cloud, and loses what would point at this machine: a
+  // tmux pane to type into, a transcript path to read, a sequence that could
+  // make real reports look late. And it may not touch a session that came in
+  // through the main door, so a leaked token cannot read the replies queued
+  // for a local session, retarget its typing, or freeze it.
+  const dropped = (e) => {
+    const { seq: _seq, source: _source, transcript: _transcript, tmux: _tmux, ...rest } = e;
+    const data = rest.data && typeof rest.data === 'object' ? (({ tmux: _t, ...d }) => d)(rest.data) : rest.data;
+    return { ...rest, host: rest.cloud_id ? 'claude-cloud' : 'remote', runtime: 'cloud', ...(data !== undefined ? { data } : {}) };
+  };
+  const dropMayTouch = (e) => {
+    const s = store.get(sessionKey(e));
+    return !s || s.runtime === 'cloud';
+  };
   let dropBox = null;
   function listenDropBox(port, host, dropToken, { perMinute = 6000 } = {}) {
     if (!dropToken || String(dropToken).length < 16) throw new Error('the drop box needs a token of at least 16 characters');
@@ -1773,7 +1817,7 @@ export function createHub({
       if (!sameToken(sent, dropToken)) return json(res, 401, { error: 'unauthorized' });
       if (now() - windowStart > 60_000) { windowStart = now(); count = 0; }
       if ((count += 1) > perMinute) return json(res, 429, { error: 'too many deliveries' });
-      handle(req, res, { admitted: true }).catch((err) => {
+      handle(req, res, { admitted: true, dropBox: true }).catch((err) => {
         if (!res.headersSent) json(res, err.status || 400, { error: 'bad delivery' });
         else res.end();
       });

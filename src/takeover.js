@@ -5,7 +5,7 @@
 // tmux path hands tmux an argument vector, so no shell ever parses it.
 
 // Session ids are UUIDs for both agents; anything else is not offered.
-const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+export const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 // The interactive resume of each agent's CLI:
 //   claude --resume <session-id>   (see `claude --help`)

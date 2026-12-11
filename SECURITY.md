@@ -34,8 +34,10 @@ These are documented in the README under **Security**:
   defend against that.
 - Risky-command detection is pattern matching meant as a reminder, not a
   security boundary.
-- Fake cards through a leaked drop-box token: the drop box cannot read
-  session data or decide anything, but it can add cards.
+- A leaked drop-box token: the drop box cannot read session data, decide
+  anything, or reach a session that reports through the main port. It can
+  add fake cards, and it can pose as a cloud session that uses the same
+  token, which includes reading a reply queued for that cloud session.
 
 ## Supported versions
 

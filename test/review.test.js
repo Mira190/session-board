@@ -224,3 +224,32 @@ test('usage-limit windows and context fill arrive through the status line bridge
   assert.deepEqual([snap.quota.five_hour, snap.quota.seven_day.used], [null, 12], 'a window past its reset time is dropped');
   await hub.close();
 });
+
+test('a snapshot git could not take is not recorded as "nothing had changed"', async (t) => {
+  const dir = repo();
+  writeFileSync(join(dir, 'wip.txt'), 'the human was mid-edit before the session began\n');
+  const head = git(dir, 'rev-parse', 'HEAD');
+  // Another git command holds the index (an editor, a hook, a second snapshot).
+  writeFileSync(join(dir, '.git', 'index.lock'), '');
+  const { hub, hook } = await start();
+  t.after(() => hub.close());
+  await hook('s', dir, 'UserPromptSubmit', { prompt: 'go' });
+  await new Promise((r) => setTimeout(r, 400));
+  assert.notEqual(hub.store.get('claude:s').baseline, head);
+  assert.equal(hub.store.get('claude:s').turn_trees?.[1]?.start?.tree ?? null, null);
+});
+
+test('snapshots taken at the same moment in one folder all keep the uncommitted changes', async (t) => {
+  const dir = repo();
+  writeFileSync(join(dir, 'wip.txt'), 'the human was mid-edit before the sessions began\n');
+  const head = git(dir, 'rev-parse', 'HEAD');
+  const { hub, hook } = await start();
+  t.after(() => hub.close());
+  const ids = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'];
+  await Promise.all(ids.map((id) => hook(id, dir, 'UserPromptSubmit', { prompt: 'go' })));
+  for (const id of ids) {
+    const baseline = await until(() => hub.store.get(`claude:${id}`).baseline);
+    assert.notEqual(baseline, head, `${id}: a failed snapshot must not stand in as "nothing had changed"`);
+    assert.match(git(dir, 'diff', '--name-only', head, baseline), /wip\.txt/, id);
+  }
+});

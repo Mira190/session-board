@@ -1,6 +1,7 @@
 // Pure state machine: (session | undefined, event) -> session.
 // Everything the UI shows is derived from the event log through this function,
-// so the projection can be rebuilt at any time (`session-board rebuild`).
+// so the projection can be rebuilt at any time by replaying the log (the store
+// does this on start, from its last snapshot).
 
 // The working tree as it was when the latest turn began: the snapshot taken
 // at its prompt, or else the one taken when the turn before it ended.
@@ -117,7 +118,12 @@ function enter(s, phase, ts) {
 
 // Open a request, merging the duplicate reports one prompt produces
 // (PreToolUse/PermissionRequest carry the tool, Notification does not).
-function open(s, ts, kind, tool, detail, id, questions) {
+// `full` is the whole command when `detail` had to be cut for the card: the
+// risk check reads all of it, and the card shows how it ends.
+const TAIL = 200;
+function open(s, ts, kind, tool, detail, id, questions, full = detail) {
+  const clipped = typeof full === 'string' && typeof detail === 'string' && full.length > detail.length;
+  const risky = kind === 'permission' && isRisky(full);
   const same = s.requests.find(
     (r) => r.kind === kind && (!tool || !r.tool || (r.tool === tool && (!detail || !r.detail || r.detail === detail))),
   );
@@ -126,11 +132,14 @@ function open(s, ts, kind, tool, detail, id, questions) {
     same.detail ??= detail ?? null;
     same.id ??= id ?? null;
     same.questions ??= questions ?? null;
+    if (risky) same.risky = true;
+    if (clipped && !same.clipped) Object.assign(same, { clipped: true, tail: full.slice(-TAIL) });
     return;
   }
   s.requests.push({
     id: id ?? null, kind, tool: tool ?? null, detail: detail ?? null, ts, questions: questions ?? null,
-    risky: kind === 'permission' && isRisky(detail),
+    risky,
+    ...(clipped ? { clipped: true, tail: full.slice(-TAIL) } : {}),
   });
 }
 
@@ -191,7 +200,7 @@ function derive(s) {
   if (first) {
     s.state = 'needs_input';
     s.since = first.ts;
-    s.waiting = { id: first.id, kind: first.kind, tool: first.tool, detail: first.detail, questions: first.questions, risky: !!first.risky };
+    s.waiting = { id: first.id, kind: first.kind, tool: first.tool, detail: first.detail, questions: first.questions, risky: !!first.risky, ...(first.clipped ? { clipped: true, tail: first.tail } : {}) };
   } else {
     s.state = s.phase;
     s.since = s.phase_since;
@@ -381,7 +390,7 @@ export function reduce(prev, ev) {
         open(s, ts, 'question', d.tool, summarizeToolInput(d.tool, d.input), d.request_id, questionsOf(d.input));
       } else if (d.tool || !s.requests.length) {
         // A bare "needs your permission" notice adds nothing to an open request.
-        open(s, ts, 'permission', d.tool, summarizeToolInput(d.tool, d.input), d.request_id);
+        open(s, ts, 'permission', d.tool, summarizeToolInput(d.tool, d.input), d.request_id, null, summarizeToolInput(d.tool, d.input, Infinity));
       }
       working();
       break;

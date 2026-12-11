@@ -138,7 +138,7 @@ function describeState(s) {
         return { tone: 'review', what: t('{base} moved on; its branch now conflicts', { base: s.base_branch || t('the default branch') }), detail: (s.base_conflicts || []).join(', '), verb: '{age}' };
       }
       return s.waiting?.kind === 'permission'
-        ? { tone: 'urgent', what: s.waiting.tool ? t('Needs permission: {tool}', { tool: s.waiting.tool }) : t('Needs permission'), detail: s.waiting.detail, code: true, verb: 'waiting {age}' }
+        ? { tone: 'urgent', what: s.waiting.tool ? t('Needs permission: {tool}', { tool: s.waiting.tool }) : t('Needs permission'), detail: s.waiting.clipped ? `${s.waiting.detail}\n…\n${s.waiting.tail}` : s.waiting.detail, code: true, verb: 'waiting {age}' }
         : { tone: 'urgent', what: t('Asking you'), detail: s.waiting?.detail, verb: 'waiting {age}' };
     case 'failed':
       return { tone: 'urgent', what: s.rate_limited ? t('Stopped: rate limited or out of quota') : t('Stopped on an error'), detail: s.error, verb: 'stopped {age}' };
@@ -439,7 +439,7 @@ function checkLine(s) {
 
 const cardSig = (s) => JSON.stringify([
   s.state, s.since, s.title, s.host, s.repo, s.cwd, s.branch, s.runtime, s.agent, s.subagents, s.requests.length,
-  s.waiting && [s.waiting.kind, s.waiting.tool, s.waiting.detail, s.waiting.risky],
+  s.waiting && [s.waiting.kind, s.waiting.tool, s.waiting.detail, s.waiting.risky, s.waiting.clipped],
   s.current_tool, s.background, s.trust, s.doubt, s.pr, s.error, s.exited, s.settled, s.imported, s.rate_limited,
   s.state === 'working' ? s.last_prompt?.slice(0, 90) : s.last_message?.slice(0, 90), s.key === selected,
   s.unseen, s.snoozed && s.snoozed_until, column(s), s.triage, s.overlap, s.checks, s.last_edit_ts, s.activity, s.hooked, s.listed, s.base_conflicts?.length, s.ahead, s.behind, s.context_pct >= 85 && s.context_pct, s.task?.why, s.task?.role, multiAccount.has(s.agent) && accountName(s.account),
@@ -482,7 +482,7 @@ function batches(sessions) {
   const groups = new Map();
   for (const s of sessions) {
     const w = s.waiting;
-    if (s.state !== 'needs_input' || w?.kind !== 'permission' || !w.decidable || w.risky || !w.tool || !w.detail) continue;
+    if (s.state !== 'needs_input' || w?.kind !== 'permission' || !w.decidable || w.risky || w.clipped || !w.tool || !w.detail) continue;
     const k = `${w.tool}\n${w.detail}`;
     (groups.get(k) || groups.set(k, []).get(k)).push(s);
   }
@@ -1366,7 +1366,9 @@ function nowBlock(s, d) {
         el('button', { textContent: t('Hand back to terminal'), title: t('Do not decide here; let it ask in its own terminal'), onclick: () => decide(s, 'terminal') }),
       );
       // Decide it for every session, now and later.
-      if (!s.waiting.risky && s.waiting.tool && s.waiting.detail) {
+      // A command cut short on the card is decided one at a time: an exact
+      // rule would hold only its first part.
+      if (!s.waiting.risky && !s.waiting.clipped && s.waiting.tool && s.waiting.detail) {
         const always = (rule, label) => call('/api/rules', rule)
           .then(() => { toast(t('{label} will be allowed automatically in every session from now on.', { label }), () => fetch(api('/api/rules'), { method: 'DELETE', headers: { 'content-type': 'application/json' }, body: JSON.stringify(rule) })); advance(s.key); })
           .catch((e) => say(s.key, e.message));
@@ -1443,10 +1445,11 @@ function renderBench() {
   s = { ...row, files: detail.files || [], auto_allow: detail.auto_allow || [],
     last_prompt: detail.last_prompt ?? row.last_prompt, last_message: detail.last_message ?? row.last_message };
   const d = describe(s);
-  // Typing must survive live re-renders.
+  // Typing, and the place of a keyboard user, must survive live re-renders.
   const active = document.activeElement;
   const typing = active?.id && active.matches('input[type="text"], textarea')
     ? { id: active.id, start: active.selectionStart, end: active.selectionEnd } : null;
+  const pressing = !typing && active && active !== bench && bench.contains(active) && active.matches('button, a, summary, select, input') ? focusMark(bench, active) : null;
   const scope = scopeOf(s);
 
   const diff = more.diff;
@@ -1511,7 +1514,28 @@ function renderBench() {
   if (typing) {
     const field = document.getElementById(typing.id);
     if (field) { field.focus(); field.setSelectionRange(typing.start, typing.end); }
+  } else if (pressing) {
+    focusBack(bench, pressing);
   }
+  // A screen reader hears what changed about this session, not the whole
+  // drawer each time it is drawn again.
+  const said = `${agentName(s)}: ${d.what}`;
+  const live = $('#bench-said');
+  if (live && live.dataset.key === s.key && live.textContent !== said) live.textContent = said;
+  if (live) live.dataset.key = s.key;
+}
+
+// Where the focus was, as something that can be found again after a redraw:
+// the element's kind and words, and which of its look-alikes it was.
+function focusMark(root, node) {
+  const tag = node.tagName;
+  const words = node.textContent.trim();
+  const same = [...root.querySelectorAll(tag)].filter((x) => x.textContent.trim() === words);
+  return { tag, words, i: same.indexOf(node) };
+}
+function focusBack(root, { tag, words, i }) {
+  const same = [...root.querySelectorAll(tag)].filter((x) => x.textContent.trim() === words);
+  (same[i] || same[0])?.focus({ preventScroll: true });
 }
 
 // Diff and event history are fetched when a session is opened and again

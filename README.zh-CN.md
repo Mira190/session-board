@@ -345,11 +345,12 @@ node bin/session-board.js install claude --statusline
 | Remote Control 同步（`cloud-reporter --local`） | 什么都没有：请求是在你自己的电脑上发出的，连接由你批准 | 全部云端会话的状态快照，每次同步花一轮 |
 | 投递口（`serve --drop-port`）放到隧道后面 | 一个只进不出的端口 | 云端会话的实时事件，可在看板上批准它们的权限请求 |
 
-**投递口**是 hub 上单独的一个端口，只接受事件投递：通过它读不到任何会话数据，也不能批准、回复、归档或改规则，这些都只在本机的主端口上。带着正确的令牌去请求别的地址，一律是“不存在”。所以即使令牌泄露，最坏的结果是有人往你的看板上塞假卡片，而不是读到你的代码或操作你的 agent。它还有每分钟的投递上限。
+**投递口**是 hub 上单独的一个端口，只接受事件投递：通过它读不到任何会话数据，也不能批准、回复、归档或改规则，这些都只在本机的主端口上。带着正确的令牌去请求别的地址，一律是“不存在”。从这里进来的一律当作云端会话，不管它自称哪台主机；它也碰不到从主端口上报的会话：读不到你给本机会话排队的回复，不能让看板去另一个终端里打字，也不能让看板在本机运行任何东西。它还有每分钟的投递上限。
 
 剩下的风险要说清楚：
 
-- 假卡片可能骗你去点“批准”，但那背后没有真实的 agent 在等，所以不会执行任何东西。
+- 令牌泄露的话，别人可以往看板上塞假卡片。假卡片可以请你“批准”某件事，但背后没有真的 agent 在等，所以什么都不会运行。
+- 因为云端会话用的是同一个令牌，别人也能冒充你的某个云端会话：读到你给云端会话排队的回复，或者把它标成已停止、已结束。给云端会话的回复要当作会经过隧道的内容；怀疑泄露时请换令牌。
 - 云端投递过来的内容（指令、命令原文）会经过你选的隧道服务商。
 - 权限请求的批准结果只沿着发起请求的那条连接返回，别人拿不到。
 - 我没有请人做过安全审计；这是按“暴露面越小越好”设计的，不是保证。
@@ -481,6 +482,24 @@ claude mcp add session-board -- node /path/to/session-board/bin/session-board.js
 提供四个工具：`whats_waiting`（谁在等人）、`list_sessions`、`get_session`、`wait_for_session`（等某个会话做完，不用轮询）。
 
 **默认模式是只读的，而且是故意的**：如果 agent 能批准自己的权限请求，或者把自己的活标成已验收，看板就失去意义了。决定权只在界面上。分诊用的 `mcp --triage` 模式多一个写备注的工具，仍然不能做决定。
+
+## 环境变量
+
+每个设置都有对应的命令行参数，或在看板的设置里能改；这些变量是给脚本和服务用的同一套设置。设了变量就以变量为准。
+
+| 变量 | 作用 |
+|---|---|
+| `SESSION_BOARD_HOME` | 数据库、hub 地址和 `config.json` 放在哪里（默认 `~/.session-board`） |
+| `SESSION_BOARD_PORT`、`SESSION_BOARD_BIND`、`SESSION_BOARD_DB` | `--port`（4590）、`--bind`（127.0.0.1）和 `--db` 的默认值 |
+| `SESSION_BOARD_URL` | 还没记下地址时，hooks 和命令行去哪里找 hub |
+| `SESSION_BOARD_TOKEN` | 每个请求都要带的令牌；要在本机以外监听就必须设 |
+| `SESSION_BOARD_DROP_TOKEN` | 投递口（`serve --drop-port`）要求的令牌，至少 16 个字符 |
+| `SESSION_BOARD_PUBLIC_URL` | 手机推送里看板的地址 |
+| `SESSION_BOARD_NTFY`、`SESSION_BOARD_WEBHOOK` | 手机推送发到哪里 |
+| `SESSION_BOARD_NOTIFY_ON`、`SESSION_BOARD_NOTIFY_DETAIL`、`SESSION_BOARD_NOTIFY_DELAY`、`SESSION_BOARD_NOTIFY_DELAY_PERMISSION`、`SESSION_BOARD_QUIET` | 推送哪些类型、是否带命令原文、各等多久，以及免打扰时段 |
+| `SESSION_BOARD_LANG` | hub 自己写的文字用 `en` 还是 `zh` |
+| `SESSION_BOARD_GITHUB`、`SESSION_BOARD_CLOUD_GIT`、`SESSION_BOARD_CLOUD_DISCOVER`、`SESSION_BOARD_CLOUD_BRANCHES` | PR 状态，以及通过 git 找云端会话（设为 `off` 关闭） |
+| `SESSION_BOARD_CODEX_APP`、`SESSION_BOARD_CODEX_CLOUD` | 读 Codex 本地服务（`off` 关闭）和 Codex 云端任务（`1` 开启） |
 
 ## 安全
 

@@ -74,6 +74,10 @@ Env:     SESSION_BOARD_TOKEN  require this bearer token on every request
          SESSION_BOARD_NTFY   push to this ntfy topic URL when a session needs you and you are away
          SESSION_BOARD_WEBHOOK  ...or POST JSON here; SESSION_BOARD_NOTIFY_DETAIL=1 includes the command text
          SESSION_BOARD_HOME   where the database, endpoint file and config.json live
+         SESSION_BOARD_PORT, SESSION_BOARD_BIND, SESSION_BOARD_DB  defaults for --port, --bind and --db
+         SESSION_BOARD_URL    where hooks and the CLI find the hub when no address is written down
+         SESSION_BOARD_DROP_TOKEN  the token the drop box (serve --drop-port) requires, 16+ characters
+         The full list is in the README under "Environment variables".
          Notification settings can also be changed in the board (Settings); a variable that is set wins.`;
 
 async function endpoint() {
