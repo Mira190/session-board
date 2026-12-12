@@ -110,7 +110,14 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
     return result;
   }
 
-  function snapshot() {
+  // Full run history only for the task being looked at: a busy board otherwise sends megabytes on every change.
+  function slim(job) {
+    const { output, events, plan, initial, excluded, prices, ...rest } = job;
+    if (rest.verified) rest.verified = { ...rest.verified, report: undefined };
+    if (rest.ci) rest.ci = { ...rest.ci, output: undefined };
+    return { ...rest, summary: true };
+  }
+  function snapshot(focus) {
     const all = tasks();
     const done = new Set(all.filter(t => t.done).map(t => t.id));
     const jobs = runs();
@@ -129,7 +136,8 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
       impact.set(id, (impact.get(id) || 0) + 1);
     }
     for (const t of all) t.unlocks = impact.get(t.id) || 0;
-    return { tasks: all, runs: jobs, slots:{used:active.size,total:maxActive} };
+    return { tasks: all, runs: focus === undefined ? jobs : jobs.map(job => job.task === focus ? job : slim(job)),
+      ...(focus !== undefined && { focus }), slots:{used:active.size,total:maxActive} };
   }
 
   // A stale timer or browser must never overwrite a newer pause or claim.

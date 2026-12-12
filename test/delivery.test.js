@@ -201,3 +201,27 @@ test('closing the hub stops running agents and ignores their late exit', async t
   assert.equal(stopped, 1);
   assert.doesNotThrow(() => finish(true, 'late'));
 });
+
+test('the delivery list carries full history only for the task asked about', async t => {
+  const h = createHub();
+  t.after(() => h.close());
+  const { port } = await h.listen(0, '127.0.0.1');
+  const db = h.store.db;
+  for (const id of ['a', 'b']) db.prepare('INSERT INTO deliveries VALUES (?,?)').run(id, JSON.stringify({ id, rev: 1, title: id, keys: [], deps: [], decisions: [], done: false }));
+  const events = Array.from({ length: 40 }, (_, i) => ({ phase: 'test', at: i, status: 'failed', detail: 'x'.repeat(4000) }));
+  for (let i = 0; i < 40; i++) db.prepare('INSERT INTO runs VALUES (?,?,?)').run('r' + i, i ? 'b' : 'a',
+    JSON.stringify({ id: 'r' + i, task: i ? 'b' : 'a', status: 'exited', auto: true, events, output: 'y'.repeat(6000), verified: { tree: 'abc', report: 'z'.repeat(6000) }, version: 1 }));
+  const get = q => fetch('http://127.0.0.1:' + port + '/api/delivery' + q).then(r => r.text());
+  const focused = await get('?task=a');
+  const body = JSON.parse(focused);
+  assert.equal(body.focus, 'a');
+  const a = body.runs.find(r => r.task === 'a');
+  assert.equal(a.events.length, 40);
+  assert.equal(a.output.length, 6000);
+  const b = body.runs.find(r => r.task === 'b');
+  assert.equal(b.summary, true);
+  assert.equal(b.events, undefined);
+  assert.equal(b.verified.tree, 'abc');
+  assert.equal(b.verified.report, undefined);
+  assert.ok(focused.length < (await get('')).length / 20);
+});

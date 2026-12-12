@@ -1537,7 +1537,7 @@ export function createHub({
     }
     if (path === '/api/delivery') {
       res.setHeader('Cache-Control','no-store');
-      if (req.method === 'GET') return json(res, 200, delivery.snapshot());
+      if (req.method === 'GET') return json(res, 200, delivery.snapshot(url.searchParams.has('task') ? url.searchParams.get('task') : undefined));
       if (req.method === 'POST') {
         if (!sameOrigin(req) || req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 403, { error: 'forbidden' });
         const data = await body();

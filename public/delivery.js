@@ -13,7 +13,7 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
   const dialog = document.querySelector('#delivery-dialog');
   const api = '/api/delivery';
   let data = { tasks: [], runs: [] }, selected, generation = 0, signature, error = '', limit = 50;
-  let lane = 'all';
+  let lane = 'all', fetching;
   const running = task => runs(task).some(r => ['starting','running','pausing','stopping','scheduled'].includes(r.status));
   const taskById = id => data.tasks.find(x => x.id === id);
   const byTask = new Map();
@@ -54,7 +54,7 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
     if (seed?.key) tracking = seed.key;
     const seq = ++generation;
     try {
-      const result = await call(api);
+      const result = await call(api + '?task=' + encodeURIComponent(selected || ''));
       if (generation !== seq) return;
       data = result;
       byTask.clear();
@@ -320,7 +320,7 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
         r.allowed.map(a=>providerName[a]).join(' / ')].join(' · ')),
       r.budget > 0 && small(t('Estimated cost') + ' $' + (r.estimate/100).toFixed(2) + ' / $' + (r.budget/100).toFixed(2)),
       r.plan && el('ol',{},r.plan.map((step,i)=>el('li',{},(i<r.step ? '✓ ' : '')+step))),
-      r.auto && r.events.length > 0 && el('details',{},el('summary',{},t('Run history') + ' · ' + r.events.length),
+      r.auto && r.events?.length > 0 && el('details',{},el('summary',{},t('Run history') + ' · ' + r.events.length),
         ...r.events.slice().reverse().map(e=>el('div',{}, small([date(e.at),state(e.phase),providerName[e.agent],state(e.status),
           e.status==='started' && percent(e.remaining),e.reset && t('Resets')+' '+date(e.reset),e.tree?.slice(0,12),e.head?.slice(0,12)].filter(Boolean).join(' · ')),routingDetails(e),e.detail && pre(e.detail)))),
       r.verified && el('div',{className:'dc-proof'},el('b',{},t('Tests and independent review passed')),
@@ -518,6 +518,8 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
         b.unlocks-a.unlocks || a.updated-b.updated);
     const task = tasks.find(x => x.id === selected) || tasks[0];
     if (task) selected = task.id;
+    // The list holds only summaries of other tasks' runs; fetch this one's history once.
+    if (task && data.focus !== task.id && fetching !== task.id) { fetching = task.id; refresh(); }
     const visible = sessions().filter(s => matches([name(s), s.agent, s.branch, s.cwd, s.repo, s.host,
       s.pr?.title, s.pr && '#' + s.pr.number, s.waiting?.detail, s.last_prompt, s.last_message, s.dispatch?.text]));
     const urgent = new Map(queue().map((k, i) => [k,i]));
