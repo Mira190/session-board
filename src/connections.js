@@ -65,19 +65,29 @@ export function connections(host, { run = exec, login = execFile, review = revie
     return row;
   }
 
+  // Several runs often ask at once. Each check starts CLIs, so they share one that is
+  // still running. Nothing is kept afterwards: a new login must show on the next check.
+  const recent = new Map();
+  const fresh = id => {
+    if (recent.has(id)) return recent.get(id);
+    const row = check(id).finally(() => recent.delete(id));
+    recent.set(id, row);
+    return row;
+  };
+  async function check(id) {
+    const row = await inspect(id, false);
+    if (id === 'agy' && row.signedIn) {
+      // Accept only explicitly labelled remaining percentages, never guess the direction.
+      const { stdout } = await run(agy, ['usage'], opts).catch(() => ({}));
+      const values = [...stripVTControlCharacters(stdout || '').matchAll(/(?:remaining\s*:?\s*(\d{1,3})%|(\d{1,3})%\s*(?:left|remaining))/gi)]
+        .map(m => Number(m[1] || m[2])).filter(n => n <= 100);
+      if (values.length) row.remaining = Math.min(...values);
+    }
+    return row;
+  }
   return {
     async availability(ids) {
-      return Promise.all(ids.map(async id => {
-        const row = await inspect(id, false);
-        if (id === 'agy' && row.signedIn) {
-          // Accept only explicitly labelled remaining percentages, never guess the direction.
-          const { stdout } = await run(agy, ['usage'], opts).catch(() => ({}));
-          const values = [...stripVTControlCharacters(stdout || '').matchAll(/(?:remaining\s*:?\s*(\d{1,3})%|(\d{1,3})%\s*(?:left|remaining))/gi)]
-            .map(m => Number(m[1] || m[2])).filter(n => n <= 100);
-          if (values.length) row.remaining = Math.min(...values);
-        }
-        return row;
-      }));
+      return (await Promise.all(ids.map(fresh))).map(row => ({ ...row }));
     },
     async action({ action, id, digest }) {
       if (action === 'list') return Promise.all(Object.keys(providers).map(id=>inspect(id)));

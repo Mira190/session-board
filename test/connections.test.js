@@ -112,3 +112,21 @@ test('Antigravity stdin keeps prompts separate from flags and requires a success
     assert.equal(ok,status==='SUCCESS');
   }
 });
+
+test('checks that overlap share one run of the CLIs, and the next check runs them again', async () => {
+  let runs = 0, release;
+  const gate = new Promise(r => { release = r; });
+  const auth = connections('local', {
+    run:async()=>{ runs++; await gate; return {stdout:'{"loggedIn":true}'}; },
+    hookStatus:()=>({installed:true,missing:[]}),
+    review:async()=>({}),
+  });
+  const pending = [auth.availability(['codex','claude']), auth.availability(['codex','claude']), auth.availability(['codex'])];
+  release();
+  const [first, second] = await Promise.all(pending);
+  assert.equal(runs, 2);
+  first[0].remaining = 0;
+  assert.equal(second[0].remaining, undefined);
+  await auth.availability(['codex']);
+  assert.equal(runs, 3);
+});
