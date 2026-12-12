@@ -6,17 +6,44 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 import { EventEmitter } from 'node:events';
-import { readFileSync, mkdtempSync, writeFileSync, chmodSync } from 'node:fs';
+import { readFileSync, mkdtempSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { connect, snapshot, readThread, poller, hookTrust, READ_ONLY } from '../src/codexapp.js';
-import { plan } from '../src/install.js';
+import { plan, configPath } from '../src/install.js';
+import { reviewHooks } from '../src/codexapp.js';
 import { CODEX_EVENTS } from '../src/adapters/hooks.js';
 import { createHub } from '../src/hub.js';
 
 const FIX = fileURLToPath(new URL('./fixtures/codex-0.172/', import.meta.url));
+test('trust is bound to the reviewed hooks and ignores unrelated commands', async () => {
+  const path = configPath('codex');
+  const hooks = Object.entries(plan('codex', {}, { host:'local' }).hooks).map(([name, groups]) => ({
+    source:'user', sourcePath:path, enabled:true, handlerType:'command', eventName:name[0].toLowerCase()+name.slice(1),
+    command:groups[0].hooks[0].command, timeoutSec:groups[0].hooks[0].timeout, key:path+':'+name,
+    currentHash:'sha256:'+'a'.repeat(64), trustStatus:'untrusted',
+  }));
+  const other = { ...hooks[0], command:'other', key:path+':other' };
+  let writes = 0;
+  const options = { launch: () => fakeServer({
+    'hooks/list': () => ({data:[{hooks:[...hooks,other]}]}),
+    'config/batchWrite': ({edits}) => {
+      writes++;
+      assert.equal(edits[0].keyPath,'hooks.state');
+      assert.deepEqual(Object.keys(edits[0].value),hooks.map(h => h.key));
+      hooks.forEach(h => { h.trustStatus = 'trusted'; });
+    },
+  }) };
+  const read = digest => reviewHooks('local', digest, options);
+  const first = await read();
+  hooks[0].currentHash = 'sha256:'+'b'.repeat(64);
+  await assert.rejects(read(first.digest), /changed/);
+  assert.equal(writes,0);
+  assert.equal((await read((await read()).digest)).pending,0);
+  assert.equal(writes,1);
+});
 const app = JSON.parse(readFileSync(join(FIX, 'app-server.json'), 'utf8'));
 const hookLines = readFileSync(join(FIX, 'hooks.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 
@@ -230,27 +257,33 @@ test('the installed Codex CLI still has every command and flag the board uses', 
 
 test('a reply Codex queued but could not start is shown as held, not as sent', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sb-codex-'));
-  // A `codex` that prints what the real one printed.
-  writeFileSync(join(dir, 'codex'), '#!/bin/sh\ncat "$0.out"\n');
-  chmodSync(join(dir, 'codex'), 0o755);
-  const PATH = process.env.PATH;
-  process.env.PATH = `${dir}:${PATH}`;
-  const hub = createHub({ localHost: 'laptop' });
+  let output;
+  const hub = createHub({ localHost: 'laptop', queueCodex(cmd, args, opts, cb) {
+    assert.equal(cmd, 'codex');
+    assert.deepEqual(args.slice(0,4), ['queue','--thread','q1','--message']);
+    cb(null, output, '');
+  } });
   const { port } = await hub.listen(0, '127.0.0.1');
   const base = `http://127.0.0.1:${port}`;
   try {
     await fetch(`${base}/ingest/codex?host=laptop`, { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ session_id: 'q1', cwd: dir, hook_event_name: 'Stop', last_assistant_message: 'done' }) });
     const send = async (text, out) => {
-      writeFileSync(join(dir, 'codex.out'), out);
+      output = out;
       return (await fetch(`${base}/api/sessions/codex:q1/message`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }) })).json();
     };
     // Codex 0.172 with a daemon running, and without one.
     assert.equal((await send('one', 'Queued message 01a2 for thread q1.\n')).via, 'queue');
     assert.equal((await send('two', 'Warning: message was queued, but could not resume thread q1: start a local daemon or specify a server with --remote\nQueued message 01a3 for thread q1.\n')).via, 'queue-held');
     assert.equal(hub.store.get('codex:q1').outgoing.via, 'queue-held');
+    assert.equal(hub.snapshot().sessions.find(s=>s.key==='codex:q1').delivery_issue,true);
+    await fetch(base+'/ingest/codex?host=laptop', { method:'POST', headers:{'content-type':'application/json'},
+      body:JSON.stringify({ session_id:'gone', cwd:join(dir,'gone'), hook_event_name:'Stop' }) });
+    const missing = await fetch(base+'/api/sessions/codex:gone/message', { method:'POST',
+      headers:{'content-type':'application/json'}, body:JSON.stringify({ text:'must not run here' }) });
+    assert.equal(missing.status,409);
+    assert.match((await missing.json()).error,/directory unavailable/);
   } finally {
-    process.env.PATH = PATH;
     await hub.close();
   }
 });

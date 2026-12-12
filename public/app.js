@@ -3,6 +3,7 @@
 // where the selected session can be read, answered, reviewed and replied to
 // without leaving the page.
 import { t, lang, langPref, setLangPref, translatePage } from '/i18n.js';
+import { deliveryView, quotaDetails } from '/delivery.js';
 import { numberLines, anchorOf, quoteOf, reanchor, formatReview, loadPending, savePending } from '/review.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -39,7 +40,25 @@ let pinned = false; // true once the human picked a session themselves
 let notice = null; // { key, text } transient message in the workbench
 const seen = new Map(); // key -> state signature, to detect new requests
 const extra = new Map(); // key -> { sig, diff, events } lazily loaded detail
-const drafts = new Map(); // key -> unsent reply text
+// Tab-local so a refresh survives without sharing unsent text between windows.
+const drafts = new Map();
+function draft(key, value) {
+  const id = 'sb-draft:' + key;
+  if (value === undefined) {
+    if (!drafts.has(key)) {
+      try { drafts.set(key, sessionStorage.getItem(id) || ''); } catch { return ''; }
+    }
+    return drafts.get(key);
+  }
+  drafts.set(key, value);
+  try {
+    if (value) sessionStorage.setItem(id, value);
+    else sessionStorage.removeItem(id);
+  } catch { /* in-memory editing still works */ }
+}
+const draftKey = s => JSON.stringify([s.key, s.host, s.cwd, s.branch]);
+const targetOf = s => ({ turns:s.turns, since:s.since, cwd:s.cwd, route:s.reply, branch:s.branch,
+  host:s.host, lastDispatch:s.dispatch?.id || null });
 const picks = new Map(); // request id -> { question: { chosen: Set, other: string } }
 const scopes = new Map(); // key -> 'turn' | 'since' | 'session' | 'all' for the diff view
 
@@ -129,14 +148,16 @@ function doubtText(s) {
 
 function describeState(s) {
   switch (s.state) {
+    case 'unobserved':
+      return { tone: 'unsure', what: t('Saved Codex thread · live state unknown'), detail: null, verb: '' };
     case 'needs_input':
-      if (s.runtime === 'cloud' && !s.hooked) return { tone: 'urgent', what: t('Waiting on you in claude.ai'), detail: s.waiting?.detail || s.activity, verb: 'waiting {age}' };
       if (s.waiting?.kind === 'pr') {
         return { tone: 'urgent', what: prWhat(s.waiting.detail), detail: s.pr ? `PR #${s.pr.number}　${s.pr.title || ''}` : null, verb: '{age}' };
       }
       if (s.waiting?.kind === 'rebase') {
         return { tone: 'review', what: t('{base} moved on; its branch now conflicts', { base: s.base_branch || t('the default branch') }), detail: (s.base_conflicts || []).join(', '), verb: '{age}' };
       }
+      if (s.runtime === 'cloud' && !s.hooked) return { tone: 'urgent', what: t('Waiting on you in claude.ai'), detail: s.waiting?.detail || s.activity, verb: 'waiting {age}' };
       return s.waiting?.kind === 'permission'
         ? { tone: 'urgent', what: s.waiting.tool ? t('Needs permission: {tool}', { tool: s.waiting.tool }) : t('Needs permission'), detail: s.waiting.clipped ? `${s.waiting.detail}\n…\n${s.waiting.tail}` : s.waiting.detail, code: true, verb: 'waiting {age}' }
         : { tone: 'urgent', what: t('Asking you'), detail: s.waiting?.detail, verb: 'waiting {age}' };
@@ -202,11 +223,12 @@ const prFixText = (s) => {
 const rebaseText = (s) => t('{base} has moved on and your branch now conflicts with it ({files}). Rebase onto the latest {base}, resolve the conflicts, run the tests, and push.', {
   base: s.base_branch || t('the default branch'), files: (s.base_conflicts || []).join(', ') || '?' });
 const PR_STATE = { open: t('Open'), merged: t('Merged'), closed: t('Closed (not merged)') };
-const PR_CHECKS = { passing: t('Checks passing'), failing: t('Checks failing'), pending: t('Checks running') };
+const PR_CHECKS = { passing: t('Checks passing'), failing: t('Checks failing'), pending: t('Checks incomplete'), blocked:t('Checks need attention') };
 const PR_REVIEW = { approved: t('Approved'), changes_requested: t('Changes requested'), review_required: t('Review required') };
-const prLine = (pr) => [
+const prLine = (pr, tip) => [
   `PR #${pr.number}`, pr.draft && pr.state === 'open' ? t('Draft') : PR_STATE[pr.state],
-  pr.state === 'open' ? PR_CHECKS[pr.checks] : null, pr.state === 'open' ? PR_REVIEW[pr.review] : null,
+  pr.state === 'open' ? PR_CHECKS[pr.checks] : null, pr.head_sha && '@' + pr.head_sha.slice(0,10), pr.state === 'open' ? PR_REVIEW[pr.review] : null,
+  pr.checks === 'passing' && (!tip || tip !== pr.head_sha || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tip)) && t('PR only · current tree unverified'),
 ].filter(Boolean).join(' · ');
 const prTone = (pr) => (pr.state === 'merged' ? 'ok' : pr.checks === 'failing' || pr.review === 'changes_requested' ? 'bad' : '');
 const usageLine = (s) => {
@@ -265,7 +287,11 @@ function answersFor(s) {
 const answer = (s) => {
   const answers = answersFor(s);
   if (Object.keys(answers).length < s.waiting.questions.length) return say(s.key, t('Pick or type an answer for every question.'));
-  return act(s, () => call(`/api/requests/${s.waiting.id}`, { decision: 'answer', answers }));
+  return act(s, async () => {
+    await call(`/api/requests/${s.waiting.id}`, { decision: 'answer', answers });
+    picks.delete(s.waiting.id);
+    draft('question:' + s.waiting.id, '');
+  });
 };
 // Every filing action can be taken back for a few seconds.
 let toastTimer = 0;
@@ -287,17 +313,61 @@ const tomorrow = () => { const d = new Date(Date.now() + skew); d.setDate(d.getD
 const snooze = (s, body, label) => file(s, 'snooze', 'unsnooze', t('Snoozed until {label}. It comes back early if something new happens.', { label }), body);
 const markUnread = (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/unseen`, {}).then(() => { reading = null; advance(s.key); }).catch((e) => say(s.key, e.message));
 
-async function send(s) {
-  if (pendingOf(s.key).length) return sendReview(s); // the reply goes out with the pending review
-  const text = (drafts.get(s.key) || '').trim();
+const sending = new Map();
+function dispatchStatus(d) {
+  if (d.state === 'paused') return t('Paused');
+  if (d.state === 'cancelled' && d.via === 'managed') return t('Stopped');
+  if (d.state === 'cancelled') return t('Stopped before delivery');
+  if (d.state === 'running') return t('Codex is running in the original worktree');
+  if (d.state === 'exited') return t('Codex returned a result · review required');
+  if (d.via === 'managed' && d.state === 'failed' && !d.reason) return t('Codex stopped with an error');
+  if (d.state === 'sending') return t('Submitting…');
+  if (d.state === 'failed') return t('Submission failed') + ' · ' + d.reason;
+  if (d.state === 'uncertain') return t('No receipt. Check the original session before retrying.');
+  if (d.state === 'received') return t('Prompt received by the agent');
+  if (d.state === 'handed') return t('Returned to the agent through its hook');
+  if (d.via === 'cloud') return t('Submitted to Claude Cloud. Execution not confirmed. Check the original session.');
+  if (d.via === 'queue-held') return t('Queued but not running. Open the original thread in Codex or use codex resume.');
+  if (d.via === 'queue') return t('Queued in Codex · awaiting confirmation');
+  if (d.via === 'hook') return t('Queued for the end of this turn');
+  return t('Submitted · awaiting confirmation');
+}
+
+async function send(s, instruction) {
+  if (sending.has(s.key)) return;
+  const key = draftKey(s);
+  const note = draft(key);
+  const comments = instruction ? [] : pendingOf(s.key);
+  const text = instruction || (comments.length ? formatReview(comments, { note, t }) : note.trim());
   if (!text) return;
+  const expected = targetOf(s);
+  if (instruction) Object.assign(expected, { kind: s.waiting.kind, pr: s.prTarget, tip: s.tip, detail: s.waiting.detail });
+  const previous = s.dispatch || s.outgoing;
+  const sameAction = instruction && previous && (previous.kind === expected.kind && previous.pr === expected.pr &&
+    previous.tip === expected.tip && previous.since === expected.since || !previous.state && previous.via === 'cloud');
+  if (previous && previous.state !== 'failed' && (sameAction || previous.state === 'uncertain' || previous.text === text.slice(0,600))) {
+    if (!confirm(t('This may have already been submitted. Send again?'))) return;
+    expected.retry = previous.id;
+  }
+  sending.set(s.key, { state: 'sending', text });
+  pinned = true;
+  render();
   try {
-    // The id makes a retry or double click harmless.
-    await call(`/api/sessions/${encodeURIComponent(s.key)}/message`, { text, command_id: crypto.randomUUID() });
-    drafts.delete(s.key);
-    advance(s.key);
+    const out = await call(`/api/sessions/${encodeURIComponent(s.key)}/message`, { text, command_id: newId(), expected });
+    if (!out.via) throw new Error(t('No receipt. Check the original session before retrying.'));
+    if (!instruction && draft(key) === note) draft(key, '');
+    if (comments.length) {
+      commenting = null;
+      setPending(s.key, pendingOf(s.key).filter(c => !comments.some(old => old.id === c.id)));
+    }
+    toast(dispatchStatus(out));
   } catch (err) {
     say(s.key, err.message);
+    toast(err.message);
+  } finally {
+    sending.delete(s.key);
+    paint.bench = null;
+    render();
   }
 }
 
@@ -326,7 +396,7 @@ const GROUPS = [
   ['attention', t('Needs you'), t('Permissions, questions, failures, lost sessions, PR problems. Higher means more urgent.')],
   ['review', t('To review'), t('The agent says it is done and you have not looked yet.')],
   ['working', t('Working'), t('Does not need you. Amber ones have gone silent and may be waiting for you.')],
-  ['rest', t('Idle / ended'), t('Waiting for your next job, or already exited.')],
+  ['rest', t('Other sessions'), t('Waiting for your next job, or already exited.')],
 ];
 const MANY = 12; // past this many sessions, the working group starts folded
 
@@ -434,7 +504,7 @@ function checkLine(s) {
   if (!test) return el('div', { className: 'peek', textContent: t('No test run seen') });
   if (!test.ok) return el('div', { className: 'warn', textContent: t('Last test run failed') });
   if (s.last_edit_ts > test.ts) return el('div', { className: 'warn', textContent: t('Edited after the last test run') });
-  return el('div', { className: 'pr ok', textContent: t('Tests passed after the last edit') });
+  return el('div', { className: 'peek', textContent: t('Previous test passed · current tree unverified') });
 }
 
 const cardSig = (s) => JSON.stringify([
@@ -472,7 +542,7 @@ function card(s) {
     s.base_conflicts?.length > 0 && el('div', { className: 'warn', textContent: t('Conflicts with {base}', { base: s.base_branch || t('the default branch') }) }),
     s.state === 'review' && s.runtime !== 'cloud' && checkLine(s),
     s.context_pct >= 85 && el('div', { className: 'warn', textContent: t('Context {n}% full: it will compact soon and may lose early details', { n: s.context_pct }) }),
-    s.pr && el('div', { className: `pr ${prTone(s.pr)}`, textContent: prLine(s.pr) }),
+    s.pr && el('div', { className: `pr ${prTone(s.pr)}`, textContent: prLine(s.pr, s.tip) }),
   );
 }
 
@@ -529,7 +599,7 @@ function limitCard(group, hold = null) {
     el('div', { className: 'actions' },
       can.length > 0 && el('button', { className: 'primary', textContent: t('Tell {n} to continue', { n: can.length }), title: t('Sends “continue” to the ones the board can reach. Use it once the limit has reset.'),
         onclick: async () => {
-          const out = await each(can, (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/message`, { text: t('Continue where you left off.'), command_id: crypto.randomUUID() }));
+          const out = await each(can, (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/message`, { text: t('Continue where you left off.'), command_id: newId(), expected:targetOf(s) }));
           toast(t('Sent to {n} session(s).', { n: out.filter((r) => r.status === 'fulfilled').length }));
         } }),
       stopped.length > 0 && el('button', { textContent: t('Acknowledge all ({n})', { n: stopped.length }), onclick: async () => {
@@ -895,8 +965,9 @@ function evidence(s) {
   const tests = s.checks?.filter((c) => c.kind === 'test') || [];
   const lastTest = tests.at(-1);
   return el('div', { className: 'evidence' },
-    (s.checks || []).map((c) => el('span', { className: `check ${c.ok ? 'ok' : 'bad'}`, title: c.cmd },
-      `${c.ok ? '✓' : '✗'} ${t(CHECK_NAME[c.kind])} · ${t('{age} ago', { age: age(c.ts) })}`)),
+    (s.checks || []).map((c) => el('span', { className: `check ${c.ok ? 'none' : 'bad'}`, title: c.cmd },
+      [t(CHECK_NAME[c.kind]), c.ok ? t('Previously passed') : t('Previously failed'), t('{age} ago', { age: age(c.ts) }),
+        s.last_edit_ts > c.ts ? t('Stale') : t('Current tree unverified')].join(' · '))),
     !lastTest && el('span', { className: 'check none', textContent: t('No test run seen in this session') }),
     lastTest && s.last_edit_ts > lastTest.ts && el('span', { className: 'check bad', textContent: t('Edited again after the last test run') }));
 }
@@ -933,8 +1004,10 @@ function branchBlock(s, detail) {
       el('ul', { className: 'timeline' }, commits.map((c) => el('li', {}, el('time', { textContent: t('{age} ago', { age: age(c.ts) }) }), el('span', { textContent: c.subject }))))));
 }
 
-function conflictBlock(s, conflicts) {
+function conflictBlock(s, conflicts, coverage) {
   return el('div', {},
+    coverage && (coverage.unknown.length || coverage.skipped.length) > 0 && el('div', { className: 'warn' },
+      t('Checked {n} branches. Unknown or unchecked: {branches}', { n: coverage.checked.length, branches: [...coverage.unknown,...coverage.skipped].join(', ') })),
     s.overlap && el('div', { className: 'warn' }, t('Also being edited by {n} other live session(s) ({who}): {file}{more}', {
       n: s.overlap.sessions, who: s.overlap.with.join(', '), file: s.overlap.file, more: s.overlap.files > 1 ? t(' and {n} more file(s)', { n: s.overlap.files - 1 }) : '' })),
     (conflicts || []).map((c) => el('div', { className: 'warn' },
@@ -999,7 +1072,7 @@ let reviewEpoch = 0; // bumped on every change above, so the workbench repaints
 const pendingOf = (key) => reviews.get(key) || reviews.set(key, loadPending(prefs, key)).get(key);
 const reviewChanged = () => { reviewEpoch += 1; render(); };
 const setPending = (key, list) => { reviews.set(key, list); savePending(prefs, key, list); reviewChanged(); };
-const newId = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+const newId = () => crypto.randomUUID?.() || crypto.getRandomValues(new Uint32Array(4)).join('-');
 function openComposer(c) {
   commenting = { body: '', ...c };
   reviewChanged();
@@ -1092,7 +1165,7 @@ function pendingReview(s, files) {
   return el('div', { className: 'pending' },
     el('div', { className: 'actions' },
       el('b', { textContent: t('Pending review: {n} comment(s)', { n: list.length }) }),
-      el('button', { className: 'primary', textContent: t('Send review'), disabled: !s.reply, onclick: () => sendReview(s) }),
+        el('button', { className: 'primary', textContent: t('Send review'), disabled: !s.reply || sending.has(s.key), onclick: () => send(s) }),
       el('button', { textContent: t('Discard all'), onclick: () => { if (confirm(t('Discard all {n} pending comments?', { n: list.length }))) { commenting = null; setPending(s.key, []); } } })),
     el('p', { className: s.reply ? 'note' : 'warn', textContent: s.reply
       ? t('Sent as one reply that names each file and line. Anything in the reply box below goes with it.')
@@ -1102,24 +1175,6 @@ function pendingReview(s, files) {
       el('span', { textContent: ` ${c.body.length > 120 ? `${c.body.slice(0, 119)}…` : c.body}` }),
       !shown.has(c.path) && el('span', { className: 'note', textContent: t(' (not in this view of the diff)') }),
       el('button', { className: 'mini', textContent: '✕', title: t('Remove'), ariaLabel: t('Remove'), onclick: () => setPending(s.key, pendingOf(s.key).filter((x) => x.id !== c.id)) })))));
-}
-
-async function sendReview(s) {
-  const text = formatReview(pendingOf(s.key), { note: drafts.get(s.key) || '', t });
-  if (!text) return;
-  try {
-    const out = await call(`/api/sessions/${encodeURIComponent(s.key)}/message`, { text, command_id: newId() });
-    // Cleared only once it has gone: a failed send keeps every comment.
-    commenting = null;
-    drafts.delete(s.key);
-    setPending(s.key, []);
-    // Handed to Codex, but nothing runs it until the session is opened
-    // again: stay here and say so instead of moving on as if it were read.
-    if (out?.via === 'queue-held') say(s.key, t('Your review is queued in Codex, but no Codex process has this session open: it is read when the session is next opened (codex resume).'));
-    else advance(s.key);
-  } catch (err) {
-    say(s.key, err.message);
-  }
 }
 
 function diffView(diff) {
@@ -1132,21 +1187,23 @@ function diffView(diff) {
 
 function replyBox(s) {
   if (!s.reply) {
+    if (s.managed && s.state === 'working') return el('p', { className: 'note reply-part', textContent: t('Codex is running in the original worktree') });
     if (s.reply_blocked) return el('p', { className: 'note reply-part', textContent: t('Its terminal is stopped on the request above: anything typed there now would be taken as the answer to it. Handle the request first, then reply.') });
     if (s.runtime === 'cloud' || !s.local) return el('p', { className: 'note reply-part', textContent: t('This session is not on this machine; reply from its own interface.') });
     return el('p', { className: 'note reply-part', textContent: t('It runs in a terminal the board cannot type into (not tmux). Sessions started inside tmux can be replied to from here.') });
   }
   const area = el('textarea', {
-    id: 'reply', placeholder: t('Tell it what to do next…'), value: drafts.get(s.key) || '',
-    oninput: (e) => drafts.set(s.key, e.target.value),
-    onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(s); } },
+    id: 'reply', placeholder: t('Tell it what to do next…'), value: draft(draftKey(s)),
+    oninput: (e) => { pinned = true; draft(draftKey(s), e.target.value); },
+    onkeydown: (e) => { if (!e.isComposing && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(s); } },
   });
   return el('div', { className: 'reply reply-part' }, area,
     el('div', { className: 'actions' },
-      el('button', { className: 'primary', textContent: pendingOf(s.key).length ? t('Send with {n} review comment(s)', { n: pendingOf(s.key).length }) : t('Send'), onclick: () => send(s) }),
+      el('button', { className: 'primary', disabled: sending.has(s.key), textContent: pendingOf(s.key).length ? t('Send with {n} review comment(s)', { n: pendingOf(s.key).length }) : t('Send'), onclick: () => send(s) }),
       el('span', { className: 'note', textContent: (s.reply === 'tmux' ? t('Goes straight into its tmux window.')
         : s.reply === 'hook' ? t('It is mid-turn: this is handed to it when the turn ends, and it carries on from there.')
         : s.reply === 'cloud' ? t('Sent to the cloud session through the Claude Code CLI on this machine.')
+        : s.reply === 'managed' ? t('Continue the same Codex thread in its original worktree.')
         : s.reply === 'queue' ? t('Queued for the session through Codex’s own message queue.')
           : t('Its process has exited: this resumes the same session for another round in the background.')) + t(' Ctrl/⌘ + Enter to send') }),
     ));
@@ -1154,7 +1211,18 @@ function replyBox(s) {
 
 function questionForm(s) {
   const id = s.waiting.id;
-  const mine = picks.get(id) || picks.set(id, {}).get(id);
+  const key = 'question:' + id;
+  const mine = picks.get(id) || picks.set(id, Object.create(null)).get(id);
+  const save = () => draft(key, JSON.stringify(mine, (_, v) => v instanceof Set ? [...v] : v));
+  if (!Object.keys(mine).length && draft(key)) {
+    try {
+      const saved = JSON.parse(draft(key));
+      for (const q of s.waiting.questions) {
+        const p = saved[q.question];
+        if (Array.isArray(p?.chosen) && typeof p.other === 'string') mine[q.question] = { chosen:new Set(p.chosen), other:p.other };
+      }
+    } catch { draft(key, ''); }
+  }
   const single = s.waiting.questions.length === 1 && !s.waiting.questions[0].multiSelect;
   return el('div', { className: 'questions' }, s.waiting.questions.map((q, i) => {
     const p = (mine[q.question] ||= { chosen: new Set(), other: '' });
@@ -1166,13 +1234,14 @@ function questionForm(s) {
         onclick: () => {
           if (q.multiSelect) p.chosen.has(o.label) ? p.chosen.delete(o.label) : p.chosen.add(o.label);
           else { p.chosen.clear(); p.chosen.add(o.label); p.other = ''; }
-          if (single) answer(s); else render();
+          save();
+          if (single) answer(s); else { paint.bench = null; render(); }
         },
       }, el('b', { textContent: o.label }), o.description && el('span', { textContent: o.description })))),
       el('input', {
         id: `other-${id}-${i}`, type: 'text', placeholder: t('Or write your own answer…'), value: p.other,
-        oninput: (e) => { p.other = e.target.value; if (!q.multiSelect && p.other) p.chosen.clear(); },
-        onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); answer(s); } },
+        oninput: (e) => { p.other = e.target.value; if (!q.multiSelect && p.other) p.chosen.clear(); save(); },
+        onkeydown: (e) => { if (!e.isComposing && e.key === 'Enter') { e.preventDefault(); answer(s); } },
       }),
     );
   }));
@@ -1317,7 +1386,9 @@ function taskStrip(s) {
     ));
 }
 
-function nowBlock(s, d) {
+function nowBlock(s, d, history) {
+  const receipt = sending.get(s.key) || s.dispatch || s.outgoing;
+  const busy = receipt?.state === 'sending';
   const asking = s.state === 'needs_input' && s.waiting.kind === 'question';
   const form = asking && s.waiting.decidable && s.waiting.questions?.length;
   const kids = [
@@ -1335,7 +1406,7 @@ function nowBlock(s, d) {
     actions.append(...[
       s.reply && s.pr && el('button', {
         className: 'primary', textContent: t('Have it fix this'), title: prFixText(s),
-        onclick: () => { drafts.set(s.key, prFixText(s)); send(s); },
+        disabled: busy, onclick: () => send(s, prFixText(s)),
       }),
       s.pr && el('button', { textContent: t('Open PR'), onclick: () => window.open(s.pr.url, '_blank', 'noreferrer') }),
       el('button', { textContent: t('Got it (E)'), title: t('Leave it for now; the same problem will not remind you again'), onclick: () => ack(s) }),
@@ -1344,7 +1415,7 @@ function nowBlock(s, d) {
     actions.append(...[
       s.reply && el('button', {
         className: 'primary', textContent: t('Ask it to rebase'), title: rebaseText(s),
-        onclick: () => { drafts.set(s.key, rebaseText(s)); send(s); },
+        disabled: busy, onclick: () => send(s, rebaseText(s)),
       }),
       el('button', { textContent: t('Got it (E)'), title: t('Leave it for now; it will not remind you again unless it becomes clean and then conflicts again'), onclick: () => ack(s) }),
     ].filter(Boolean));
@@ -1424,6 +1495,22 @@ function nowBlock(s, d) {
   if (s.trust === 'unconfirmed') kids.push(el('div', { className: 'note unsure', textContent: t('The board cannot see what it is doing right now. If it is waiting for you, the prompt is in its own terminal: look there. This clears by itself with its next hook.') }));
   if (s.requests.length > 1) kids.push(el('div', { className: 'note', textContent: t('{n} more requests are queued behind this one.', { n: s.requests.length - 1 }) }));
   if (actions.childNodes.length) kids.push(actions);
+  if (receipt) kids.push(el('div', { role: 'status', className: 'dispatch-status' },
+    el('b', {}, dispatchStatus(receipt)),
+    receipt.ts && el('small', {}, new Date(receipt.ts).toLocaleString()),
+    receipt.text && el('div', {}, receipt.text),
+    receipt.via === 'queue-held' && s.takeover?.command && el('code', {}, s.takeover.command),
+    receipt.via === 'cloud' && s.url && el('a', { href: s.url, target: '_blank', rel: 'noreferrer', textContent: t('Open in claude.ai') }),
+    receipt.truncated && el('small', {}, t('Preview only · first 600 characters')),
+    receipt.checked && el('small', {}, t('Manually checked') + ' · ' + new Date(receipt.checked).toLocaleString()),
+    !busy && s.delivery_issue && el('button', { className:'mini', textContent:t('I checked this submission'),
+      title:t('Remove from delivery checks only. This does not confirm execution or dismiss the request.'),
+      onclick:() => act(s, () => call(`/api/sessions/${encodeURIComponent(s.key)}/checked`, { id:receipt.id, ts:receipt.ts }), { thenNext:false }) }),
+    receipt.text && !receipt.truncated && el('button', { className: 'mini', textContent: t('Copy'), onclick: e => copy(receipt.text, e.currentTarget) }),
+    history?.length > 0 && el('details', {}, el('summary', {}, t('Previous submissions ({n})', { n:history.length })),
+      ...history.slice().reverse().map(r => el('section', {},
+        el('small', {}, new Date(r.ts).toLocaleString(), ' · ', r.via, ' · ', dispatchStatus(r)),
+        el('div', {}, r.text, r.truncated ? '…' : ''))))));
   return el('div', { className: 'now', dataset: { tone: d.tone } }, kids);
 }
 
@@ -1462,16 +1549,19 @@ function renderBench() {
     el('h2', {}, s.title || s.session_id, el('button', { className: 'mini', textContent: t('Rename'), onclick: () => {
       const title = prompt(t('Name this session'), s.title || '');
       if (title?.trim()) call(`/api/sessions/${encodeURIComponent(s.key)}/rename`, { title }).catch((e) => say(s.key, e.message));
+    } }), el('button', { className:'mini', textContent:t('Track delivery'), onclick:() => {
+      $('#filter').value = filter = '';
+      setView('delivery', s);
     } })),
     s.pr && el('p', { className: `pr ${prTone(s.pr)}` },
-      el('a', { href: s.pr.url, target: '_blank', rel: 'noreferrer', textContent: prLine(s.pr) }),
+      el('a', { href: s.pr.url, target: '_blank', rel: 'noreferrer', textContent: prLine(s.pr, diff?.tip) }),
       s.pr.title ? `　${s.pr.title}` : '', s.pr.base ? ` → ${s.pr.base}` : ''),
     s.url && el('p', { className: 'pr' }, el('a', { href: s.url, target: '_blank', rel: 'noreferrer', textContent: t('Open in claude.ai') }),
       s.hooked ? '' : s.listed ? t('　Known from your cloud session list: state only, no detail of what it is waiting for.')
         : t('　Found through git: its commits and pull request are visible, but not whether it is waiting for you.')),
     notice?.key === s.key && el('div', { className: 'warn', textContent: notice.text }),
     taskStrip(s),
-    nowBlock(s, d),
+    nowBlock(s, d, detail.dispatchHistory),
 
     s.last_prompt && el('h3', { className: 'said', textContent: t('What you said last') }),
     s.last_prompt && el('div', { className: 'prose said', textContent: s.last_prompt }),
@@ -1480,17 +1570,10 @@ function renderBench() {
 
     branchBlock(s, detail),
     briefBlock(s, detail.brief),
-    conflictBlock(s, detail.conflicts),
+    conflictBlock(s, detail.conflicts, detail.coverage),
     reviewPanel(s, diff, scope),
 
     el('h3', { className: 'reply-part', textContent: t('Reply') }),
-    s.outgoing && el('div', { className: `${s.undelivered ? 'warn' : 'note'} reply-part` },
-      s.outgoing.via === 'hook' ? t('Waiting for its turn to end, then it gets:')
-      : s.outgoing.via === 'queue-held' ? t('Codex is holding this: no Codex process has the session open, so it runs when the session is next opened (codex resume):')
-      : s.undelivered
-        ? t('The message you sent has not been received yet ({why}):', { why: s.outgoing.via === 'tmux' ? t('its terminal may be stopped on another prompt, take a look') : t('the background process may not have started') })
-        : t('Sent, waiting for it to receive:'),
-      el('span', { className: 'prose', textContent: ` ${s.outgoing.text}` })),
     replyBox(s),
     takeoverBlock(s),
 
@@ -1550,10 +1633,11 @@ const openedAt = new Map(); // key -> the seen mark when the session was opened,
 
 async function loadExtra(s) {
   const scope = scopeOf(s);
-  const sig = `${s.state}:${s.last_event_ts}:${scope}:${reviewTick}`;
+  const sig = `${s.state}:${s.last_event_ts}:${s.tip}:${scope}:${reviewTick}`;
   const have = extra.get(s.key);
   if (have?.sig === sig) return;
-  extra.set(s.key, { ...have, sig });
+  const request = { sig };
+  extra.set(s.key, request);
   if (!openedAt.has(s.key)) openedAt.set(s.key, s.seen_ts || 0);
   const key = encodeURIComponent(s.key);
   const [diff, events, full] = await Promise.all([
@@ -1561,6 +1645,7 @@ async function loadExtra(s) {
     call(`/api/sessions/${key}/events`).catch(() => null),
     call(`/api/sessions/${key}/detail?since=${openedAt.get(s.key)}`).catch(() => null),
   ]);
+  if (extra.get(s.key) !== request || (diff?.tip && diff.tip !== byKey(s.key)?.tip)) return;
   extra.set(s.key, { sig, diff, events, full });
   if (selected === s.key) render();
 }
@@ -1571,7 +1656,7 @@ let reviewTick = 0; // bumped when a file is marked reviewed, to refetch the dif
 let reading = null;
 function noteReading() {
   const s = byKey(selected);
-  const want = s?.unseen && !document.hidden && $('#app').dataset.view !== 'board' ? s.key : null;
+  const want = s?.unseen && !document.hidden && !['board','delivery'].includes($('#app').dataset.view) ? s.key : null;
   if (reading?.key === want) return;
   clearTimeout(reading?.timer);
   reading = want && { key: want, timer: setTimeout(() => {
@@ -1584,7 +1669,7 @@ function select(key, byHuman) {
   selected = key;
   if (byHuman) {
     pinned = true;
-    if ($('#app').dataset.view === 'board') setView('inbox'); // the board has no workbench
+    if (['board', 'delivery'].includes($('#app').dataset.view)) setView('inbox');
     openCard();
   }
   if (cardOpen) scrollTo(0, 0);
@@ -1727,7 +1812,7 @@ function paint() {
     pinned = true;
     wanted = null;
     history.replaceState(null, '', location.pathname + location.search);
-    if ($('#app').dataset.view === 'board') setView('inbox');
+    if (['board', 'delivery'].includes($('#app').dataset.view)) setView('inbox');
     openCard(); // on a phone, straight to that card
   }
   // Follow the queue until the human picks something; never yank a session
@@ -1738,17 +1823,25 @@ function paint() {
     if (!current) pinned = false;
   }
   $('#app').dataset.phone = !narrow.matches ? '' : cardOpen && byKey(selected) ? 'card' : 'list';
+  if ($('#app').dataset.view === 'delivery') delivery.paint();
+  else paintWorkbench();
+  noteReading();
+  paintSummary();
+}
+
+function paintWorkbench() {
   const groups = grouped();
   const office = $('#app').dataset.view === 'office' && !narrow.matches;
   if (office) renderOffice(); else renderLists(groups);
   const s = byKey(selected);
   // The workbench is rebuilt only when what it shows has changed.
   const more = extra.get(selected) || {};
-  const benchSig = JSON.stringify([s, reviewTick, compareTick, more.diff?.files, more.full?.brief, more.full?.conflicts, more.full?.commits?.length, s && siblings(s).map((m) => [m.key, m.state, m.since, m.files_count, m.pr, m.task?.role]), more.sig, !!more.diff, !!more.events, !!more.full, notice, scopes.get(selected), snap.sessions.length > 0, reviewEpoch]);
+  const benchSig = JSON.stringify([s, sending.has(selected), reviewTick, compareTick, more.diff?.files, more.full?.brief, more.full?.conflicts, more.full?.coverage, more.full?.commits?.length, s && siblings(s).map((m) => [m.key, m.state, m.since, m.files_count, m.pr, m.task?.role]), more.sig, !!more.diff, !!more.events, !!more.full, notice, scopes.get(selected), snap.sessions.length > 0, reviewEpoch]);
   if (benchSig !== paint.bench) { paint.bench = benchSig; renderBench(); }
   if (s) loadExtra(s);
-  noteReading();
+}
 
+function paintSummary() {
   const count = { attention: 0, review: 0, working: 0 };
   let onHold = 0;
   for (const x of snap.sessions) if (heldUntil(x)) onHold += 1; else if (column(x) in count) count[column(x)] += 1;
@@ -1825,8 +1918,15 @@ function beep() {
 
 // ------------------------------------------------------------------- wiring --
 
-function setView(view) {
+const delivery = deliveryView({ el, call, byKey, draft, targetOf, newId, copy, sessions: () => snap.sessions, queue: () => snap.queue,
+  open: key => select(key, true), describe, dispatchStatus, prLine, filter: () => filter });
+
+function setView(view, seed) {
   $('#app').dataset.view = view;
+  $('#view-delivery').setAttribute('aria-pressed', String(view === 'delivery'));
+  $('#delivery').hidden = view !== 'delivery';
+  $('footer').hidden = view === 'delivery';
+  if (view === 'delivery') delivery.refresh(seed);
   $('#view-inbox').setAttribute('aria-pressed', String(view === 'inbox'));
   $('#view-board').setAttribute('aria-pressed', String(view === 'board'));
   $('#view-office').setAttribute('aria-pressed', String(view === 'office'));
@@ -1836,12 +1936,14 @@ function setView(view) {
 
 function connect() {
   const es = new EventSource(api('/api/stream'));
+  es.addEventListener('delivery', () => delivery.refresh());
   const conn = $('#conn');
   es.onopen = () => { conn.textContent = t('Live'); conn.className = 'conn ok'; };
   es.onerror = () => { conn.textContent = t('Disconnected, reconnecting…'); conn.className = 'conn bad'; };
   es.onmessage = (m) => {
     const msg = JSON.parse(m.data);
     if (msg.sessions) { // full picture, on (re)connect
+      delivery.refresh();
       all.clear();
       for (const s of msg.sessions) all.set(s.key, s);
     } else { // delta
@@ -1857,6 +1959,7 @@ function connect() {
   };
 }
 
+$('#view-delivery').onclick = () => setView('delivery');
 $('#view-inbox').onclick = () => setView('inbox');
 $('#view-board').onclick = () => setView('board');
 $('#view-office').onclick = () => setView('office');
@@ -1870,6 +1973,7 @@ document.addEventListener('keydown', (e) => {
   const s = byKey(selected);
   const k = e.key.toLowerCase();
   if (k === '/') { e.preventDefault(); return $('#filter').focus(); }
+  if ($('#app').dataset.view === 'delivery') return;
   if (k === 'n') {
     if (!snap.queue.length) return;
     const i = snap.queue.indexOf(selected);
@@ -2114,6 +2218,110 @@ $('#learn').onclick = async () => {
   show(await call('/api/learn'));
   dialog.showModal();
 };
+const connectionDialog = $('#connections-dialog');
+const localBoard = ['localhost','127.0.0.1','[::1]'].includes(location.hostname);
+$('#connections').hidden = !localBoard;
+$('#connections').onclick = () => {
+  const dialog = connectionDialog;
+  const list = el('div');
+  const note = el('p', { className: 'note', role: 'status' });
+  const request = (action, id, digest) => call('/api/connections', { action, id, digest });
+  const button = (textContent, fn, primary = false) => el('button', {
+    textContent, className: primary ? 'primary' : '', onclick: async e => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      note.textContent = '';
+      try { await fn(); } catch (err) { note.textContent = err.message; }
+      finally { b.disabled = false; }
+    },
+  });
+  const names = { codex: 'Codex', claude: 'Claude Code', agy: 'Antigravity · Gemini', gh: 'GitHub' };
+  const urls = { codex:'https://developers.openai.com/codex/cli/', claude:'https://code.claude.com/docs/en/setup',
+    agy:'https://antigravity.google/docs/getting-started/?tab=cli', gh:'https://cli.github.com/' };
+  async function signIn(id) {
+    let result = await request('login', id);
+    while (result.pending && dialog.open && list.isConnected) {
+      note.textContent = names[id] + ' · ' + t('Finish signing in with the provider') + (result.code ? ' · ' + result.code : '');
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      result = await request('poll', id);
+    }
+    if (list.isConnected && dialog.open) {
+      await refresh();
+      if (result.failed) note.textContent = t('Sign-in failed or expired. Check the provider and retry.');
+    }
+  }
+  function card({ id, missing, signedIn, installed, review }) {
+    const actions = el('div', { className: 'actions' });
+    const detail = el('section', { className: 'connection-card' },
+      el('div', { className: 'connection-row' }, el('strong', {}, names[id]),
+        el('span', {}, missing ? t('CLI not found') : signedIn ? t('Signed in') :
+          signedIn === false ? t('Sign-in required') : t('Could not verify sign-in'))), actions);
+    if (missing) actions.append(el('a', { href: urls[id], target:'_blank', rel:'noreferrer' }, t('Installation guide')));
+    else if (!signedIn) actions.append(button(t('Sign in'), () => signIn(id), true));
+    if (signedIn && ['codex','claude'].includes(id)) actions.append(button(t('Check quota'),async()=>{
+      let pre = $('pre',detail);
+      if (!pre) detail.append(pre=el('pre'));
+      pre.textContent=t('Checking this machine…');
+      try {
+        const row=(await call('/api/delivery',{action:'capacity'})).find(x=>x.id===id);
+        pre.textContent=row && quotaDetails(row).join('\n') || t('Quota unknown');
+      } catch(err) { pre.textContent=err.message; }
+    }));
+    if (id === 'agy' && signedIn) for (const action of ['usage','models']) actions.append(button(action === 'usage' ? t('Check quota') : t('Available models'), async () => {
+      let pre = $('pre', detail);
+      if (!pre) detail.append(pre = el('pre'));
+      pre.textContent = t('Checking this machine…');
+      try { pre.textContent = (await request(action, id)).usage; }
+      catch (err) { pre.textContent = err.message; }
+    }));
+    if (installed === false) actions.append(button(t('Install hooks'), async () => {
+      if (!confirm(t('Add Session Board hooks to the local CLI configuration? Session events and approval requests will go to this board.'))) return;
+      await call('/api/health/fix', { action: 'hooks:' + id });
+      await refresh();
+      loadHealth(true).catch(() => {});
+    }));
+    if (installed && id === 'claude') actions.append(el('span', {}, t('Hooks installed')));
+    if (installed && id === 'codex') {
+      if (!review) actions.append(t('Cannot verify hooks. Check /hooks in Codex.'));
+      else if (!review.pending) actions.append(el('span', {}, t('Hooks trusted')));
+      else {
+        const approve = el('input', { type: 'checkbox' });
+        const trust = button(t('Trust reviewed hooks'), async () => {
+          if (!approve.checked) return;
+          await request('trust', id, review.digest);
+          await refresh();
+          loadHealth(true).catch(() => {});
+        }, true);
+        trust.disabled = true;
+        approve.onchange = () => { trust.disabled = !approve.checked; };
+        detail.append(el('details', {},
+          el('summary', {}, t('Review {n} pending hooks', { n: review.pending })),
+          el('p', { className: 'note' }, t('Codex will run this local command for the events below. The board can receive session content and answer permission requests.')),
+          el('pre', {}, review.path + '\n' + review.command),
+          el('ul', {}, review.hooks.map(h => el('li', {}, h.name + ' · ' + h.timeout + 's · ' + h.trustStatus))),
+          el('label', {}, approve, ' ', t('I reviewed this command and these events.')), el('div', {className:'actions'}, trust)));
+      }
+    }
+    return detail;
+  }
+  let generation = 0;
+  async function refresh() {
+    const n = ++generation;
+    note.textContent = t('Checking this machine…');
+    const rows = await request('list');
+    if (n !== generation) return;
+    list.replaceChildren(...rows.map(card));
+    note.textContent = '';
+  }
+  dialog.replaceChildren(el('article', {},
+    el('div', {className:'connection-row'}, el('h3', {id:'connections-title'}, t('Connections')), button(t('Close'), () => dialog.close())),
+    el('p', {className:'note'}, t('Sign in through official CLIs. Passwords stay with each provider. Hook access is a separate choice.')),
+    list, note, button(t('Check again'), refresh)));
+  dialog.showModal();
+  prefs.set('connections-seen', '1');
+  refresh().catch(err => { note.textContent = err.message; });
+};
+
 $('#settings').onclick = () => {
   const dialog = $('#settings-dialog');
   const article = $('article', dialog);
@@ -2212,8 +2420,9 @@ let wanted = decodeURIComponent(location.hash.slice(1)) || null;
 addEventListener('hashchange', () => { wanted = decodeURIComponent(location.hash.slice(1)) || null; render(); });
 
 translatePage();
+if (localBoard && !wanted && !prefs.get('connections-seen')) $('#connections').click();
 loadHealth().catch(() => {}); // marks ⚙ when a check fails
-setView(['board', 'office'].includes(prefs.get('view')) ? prefs.get('view') : 'inbox');
+setView(['board', 'office', 'delivery'].includes(prefs.get('view')) ? prefs.get('view') : 'inbox');
 setInterval(tickAges, 5000); // waiting timers tick without re-rendering anything // keep timers ticking
 $('#legend').replaceChildren(...legend());
 connect();

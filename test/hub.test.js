@@ -214,7 +214,7 @@ test('reconciliation marks orphaned local sessions unknown, and only those', asy
   await hub.close();
 });
 
-test('backfill imports history once; replies go by tmux or headless or not at all', async () => {
+test('backfill imports history once; replies go by tmux or headless or not at all', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'sb-hist-'));
   mkdirSync(join(dir, 'claude', '-work-a'), { recursive: true });
   const file = join(dir, 'claude', '-work-a', 'sess-1.jsonl');
@@ -234,6 +234,7 @@ test('backfill imports history once; replies go by tmux or headless or not at al
     history: (o) => scanHistory({ ...o, dirs: { claude: join(dir, 'claude'), codex: join(dir, 'codex') } }),
     launch: (...a) => launched.push(a),
   });
+  t.after(() => hub.close());
   assert.deepEqual(await (await post('/api/backfill', { days: 7 })).json(), { scanned: 1, imported: 1 });
   assert.deepEqual(await (await post('/api/backfill', { days: 7 })).json(), { scanned: 1, imported: 0 });
   const s = (await (await fetch(base + '/api/sessions')).json()).sessions[0];
@@ -256,12 +257,14 @@ test('backfill imports history once; replies go by tmux or headless or not at al
   await post('/ingest/claude?host=laptop', { session_id: 'sess-1', hook_event_name: 'UserPromptSubmit', prompt: 'something typed in the terminal' });
   assert.ok(hub.store.get(s.key).outgoing, 'a different prompt does not confirm ours');
   await post('/ingest/claude?host=laptop', { session_id: 'sess-1', hook_event_name: 'UserPromptSubmit', prompt: 'also add /readyz' });
+  assert.equal(hub.store.get(s.key).dispatchHistory[0].state, 'received');
+  assert.equal(hub.store.get(s.key).outgoing.id, 'c1', 'one receipt cannot confirm two identical messages');
+  await post('/ingest/claude?host=laptop', { session_id: 'sess-1', hook_event_name: 'UserPromptSubmit', prompt: 'also add /readyz' });
   assert.deepEqual([hub.store.get(s.key).state, hub.store.get(s.key).outgoing], ['working', null]);
 
   await post('/ingest/claude?host=laptop', { session_id: 'live', cwd: dir, hook_event_name: 'Stop' });
   const live = await post(`/api/sessions/${encodeURIComponent('claude:live')}/message`, { text: 'hi' });
   assert.equal(live.status, 409, 'a live session outside tmux cannot be typed into');
-  await hub.close();
 });
 
 test('install merges with existing hooks and uninstall restores them', () => {

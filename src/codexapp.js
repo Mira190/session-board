@@ -14,7 +14,7 @@
 // otherwise. It never starts the daemon itself.
 //
 // The board is one more client of that server and must never get in the way
-// of the others: it only calls the read-only methods listed in READ_ONLY.
+// of the others: polling only calls the read-only methods in READ_ONLY.
 // Nothing here loads, resumes, subscribes to or writes a thread, so it never
 // holds a thread's writer lock.
 //
@@ -22,7 +22,8 @@
 // handshake both ways, thread/list with live statuses from the daemon,
 // readStates, the login-required answer for usage, and hooks/list.
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
+import { configPath, plan } from './install.js';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -96,7 +97,39 @@ function websocket(child, receive, fail) {
   return (text) => { const p = Buffer.from(text); if (open) child.stdin.write(frame(1, p)); else pending.push(p); };
 }
 
-export function connect({ command = 'codex', daemon = false, launch = spawn } = {}) {
+export const connect = options => client(options, false);
+
+// Only the local review dialog can request a write. Build the entire edit from
+// fresh Codex metadata, never from keys, commands or hashes supplied by HTTP.
+export async function reviewHooks(host, approved, options) {
+  const path = configPath('codex');
+  const expected = Object.entries(plan('codex', {}, { host }).hooks);
+  const c = client(options, !!approved);
+  try {
+    const list = (await c.call('hooks/list', { cwds: [process.cwd()] })).data[0].hooks;
+    const hooks = expected.map(([name, groups]) => {
+      const def = groups[0].hooks[0];
+      const found = list.filter(h => h.source === 'user' && h.sourcePath === path && h.enabled && !h.isManaged &&
+        h.eventName === name[0].toLowerCase() + name.slice(1) && h.handlerType === 'command' &&
+        h.command === def.command && !h.async && h.matcher == null && h.timeoutSec === def.timeout &&
+        h.key.startsWith(path + ':') && /^sha256:[a-f0-9]{64}$/.test(h.currentHash));
+      if (found.length !== 1) throw new Error('Check Codex hook definitions in /hooks');
+      const { key, currentHash, trustStatus } = found[0];
+      return { name, key, currentHash, trustStatus, timeout: def.timeout };
+    });
+    const digest = createHash('sha256').update(JSON.stringify(hooks)).digest('hex');
+    if (hooks.some(h => !['trusted','untrusted','modified'].includes(h.trustStatus))) throw new Error('Unknown hook trust state');
+    const pending = hooks.filter(h => h.trustStatus !== 'trusted');
+    if (approved) {
+      if (approved !== digest || !pending.length) throw new Error('Hook definitions changed. Review again.');
+      const value = Object.fromEntries(pending.map(h => [h.key, { trusted_hash: h.currentHash }]));
+      await c.call('config/batchWrite', { edits: [{ keyPath: 'hooks.state', value, mergeStrategy: 'upsert' }] });
+      return reviewHooks(host, null, options);
+    }
+    return { path, command: expected[0][1][0].hooks[0].command, hooks, digest, pending: pending.length };
+  } finally { c.close(); }
+}
+function client({ command = 'codex', daemon = false, launch = spawn } = {}, review) {
   const child = launch(command, daemon ? ['app-server', 'proxy'] : ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'] });
   let next = 1;
   const waiting = new Map();
@@ -120,7 +153,7 @@ export function connect({ command = 'codex', daemon = false, launch = spawn } = 
   };
   const write = daemon ? websocket(child, receive, fail) : lines(child, receive);
   const send = (method, params) => new Promise((resolve, reject) => {
-    if (!READ_ONLY.has(method)) return reject(new Error(`${method} is not a read-only method; the board does not send it`));
+    if (!READ_ONLY.has(method) && !(review && method === 'config/batchWrite')) return reject(new Error(`${method} is not a read-only method; the board does not send it`));
     if (closed) return reject(new Error('codex app-server closed'));
     const id = next++;
     waiting.set(id, { resolve, reject });
@@ -207,7 +240,8 @@ export function readLimits(r) {
 // `live` says whether this came from the server the threads run in.
 export async function snapshot(conn) {
   try {
-    const list = await conn.call('thread/list', { limit: 100, sortKey: 'updated_at' });
+    // Codex omits exec (including our worktree launches) from its default list.
+    const list = await conn.call('thread/list', { limit: 100, sortKey: 'updated_at', sourceKinds: ['cli', 'vscode', 'exec', 'appServer'] });
     const limits = await conn.call('account/rateLimits/read').then(readLimits).catch(() => null);
     return { threads: (list?.data || []).map((t) => readThread(t, list.readStates)).filter((t) => t.id && !t.subagent), limits, live: !!conn.daemon };
   } catch {

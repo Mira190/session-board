@@ -6,6 +6,28 @@ One place to manage all your coding-agent sessions: Claude Code and Codex, local
 
 ![Workbench](docs/workbench.png)
 
+## Connections
+
+On first local visit, sign in through the official Codex, Claude Code, GitHub and Antigravity CLIs. The provider handles credentials. Review the command and events before approving Codex hooks. A separate local Codex client records only the reviewed hashes via config/batchWrite. Changed definitions need a new review.
+
+Install [Google agy](https://antigravity.google/docs/getting-started/?tab=cli) (tested CLI version 1.5.29). The board checks ~/.session-board/bin, the Windows installer location, then PATH. Check models and quota after login and select Antigravity under Delivery. Specify a Gemini model ID or leave blank for the account default. Google account and CLI settings determine billing. Only single-turn managed runs are supported.
+
+## Delivery center
+
+Use **Autonomous delivery** on a task with a trusted Git folder. Select at least two signed-in agents, quota reserve, call and repair limits, and a test runner. The board plans, implements, tests, repairs and requests independent review. Publishing stays manual. Local Node tests execute project code with your permissions. Cost estimates use your per-call inputs and cannot enforce vendor spending limits. [Workflow guide in Chinese](docs/autonomous-delivery.zh-CN.md)
+
+Choose **Track delivery** on a session to create or reopen its task. **Check delivery** collects failed, uncertain, held and overdue submissions. Checking one manually clears only its reminder. Drafts survive refresh in the same browser tab.
+
+Quick fixes leave a receipt beside the action. Check the original Claude Cloud session before retrying, especially after a timeout. Board-launched Codex jobs can resume in their original worktree and thread. External Codex threads use the native queue and may need to be opened to run a queued message.
+
+Run `node bin/session-board.js serve` from the checkout and open **Delivery → New task**. Add acceptance criteria, link existing sessions and select dependencies. The unblock count includes direct dependents with no other outstanding prerequisite. Resolving a task never starts another agent or grants permission.
+
+Choose a trusted local repository, base branch, provider and optional model. Each launch creates a sibling worktree and branch. Review mode uses Claude plan mode or the Codex read-only sandbox. Up to eight launches can run at once. Worktrees share Git configuration. Only use trusted projects. Handoff drafts can include a source session's latest context. Check each recipient and draft before sending. If a receipt is uncertain, inspect the original session before retrying.
+
+Expand a finished run to review, stage and commit changes. Push to a GitHub origin and open a draft PR with authenticated `gh` in separate confirmation steps. Worktrees are retained. Use Git 2.38+ to preview up to 31 local branches in order. Only committed versions are included. Preview writes unreferenced Git objects without changing the checkout. Check branch tips again before relying on historical evidence.
+
+Optional combination tests need local Docker and a preloaded `node:22-bookworm-slim` image. The container runs `node --test` for up to 90 seconds on a Git archive without host mounts, network access or dependency installation. Archive exclusions apply. Task decisions, output tails and the latest preview may contain sensitive data and persist in the local database. Use an offline or SQLite-consistent backup before upgrading.
+
 ## What problem it solves
 
 When you run several agents in parallel, the bottleneck is your own attention. Time is wasted on four things:
@@ -34,10 +56,11 @@ After you handle one, the board jumps to the next one waiting. Keyboard: `N` nex
 
 ## What leaves your machine
 
-No telemetry, no account, nothing that phones home. Everything the board knows is in `~/.session-board` (the event log `board.db`, the hub address, git caches; move it with `SESSION_BOARD_HOME`), and the board's own server listens on `127.0.0.1` only. This is the complete list of outbound connections the code can make:
+No telemetry or board account. The hub uses `~/.session-board` by default (override with `SESSION_BOARD_HOME`). Git objects and worktrees stay with your local repositories. The server listens on `127.0.0.1` by default.
 
 | What | To where | When | Turn off |
 |---|---|---|---|
+| Delivery launches, handoffs, pushes and draft PRs | Selected agent services and GitHub | Explicit actions only. Git and agent tools may run trusted project hooks and configuration | Leave unused |
 | `git ls-remote` / `git fetch` | Your repositories' own remotes, with your git credentials | Every minute, to find cloud sessions' branches | `SESSION_BOARD_CLOUD_GIT=off` |
 | `gh pr list`, `gh repo list` (or `https://api.github.com` when `gh` is not logged in) | GitHub, or `GITHUB_API_URL` | PR status at turn end and every two minutes; recent repositories every ten minutes | `SESSION_BOARD_GITHUB=off`, `SESSION_BOARD_CLOUD_DISCOVER=off` |
 | Phone push | The ntfy topic or webhook URL you set | Only if a push target is set (in Settings, or `SESSION_BOARD_NTFY` / `SESSION_BOARD_WEBHOOK`); no command text unless `SESSION_BOARD_NOTIFY_DETAIL=1` | Leave them unset |
@@ -86,7 +109,7 @@ The checks that only look are also on the board, under Settings (⚙) → Health
 - Check the installation: `npx session-board status`.
 - **Start agents inside tmux** if you want to send messages from the board straight into their terminals.
 
-`install` only appends hooks to the agent's own config files (`~/.claude/settings.json`, `~/.codex/hooks.json`). It leaves existing entries alone, keeps a `.session-board.bak` copy before writing, and does not rewrite a file whose content would not change. `uninstall claude` or `uninstall codex` removes them from one agent exactly, and `--dry-run` shows what would happen without writing. Codex requires you to run `/hooks` once inside it to trust the new hooks.
+`install` only appends hooks to the agent's own config files (`~/.claude/settings.json`, `~/.codex/hooks.json`). It leaves existing entries alone, keeps a `.session-board.bak` copy before writing, and does not rewrite a file whose content would not change. `uninstall claude` or `uninstall codex` removes them from one agent exactly, and `--dry-run` shows what would happen without writing. Review new hooks in Connections or through `/hooks` in Codex.
 
 ## Platforms
 
@@ -387,12 +410,12 @@ What was verified, and what was not:
 
 Verified with Codex 0.172.0 (`npm i -g @openai/codex`, linux x64), run for real here with no OpenAI login: two terminal UIs in tmux, `codex exec`, `codex queue` and the shared background server, with session-board's own hooks and hub. Model calls went to a local stand-in for the model API, so turns, tool calls and approvals were real Codex behaviour while the model's words were scripted. The recorded answers and hook payloads are kept in `test/fixtures/codex-0.172/` and replayed by the tests.
 
-- **Hooks**: Codex accepts the `hooks.json` that `install codex` writes; it lists all 11 events with no warnings. They do not run until you trust them with `/hooks` in Codex; `doctor` asks Codex whether it has. Seen firing: SessionStart, UserPromptSubmit, PreToolUse, PermissionRequest, PostToolUse, Stop, Interrupt, SessionEnd. Not seen: PreCompact, SubagentStart, SubagentStop.
+- **Hooks**: Codex accepts the `hooks.json` that `install codex` writes; it lists all 11 events with no warnings. They do not run until you trust them in Connections or with `/hooks` in Codex; `doctor` asks Codex whether it has. Seen firing: SessionStart, UserPromptSubmit, PreToolUse, PermissionRequest, PostToolUse, Stop, Interrupt, SessionEnd. Not seen: PreCompact, SubagentStart, SubagentStop.
 - **Approvals from the board**: while the PermissionRequest hook is waiting, the Codex terminal shows "Running hooks" and no prompt of its own, so the board only holds a request while a board page is open. Allow, deny with a reason (Codex shows "Blocked by hook" and the reason) and "answer in the terminal" (Codex then shows its own prompt) all work.
 - **Codex runs hooks in a shared background server.** The terminal UI starts it once and runs every later session in it, so every hook carries the environment of the first terminal (a session in tmux pane %2 reported pane %1). The board therefore ignores terminal information in Codex hooks and never types into a Codex session through tmux. Quitting the terminal UI does not end the session: it keeps running in that server, and no SessionEnd is sent.
 - **Replying**: `codex queue --thread <id> --message <text> --resume` delivers into an open session at once. When no background server is running it still queues but cannot start the session; Codex keeps the message and runs it when the session is next opened (`codex resume`), and the board says so instead of "sent".
 - **No "command failed" event**: a failed command arrives as an ordinary PostToolUse whose response is the plain output, with no exit status. So test evidence for Codex sessions stays "unknown"; a failure is never shown as a pass.
-- **Sessions read from Codex's own local server (on by default)**: the hub asks Codex every 15 seconds for **every** Codex session on this machine, whichever client started it, with "waiting on approval" and "waiting on user input", and for the account's usage windows. Only the background server knows which sessions are running: a separate `codex app-server` reads the same sessions from disk and reports all of them as not loaded. So the hub reads from the background server when one is running (through `codex app-server proxy`) and falls back to a separate `codex app-server` otherwise; it never starts the background server itself. It only calls read-only methods (list sessions, read usage, list hooks), so it never resumes a session or holds its writer lock, and it is just one more client next to the terminals. Usage windows answered "login required" here; with a login they are read but have not been seen. The protocol is marked experimental. Turn it off with `SESSION_BOARD_CODEX_APP=off`.
+- **Sessions read from Codex's own local server (on by default)**: the hub asks Codex every 15 seconds for **every** Codex session on this machine, whichever client started it, with "waiting on approval" and "waiting on user input", and for the account's usage windows. Only the background server knows which sessions are running: a separate `codex app-server` reads the same sessions from disk and reports all of them as not loaded. So the hub reads from the background server when one is running (through `codex app-server proxy`) and falls back to a separate `codex app-server` otherwise; it never starts the background server itself. Polling only calls read-only methods (list sessions, read usage, list hooks), so it never resumes a session or holds its writer lock, and it is just one more client next to the terminals. Usage windows answered "login required" here; with a login they are read but have not been seen. The protocol is marked experimental. Turn it off with `SESSION_BOARD_CODEX_APP=off`.
 - **Not verified**: anything that needs a logged-in account (usage numbers, token counts), the IDE extension and the desktop app as clients, multiple-choice questions, MCP, compaction and subagent hooks, history import, Windows and macOS.
 - **Codex cloud tasks (optional, off by default)**: with `SESSION_BOARD_CODEX_CLOUD=1` the hub lists cloud tasks every two minutes through the official `codex cloud list --json`. That is the sanctioned route; no private API. But the shape of that JSON is undocumented and could not be checked here without a login, so it is read tolerantly by common field names; run `node bin/session-board.js codex-cloud` first to see what it makes of your real data.
 
@@ -479,7 +502,7 @@ If the branch a session is on has a PR, the card and the Workbench show its numb
 claude mcp add session-board -- node /path/to/session-board/bin/session-board.js mcp
 ```
 
-It provides four tools: `whats_waiting` (who is waiting for a person), `list_sessions`, `get_session`, and `wait_for_session` (wait for a session to finish, no polling).
+Read-only tools include `delivery_status` for task titles, dependencies and historical preview status, `whats_waiting`, `list_sessions`, `get_session` and `wait_for_session`.
 
 **The default mode is read-only, and on purpose**: if an agent could approve its own permission requests, or mark its own work as Accepted, the board would lose its point. The power to decide lives only in the UI. The `mcp --triage` mode used for triage adds one tool for writing notes, and still cannot make decisions.
 

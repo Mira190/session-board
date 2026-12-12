@@ -139,7 +139,7 @@ export async function branchConflicts(dir, ref, other = 'refs/base') {
     (err, out) => resolve({ code: err ? err.code : 0, out: out || '' })));
   if (res.code === 0) return [];
   if (res.code !== 1) return null;
-  return res.out.split('\n').slice(1).filter((l) => l && !l.includes(' ')).slice(0, 12);
+  return res.out.split('\n\n')[0].split('\n').slice(1, 13).filter(Boolean);
 }
 
 // The branch's changes as a diff, with each file's content id (for "reviewed" marks).

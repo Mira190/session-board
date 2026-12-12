@@ -19,17 +19,21 @@ export function parseRemote(url) {
   return m ? { owner: m[1], repo: m[2] } : null;
 }
 
-// One word for a set of CI results: failing beats pending beats passing.
-function rollup(items) {
+// A cancelled job needs a rerun, not a code change. Require positive evidence.
+export function rollup(items) {
   if (!items?.length) return null;
-  let pending = false;
+  let pending = false, blocked = false, passed = false;
   for (const c of items) {
     const status = String(c.status || c.state || '').toLowerCase();
     const conclusion = String(c.conclusion || '').toLowerCase();
-    if (['failure', 'error', 'timed_out', 'cancelled', 'action_required', 'startup_failure'].includes(conclusion || status)) return 'failing';
-    if (conclusion ? false : !['success', 'completed', 'neutral', 'skipped'].includes(status)) pending = true;
+    const state=conclusion || status;
+    if (conclusion && status && status!=='completed') pending=true;
+    else if (['failure','error'].includes(state)) return 'failing';
+    else if (['timed_out','cancelled','action_required','startup_failure','stale'].includes(state)) blocked=true;
+    else if (state==='success') passed=true;
+    else if (!['neutral','skipped'].includes(state)) pending=true;
   }
-  return pending ? 'pending' : 'passing';
+  return pending ? 'pending' : blocked || !passed ? 'blocked' : 'passing';
 }
 
 // Prefer the PR that is still open; otherwise the most recently updated one.
@@ -137,6 +141,7 @@ export function createGitHub({
     if (pr?.state === 'open' && pr.head_sha) {
       const runs = await rest(`/repos/${owner}/${repo}/commits/${pr.head_sha}/check-runs?per_page=100`).catch(() => null);
       pr.checks = rollup(runs?.check_runs);
+      if (pr.checks === 'passing' && runs.total_count > runs.check_runs.length) pr.checks = 'pending';
     }
     return pr;
   }

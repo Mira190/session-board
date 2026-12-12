@@ -29,11 +29,15 @@ export function plainLine(p) {
 export async function statusline({ url, token, stdin = process.stdin, out = process.stdout } = {}) {
   let raw = '';
   for await (const chunk of stdin) raw += chunk;
+  let p = {};
+  try { p = JSON.parse(raw) || {}; } catch { /* ignore malformed input */ }
   // Tell the hub, without holding the status line up for it.
   const tell = fetch(`${url}/ingest/status?agent=claude`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
-    body: raw || '{}',
+    body: JSON.stringify({session_id:p.session_id,transcript_path:p.transcript_path,
+      context_window:{used_percentage:p.context_window?.used_percentage},
+      rate_limits:{five_hour:p.rate_limits?.five_hour,seven_day:p.rate_limits?.seven_day}}),
     signal: AbortSignal.timeout(400),
   }).catch(() => {});
   const original = originalCommand();
@@ -45,8 +49,6 @@ export async function statusline({ url, token, stdin = process.stdin, out = proc
       child.stdin.end(raw);
     });
   } else {
-    let p = {};
-    try { p = JSON.parse(raw); } catch { /* print nothing useful rather than fail */ }
     out.write(`${plainLine(p)}\n`);
   }
   await tell;

@@ -26,7 +26,8 @@ test('settings: the file fills in what the environment leaves unset, and a set v
   v = s.update({ notifyOn: ['review', 'permission'], delay: 0, detail: true, webhook: 'https://hooks.example/abc123' });
   assert.deepEqual(v.fields.notifyOn, { value: ['permission', 'review'], env: null, default: ['permission', 'question', 'failed', 'unknown', 'pr'] });
   assert.equal(v.fields.webhook.value, 'https://hooks.example/…23');
-  assert.equal(statSync(file).mode & 0o777, 0o600, 'the file holds push URLs, so only the owner reads it');
+  // Windows uses ACLs and exposes no owner/group mode bits through stat.
+  if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600, 'the file holds push URLs, so only the owner reads it');
   const e = s.env();
   assert.equal(e.SESSION_BOARD_NOTIFY_ON, 'permission,review');
   assert.equal(e.SESSION_BOARD_NOTIFY_DELAY, '0');
@@ -87,7 +88,7 @@ test('health checks: each says what is wrong, what to run, and which fix the pag
   assert.equal(out[1].action, undefined, 'nothing to install for an agent that is not here');
   assert.equal(fill(out[0].text, out[0].vars), 'claude claude 1.0: hooks not installed');
 
-  out = await checkAgents({ url: 'http://127.0.0.1:4590', run: run(['claude', 'codex']), hooks: hooks({ claude: { installed: true, url: 'http://127.0.0.1:9999', path: '/c' }, codex: { installed: true, url: null, missing: [], path: '/d' } }) });
+  out = await checkAgents({ url: 'http://127.0.0.1:4590', run: run(['claude', 'codex']), trust: async () => [{ trust: 'trusted' }], hooks: hooks({ claude: { installed: true, url: 'http://127.0.0.1:9999', path: '/c' }, codex: { installed: true, url: null, missing: [], path: '/d' } }) });
   assert.deepEqual(out.map((r) => r.status), ['fail', 'ok']);
   assert.match(fill(out[0].text, out[0].vars), /hooks point at http:\/\/127\.0\.0\.1:9999, the hub is at http:\/\/127\.0\.0\.1:4590/);
 

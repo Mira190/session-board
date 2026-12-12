@@ -1,0 +1,291 @@
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { pipeline } from 'node:stream/promises';
+import { createInterface } from 'node:readline';
+import { isAbsolute, dirname, join, basename } from 'node:path';
+import { lstat, readlink, realpath, mkdtemp, unlink, rmdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { createHash, randomUUID } from 'node:crypto';
+import { agy, agentEnv } from './connections.js';
+
+const exec = promisify(execFile);
+const env = { ...agentEnv('git'), GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0',
+  GIT_AUTHOR_NAME: 'Session Board', GIT_COMMITTER_NAME: 'Session Board',
+  GIT_AUTHOR_EMAIL: 'preview@localhost', GIT_COMMITTER_EMAIL: 'preview@localhost' };
+const git = async (cwd, ...args) => (await exec('git', ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'),
+  '-c', 'core.fsmonitor=false', ...args], { cwd, env, windowsHide: true, timeout: 30000, maxBuffer: 2 << 20 })).stdout.trimEnd();
+
+export async function repository(path) {
+  if (typeof path !== 'string' || !isAbsolute(path) || /^[\\/]{2}/.test(path)) throw new Error('Local absolute path required');
+  const cwd = await realpath(path);
+  return realpath(await git(cwd, 'rev-parse', '--show-toplevel'));
+}
+
+export async function inspect(path) {
+  const cwd = await repository(path);
+  const refs = await git(cwd, 'for-each-ref', '--format=%(refname:strip=2) %(objectname)', 'refs/heads');
+  const tips = Object.fromEntries(refs.split('\n').filter(Boolean).map(line => line.split(' ')));
+  const current = await git(cwd, 'branch', '--show-current');
+  const dirty = !!await git(cwd, 'status', '--porcelain');
+  return { cwd, branches: Object.keys(tips), current, dirty, tips };
+}
+
+async function inputs(cwd, refs) {
+  if (!Array.isArray(refs) || refs.length < 2 || refs.length > 32 || new Set(refs).size !== refs.length ||
+      refs.some(r => typeof r !== 'string' || !r || r.length > 512)) throw new Error('Choose a base and 1–31 distinct local branches');
+  const { branches, tips } = await inspect(cwd);
+  if (!refs.every(r => branches.includes(r))) throw new Error('Branch unavailable');
+  return refs.map(name => ({ name, sha: tips[name] }));
+}
+
+async function changesSince(cwd, from, to) {
+  return git(cwd, 'diff', '--no-ext-diff', '--no-textconv', '--stat', from, to, '--');
+}
+
+export async function preview(path, refs, previous) {
+  const cwd = await repository(path);
+  const versions = await inputs(cwd, refs);
+  let tip = versions[0].sha;
+  const steps = [];
+  for (const { name, sha } of versions.slice(1)) {
+    let tree;
+    try {
+      tree = await git(cwd, 'merge-tree', '--write-tree', '--name-only', tip, sha);
+    } catch (err) {
+      if (err.code !== 1 || !/^[a-f0-9]{40,64}\n/.test(err.stdout || '')) throw err;
+      return { cwd, versions, steps, conflict: name, details: err.stdout.slice(0, 5000) };
+    }
+    if (!/^[a-f0-9]{40,64}$/.test(tree)) throw new Error('Unexpected Git merge result');
+    steps.push({ name, tree });
+    // Unreferenced parents let the next merge use the correct common ancestor.
+    tip = await git(cwd, 'commit-tree', tree, '-p', tip, '-p', sha, '-m', 'Session Board preview');
+  }
+  const tree = steps.at(-1).tree;
+  const stat = await changesSince(cwd, versions[0].sha, tree);
+  const delta = previous?.tree && previous.cwd === cwd
+    ? await changesSince(cwd, previous.tree, tree).catch(() => null) : null;
+  const context = [];
+  for (const { name, sha } of [...versions, { name: '∑', sha: tree }]) {
+    const files = await git(cwd, 'ls-tree', sha, '--', 'AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.cursor/rules', '.claude/rules');
+    context.push({ name, files });
+  }
+  return { cwd, versions, steps, tree, stat: stat.slice(0, 12000), delta: delta?.slice(0, 12000) ?? null, context };
+}
+
+export async function fresh(result) {
+  const current = await inputs(result.cwd, result.versions.map(v => v.name));
+  if (JSON.stringify(current) !== JSON.stringify(result.versions)) return false;
+  if (!result.tree) return !!result.conflict;
+  return result.tree === result.steps.at(-1)?.tree && await git(result.cwd, 'cat-file', '-t', result.tree) === 'tree';
+}
+
+export async function dockerRuntime() {
+  const context = await exec('docker', ['context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], { timeout: 8000, windowsHide: true });
+  const endpoint = context.stdout.trim();
+  if (!/^(unix|npipe):\/\//.test(endpoint)) throw new Error('Local Docker engine required');
+  const image = 'node:22-bookworm-slim';
+  const docker = ['--host', endpoint];
+  const { stdout } = await exec('docker', [...docker, 'image', 'inspect', '--format', '{{.Id}}', image], { timeout: 10000, windowsHide: true });
+  const imageId = stdout.trim();
+  if (!/^sha256:[a-f0-9]{64}$/.test(imageId)) throw new Error('Local Node image unavailable');
+  return { docker, imageId };
+}
+
+// Stream a Git export into an ephemeral container. No host mount, credentials or dependency downloads.
+export async function testTree({ cwd, tree }) {
+  const { docker, imageId } = await dockerRuntime();
+  const opts = { timeout: 125000, windowsHide: true, maxBuffer: 4 << 20 };
+  const archive = exec('git', ['archive', '--format=tar', tree], { ...opts, cwd, env, maxBuffer: 64 << 20 });
+  const runner = exec('docker', [...docker, 'run', '--rm', '-i', '--pull=never', '--network=none', '--read-only',
+    '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=128', '--memory=1g', '--cpus=2',
+    '--tmpfs', '/tmp:rw,exec,size=512m', '--user=node', '--workdir=/tmp', imageId,
+    'sh', '-c', 'mkdir repo && cd repo && tar -xf - && timeout 90 node --test --test-reporter=tap'], opts);
+  const [source, run, stream] = await Promise.allSettled([archive, runner, pipeline(archive.child.stdout, runner.child.stdin)]);
+  if (source.status === 'rejected') throw source.reason;
+  if (stream.status === 'rejected') throw stream.reason;
+  const result = run.value || run.reason;
+  const output = (result.stdout + '\n' + result.stderr).slice(-12000);
+  const status = run.value && /^# pass [1-9]/m.test(output) ? 'passed'
+    : result.code === 1 && /^# fail [1-9]/m.test(output) ? 'failed' : 'unknown';
+  return { status, output, imageId, tree };
+}
+
+export async function newWorkspace(path, branch, expected) {
+  const cwd = await repository(path);
+  const { branches, tips } = await inspect(cwd);
+  if (!branches.includes(branch)) throw new Error('Select a base branch');
+  const sha = tips[branch];
+  if (sha !== expected) throw new Error('Base changed. Refresh before starting');
+  const id = randomUUID();
+  const folder = join(dirname(cwd), basename(cwd) + '-sb-' + id.slice(0, 12));
+  const name = 'session-board/' + id;
+  await git(cwd, 'worktree', 'add', '-b', name, folder, sha);
+  return { folder, name, sha, base: branch };
+}
+
+// Build an immutable candidate from the working files without disturbing the user's index.
+export async function candidate(run, includeDiff = false) {
+  const info = await inspect(run.folder);
+  if (info.cwd !== run.folder || info.current !== run.name || !run.name.startsWith('session-board/')) throw new Error('Worktree or branch changed');
+  const dir = await mkdtemp(join(tmpdir(), 'sb-index-'));
+  const index = join(dir, 'index');
+  const isolated = async args => (await exec('git', ['-c','core.fsmonitor=false',...args], {
+    cwd:run.folder, env:{ ...env, GIT_INDEX_FILE:index }, timeout:30000, windowsHide:true,
+  })).stdout.trim();
+  try {
+    await isolated(['read-tree','HEAD']);
+    await isolated(['add','-A','--','.']);
+    const tree = await isolated(['write-tree']);
+    const changes = await changesSince(run.folder, run.sha, tree);
+    const result = { tree, head:info.tips[run.name], changes:changes.slice(-4000) };
+    if (includeDiff) {
+      const patch = await git(run.folder,'diff','--no-ext-diff','--no-textconv','--no-color',run.sha,tree,'--')
+        .catch(err => { if (err.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw err; });
+      if (patch && patch.length <= 32000 && !/^Binary files .* differ$/m.test(patch)) result.patch = patch;
+    }
+    return result;
+  } finally {
+    await unlink(index).catch(() => {});
+    await rmdir(dir).catch(() => {});
+  }
+}
+
+export async function localTests(cwd) {
+  const testEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
+    /^(path|systemroot|windir|pathext|comspec|temp|tmp|tmpdir|home|userprofile|localappdata|appdata|lang|tz)$/i.test(k)));
+  const result = await exec(process.execPath, ['--test','--test-reporter=tap'], {
+    cwd, env:testEnv, windowsHide:true, timeout:120000, maxBuffer:4 << 20,
+  }).catch(err => err);
+  const output = [result.stdout, result.stderr].join('\n');
+  const status = !(result instanceof Error) && /^# pass [1-9]/m.test(output) ? 'passed'
+    : result.code === 1 && /^# fail [1-9]/m.test(output) ? 'failed' : 'unknown';
+  return { status, output:output.slice(-6000) };
+}
+
+// Only the generated branch of an exited run can be published. Never infer permission from task status.
+export async function publication(run, request) {
+  const cwd = await repository(run.folder);
+  const { current, tips, dirty } = await inspect(cwd);
+  if (current !== run.name || !current.startsWith('session-board/')) throw new Error('Worktree branch changed');
+  const head = tips[current];
+  const status = await git(cwd, 'status', '--porcelain', '--untracked-files=all');
+  const untracked = (await git(cwd, 'ls-files', '--others', '--exclude-standard', '-z')).split('\0').filter(Boolean);
+  const diff = await git(cwd, 'diff', '--no-ext-diff', '--no-textconv', '--cached', '--binary', 'HEAD', '--');
+  const unstaged = await git(cwd, 'diff', '--no-ext-diff', '--no-textconv', '--binary', '--');
+  const remote = await git(cwd, 'remote', 'get-url', '--push', '--all', 'origin').catch(() => '');
+  const repo = /^(?:https:\/\/github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?$/.exec(remote)?.[1];
+  const content = [];
+  for (const file of untracked) {
+    const path = join(cwd, file);
+    const stat = await lstat(path);
+    if (!stat.isFile() && !stat.isSymbolicLink()) throw new Error('Review nested repositories or special files in Git first');
+    content.push([file, stat.mode, stat.isSymbolicLink() ? await readlink(path) : await git(cwd, 'hash-object', '--no-filters', '--', file)]);
+  }
+  const revision = createHash('sha256').update(JSON.stringify([head, status, diff, unstaged, remote, content])).digest('hex');
+  const changes = await changesSince(cwd, run.sha, head);
+  if (!request.operation) return { revision, head, status, diff, unstaged, changes, repo, dirty, untracked };
+  if (request.revision !== revision) throw new Error('Workspace changed. Review it again');
+  const options = { cwd, windowsHide: true, timeout: 60000, env: { ...agentEnv('git'), GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1' } };
+  if (request.operation === 'stage' && unstaged) {
+    await exec('git', ['add', '-u', '--', '.'], options);
+    return { ok: true };
+  }
+  if (request.operation === 'add' && untracked.includes(request.file)) {
+    await exec('git', ['--literal-pathspecs', 'add', '--', request.file], options);
+    return { ok: true };
+  }
+  if (request.operation === 'commit' && diff && typeof request.message === 'string' && request.message.trim() && request.message.length <= 500) {
+    await exec('git', ['commit', '-m', request.message], options);
+    return { ok: true };
+  }
+  if (!repo || dirty || !changes || !run.base || run.base.startsWith('-')) throw new Error('Need clean worktree, changes and a GitHub origin');
+  if (request.operation === 'push') {
+    await exec('git', ['push', remote, head + ':refs/heads/' + current], options);
+    return { ok: true };
+  }
+  if (request.operation === 'draft') {
+    const tip = await git(cwd, 'ls-remote', remote, 'refs/heads/' + current);
+    if (tip.split('\t')[0] !== head) throw new Error('Push the reviewed version first');
+    const { stdout } = await exec('gh', ['pr', 'create', '--repo', repo, '--draft', '--base', run.base, '--head', current, '--fill'], options);
+    return { url: stdout.trim() };
+  }
+  throw new Error('Action unavailable');
+}
+
+export async function checkProvider(agent) {
+  if (agent === 'agy') {
+    try { await exec(agy, ['login','--status'], { timeout: 12000, windowsHide: true }); }
+    catch { throw new Error('Connect Antigravity before launching a task'); }
+    return;
+  }
+  if (!['claude', 'codex'].includes(agent)) throw new Error('Unsupported provider');
+  await exec(agent, ['--version'], { timeout: 8000, windowsHide: true });
+}
+
+export function startAgent(agent, prompt, cwd, finished, { model, review, thread, auto, onUsage }, started, launch = spawn) {
+  const args = agent === 'agy' ? ['--input-format','stream-json','--output-format','stream-json','--disable-slash-commands']
+    : agent === 'claude' && auto ? ['-p','--verbose','--output-format','stream-json','--restricted','--strict-mcp-config','--permission-prompts','none',
+      '--tools',review ? 'Read,Glob,Grep' : 'Read,Glob,Grep,Edit,Write','--permission-mode',review ? 'plan' : 'acceptEdits']
+    : agent === 'claude' ? ['-p', ...(review ? ['--permission-mode', 'plan'] : [])]
+    : ['exec', '--sandbox', review ? 'read-only' : 'workspace-write'];
+  if (model) args.push('--model', model);
+  if (agent === 'codex') args.push('--json', ...(thread ? ['resume', thread] : []), '-');
+  const child = launch(agent === 'agy' ? agy : agent, args, { cwd, env:agentEnv(agent), windowsHide: true, detached:process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
+  let output = '';
+  const append = data => { output = (output + data).slice(-6000); };
+  let reply = '';
+  let failure = '';
+  let success = agent === 'claude' && !auto;
+  if (agent === 'codex' || agent === 'agy' || auto) {
+    createInterface({ input: child.stdout }).on('line', line => {
+      let ev;
+      try { ev = JSON.parse(line); } catch { return; }
+      if (!ev) return;
+      if (agent === 'claude') {
+        if (ev.type==='rate_limit_event') {
+          const windows=(ev.rate_limit_info || ev.rateLimitInfo)?.unifiedWindows;
+          const limits={};
+          for (const kind of ['five_hour','seven_day']) {
+            const w=windows?.[kind];
+            if (Number.isFinite(w?.utilization) && w.utilization>=0 && w.utilization<=1 && Number.isFinite(w.resetsAt))
+              limits[kind]={used_percentage:w.status==='rejected'?100:+(100*w.utilization).toFixed(6),resets_at:w.resetsAt};
+          }
+          if (Object.keys(limits).length) onUsage?.(limits);
+        } else if (ev.type==='result') {
+          success=ev.subtype==='success' && !ev.is_error;
+          reply=String(ev.result || '').slice(-6000);
+          if (!success) failure=reply || 'Claude command failed';
+        }
+        return;
+      }
+      if (agent === 'agy') {
+        if (ev.event === 'result') {
+          success = ev.result?.status === 'SUCCESS';
+          reply = String(ev.result?.response || ev.result?.status || '').slice(-6000);
+        }
+        return;
+      }
+      if (ev.type === 'thread.started' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(ev.thread_id)) started?.(ev.thread_id);
+      if (ev.type === 'turn.completed' || ev.type === 'turn.failed') success = ev.type === 'turn.completed';
+      if (ev.type === 'item.completed' && ev.item?.type === 'agent_message') reply = String(ev.item.text || '').slice(-6000);
+      if (ev.type === 'error' || ev.type === 'turn.failed') failure = ev.message || ev.error?.message || 'Codex error';
+    });
+  } else child.stdout.setEncoding('utf8').on('data', data => { reply = (reply + data).slice(-6000); });
+  child.stderr.setEncoding('utf8').on('data', append);
+  child.stdin.on('error', () => {});
+  child.stdin.end(agent === 'agy' ? JSON.stringify({ event:'user', message:{ content:prompt } }) + '\n' : prompt);
+  child.on('error', err => append(err.message));
+  child.once('close', (code,signal) => finished(code === 0 && success && (agent !== 'claude' || !!reply.trim()),
+    code === 0 && success && reply ? reply : failure || (signal && agent + ' stopped: ' + signal) ||
+      output.split(/\r?\n/).filter(line=>!/^\S+\s+WARN\s/.test(line)).join('\n').trim() || reply || agent + ' returned no result'));
+  return () => {
+    if (!child.pid || child.exitCode != null || child.signalCode != null) return;
+    if (process.platform === 'win32') {
+      execFile('taskkill.exe', ['/PID',String(child.pid),'/T','/F'], { windowsHide:true }, err => {
+        if (err && child.exitCode == null) child.kill();
+      });
+    } else {
+      try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill(); }
+    }
+  };
+}

@@ -57,7 +57,7 @@ test('open in tmux: local sessions only, in their folder, asks before a second c
   await post('/ingest/claude?host=other', { session_id: 'far-1', cwd: dir, hook_event_name: 'UserPromptSubmit', prompt: 'go' });
   const sessions = (await (await fetch(`${base}/api/sessions`)).json()).sessions;
   const by = (id) => sessions.find((s) => s.session_id === id);
-  assert.deepEqual(by('live-1').takeover, { command: `cd ${dir} && claude --resume live-1`, tmux: true, running: true });
+  assert.deepEqual(by('live-1').takeover, { command: `cd ${shQuote(dir)} && claude --resume live-1`, tmux: true, running: true });
   assert.equal(by('far-1').takeover.tmux, false, 'another machine: the command to copy, but no window here');
   assert.equal(by('away-1').takeover.tmux, false, 'its folder is not on this machine');
 

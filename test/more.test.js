@@ -126,7 +126,12 @@ test('the MCP server reads the board and cannot change it', async () => {
   assert.equal(init.result.serverInfo.name, 'session-board');
   assert.equal(await mcp({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
   const names = (await rpc('tools/list')).result.tools.map((x) => x.name);
-  assert.deepEqual(names, ['whats_waiting', 'list_sessions', 'get_session', 'wait_for_session']);
+  assert.deepEqual(names, ['delivery_status', 'whats_waiting', 'list_sessions', 'get_session', 'wait_for_session']);
+  await fetch(base+'/api/delivery',{method:'POST',headers:{origin:base,'content-type':'application/json'},
+    body:JSON.stringify({ action:'edit', title:'contract', criteria:'private', cwd:'', keys:[], deps:[] })});
+  const delivery = await tool('delivery_status', {});
+  assert.equal(delivery.tasks[0].title, 'contract');
+  assert.equal(delivery.tasks[0].criteria, undefined);
   assert.ok(!names.some((n) => /approve|allow|answer|ack|send|decide/.test(n)), 'no tool can act for the human');
 
   assert.deepEqual((await tool('whats_waiting', {})).waiting.map((s) => s.key), ['codex:b']);

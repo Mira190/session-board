@@ -8,6 +8,10 @@ import { randomUUID, timingSafeEqual, createHash } from 'node:crypto';
 import { basename, extname, isAbsolute, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.js';
+import { promptHash } from './reduce.js';
+import { deliveryCenter } from './delivery.js';
+import { connections, agentEnv } from './connections.js';
+import { capacity } from './quota.js';
 import { fromHook } from './adapters/hooks.js';
 import { attentionQueue, prAlertKey, trustOf, SILENT_MS, turnBase, summarizeToolInput, isRisky, sessionKey } from './reduce.js';
 import { liveAgents, orphanReason, livenessOf } from './reconcile.js';
@@ -17,7 +21,7 @@ import { ruleMatches, ruleProblem, stemOf } from './rules.js';
 
 // Event types that record a decision or speak for the human. They are only
 // ever written by the board itself, never accepted from outside.
-const DECISION_TYPE = /^(human\.|rule\.|request\.resolved$|reply\.(queued|sent)$|task\.assigned$|triage\.noted$)/;
+const DECISION_TYPE = /^(human\.|rule\.|request\.resolved$|reply\.|task\.assigned$|triage\.noted$)/;
 import { createNotifier, testPush } from './notify.js';
 import { createSettings } from './settings.js';
 import { localChecks } from './doctor.js';
@@ -160,11 +164,16 @@ export function createHub({
   launch = (cmd, args, cwd) => {
     // An agent CLI that cannot be started (not on PATH; on Windows, an npm
     // .cmd shim) must not take the hub down with it.
-    const child = spawn(cmd, args, { cwd, detached: true, stdio: 'ignore', windowsHide: true });
-    child.on('error', (err) => console.error(`could not start ${cmd}: ${err.message}`));
-    child.unref();
+    const child = spawn(cmd, args, { cwd, env:agentEnv(cmd), detached: true, stdio: 'ignore', windowsHide: true });
+    return new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('spawn', () => { child.unref(); resolve(); });
+    });
   },
   tmux = (args) => run('tmux', args), // opens resumed sessions in a new tmux window; injectable for tests
+  queueCodex = execFile,
+  cloudClaude = execFile,
+  deliveryProviders,
 } = {}) {
   const store = new Store(dbPath);
   const clients = new Set();
@@ -175,6 +184,7 @@ export function createHub({
   const issued = new Set();
   const bootTs = now();
   const hostNames = new Set([...LOCAL_NAMES, ...allowedHosts]);
+  const auth = connections(localHost || undefined,{now});
 
   const isLocal = (s) => s.runtime !== 'cloud' && !!localHost && s.host === localHost;
   // How a message typed in the board can reach this session, if at all.
@@ -193,6 +203,7 @@ export function createHub({
     // does not look like one an agent makes (a dash in front would be read as
     // an option) gets no command at all.
     if (!SAFE_ID.test(String(s.session_id || ''))) return s.tmux?.pane ? (promptOpen(s) ? null : 'tmux') : hookRoute(s);
+    if (s.agent === 'codex' && s.managed) return s.exited && !promptOpen(s) && s.state !== 'working' ? 'managed' : null;
     // Codex has an official way to hand a message to an existing session
     // (`codex queue`), so it needs neither tmux nor a guess about the terminal.
     if (s.agent === 'codex' && !s.imported) return 'queue';
@@ -212,6 +223,13 @@ export function createHub({
     : r.id && !issued.has(r.id) && (r.ts ?? s.since) <= bootTs ? 'restarted'
       : (r.kind === 'pr' || r.kind === 'rebase') && replyRoute(s) ? 'message' : 'terminal');
   const ATTENTION = new Set(['needs_input', 'review', 'failed', 'unknown']);
+  const currentDispatch = s => s.dispatch?.state === 'sending' && !sending.has(s.key) ? { ...s.dispatch, state: 'uncertain' } : s.dispatch;
+  const overdue = s => !!s.outgoing && s.outgoing.via !== 'hook' && now() - s.outgoing.ts > UNDELIVERED_MS;
+  function needsCheck(s) {
+    const r = currentDispatch(s) || s.outgoing;
+    if (!r || r.checked) return false;
+    return ['failed','uncertain'].includes(r.state) || ((!r.state || r.state === 'submitted') && (r.via === 'queue-held' || overdue(s)));
+  }
   const full = (s) => ({
     ...s,
     requests: s.requests.map((r) => ({ ...r, decidable: !!r.id && held.has(r.id), capability: capability(s, r) })),
@@ -224,13 +242,16 @@ export function createHub({
     },
     ...trustView(s),
     local: isLocal(s),
+    dispatch: currentDispatch(s),
+    ...(needsCheck(s) && { delivery_issue:true }),
     reply: replyRoute(s),
+    prTarget: prAlertKey(s.pr),
     reply_blocked: isLocal(s) && !!s.tmux?.pane && promptOpen(s),
     // Something the human has not looked at since it came up.
     unseen: ATTENTION.has(s.state) && s.since > s.seen_ts,
     snoozed: !!s.snoozed_until && now() < s.snoozed_until,
     // A reply that the agent has not confirmed receiving.
-    undelivered: !!s.outgoing && s.outgoing.via !== 'hook' && now() - s.outgoing.ts > UNDELIVERED_MS,
+    undelivered: overdue(s),
     // Stopping works through hooks, so only for sessions that have them and are doing something.
     can_stop: s.agent === 'claude' && s.hooked && !s.exited && (s.state === 'working' || s.state === 'needs_input'),
     // Which task this belongs to, when it shares one with other sessions.
@@ -305,7 +326,7 @@ export function createHub({
   // the one session that is open. test/more.test.js holds this to a budget.
   const short = (t) => (typeof t === 'string' && t.length > ROW_TEXT ? `${t.slice(0, ROW_TEXT - 1)}…` : t);
   const view = (s) => {
-    const { files, transcript, auto_allow, acked, start_head, pr_alert, repo_id, viewed, baseline, first_prompt, commits, turn_trees, ...row } = full(s);
+    const { files, transcript, auto_allow, acked, start_head, pr_alert, repo_id, viewed, baseline, first_prompt, commits, turn_trees, dispatchHistory, ...row } = full(s);
     return { ...row, last_prompt: short(row.last_prompt), last_message: short(row.last_message), files_count: files.length, turn_diff: !!turnBase(s) };
   };
   // Task membership depends on every session, so it is recomputed as a whole
@@ -320,7 +341,10 @@ export function createHub({
       const repo = s.repo_id || s.repo || s.cwd;
       for (const full of s.files) {
         // Local sessions record absolute paths, cloud ones paths in the repository.
-        const f = s.cwd && full.startsWith(`${s.cwd}/`) ? full.slice(s.cwd.length + 1) : full;
+        const windows = /^[A-Za-z]:[\\/]/.test(s.cwd);
+        const path = windows ? full.replaceAll('\\', '/') : full;
+        const cwd = windows ? s.cwd.replaceAll('\\', '/') : s.cwd;
+        const f = cwd && path.startsWith(`${cwd}/`) ? path.slice(cwd.length + 1) : path;
         (byFile.get(`${repo}\n${f}`) || byFile.set(`${repo}\n${f}`, []).get(`${repo}\n${f}`)).push(s);
       }
     }
@@ -384,10 +408,14 @@ export function createHub({
   // per account; `quota` is the latest Claude report, for the plain header.
   let quota = null; // { five_hour: { used, resets_at }, seven_day: {...}, at }
   const limits = new Map(); // account id -> { kind: { used, resets_at, minutes } }
+  const sampled = new Map();
   const MINUTES = { five_hour: 300, seven_day: 10_080 };
   function noteLimits(id, windows) {
-    const next = {};
-    for (const [kind, w] of Object.entries(windows)) if (w) next[kind] = { used: w.used, resets_at: w.resets_at, minutes: w.minutes ?? MINUTES[kind] ?? null };
+    const next = id.startsWith('claude:') ? {...limits.get(id)} : {};
+    for (const [kind, w] of Object.entries(windows)) if (w) {
+      sampled.set(id+':'+kind,now());
+      next[kind] = { used: w.used, resets_at: w.resets_at, minutes: w.minutes ?? MINUTES[kind] ?? null };
+    }
     if (JSON.stringify(next) === JSON.stringify(limits.get(id))) return false;
     limits.set(id, next);
     return true;
@@ -421,11 +449,14 @@ export function createHub({
       contextPct.set(key, Math.round(pct));
       if (store.get(key)) broadcast({ key });
     }
-    const win = (w) => (w && Number.isFinite(w.used_percentage) ? { used: Math.round(w.used_percentage), resets_at: Number(w.resets_at) * 1000 || null } : null);
+    const win = (w) => (w && Number.isFinite(w.used_percentage) && w.used_percentage>=0 && w.used_percentage<=100 &&
+      (!w.resets_at || Number.isFinite(w.resets_at) && w.resets_at*1000<=now()+8*86400000) ?
+      { used: w.used_percentage, resets_at: Number(w.resets_at) * 1000 || null } : null);
     const next = { five_hour: win(p.rate_limits?.five_hour), seven_day: win(p.rate_limits?.seven_day) };
     if (!next.five_hour && !next.seven_day) return;
-    const same = JSON.stringify(next) === JSON.stringify({ five_hour: quota?.five_hour || null, seven_day: quota?.seven_day || null });
-    quota = { ...next, at: now() };
+    const rounded = Object.fromEntries(Object.entries(next).map(([k,w])=>[k,w && {...w,used:Math.round(w.used)}]));
+    const same = JSON.stringify(rounded) === JSON.stringify({ five_hour: quota?.five_hour || null, seven_day: quota?.seven_day || null });
+    quota = { ...rounded, at: now() };
     // The status line runs on this machine, inside the session it reports for.
     const id = accounts.of({ agent, transcript: p.transcript_path || null, host: localHost, runtime: 'local' }, true);
     const moved = id ? noteLimits(id, next) : false;
@@ -575,18 +606,22 @@ export function createHub({
   // merge a PR with a shell command and nothing tells us, and a human can merge
   // on github.com, so this is read at turn ends and then polled.
   const prAsked = new Map();
+  const prGeneration = new Map();
   async function refreshPr(s, { force = false } = {}) {
     if (!s.branch || (!isLocal(s) && !s.github && !s.cloud_id)) return false;
     if (isLocal(s) && (!s.cwd || !existsSync(s.cwd))) return false;
     if (!force && now() - (prAsked.get(s.key) || 0) < PR_POLL_MS) return false;
     prAsked.set(s.key, now());
+    const generation = Symbol();
+    prGeneration.set(s.key, generation);
     const [owner, repo] = (s.github || '').split('/');
     const found = await github.findPr({
       cwd: isLocal(s) ? s.cwd : null,
       slug: owner && repo ? { owner, repo } : null,
       branch: s.branch,
     });
-    if (found === undefined) return false; // could not ask: keep what we knew
+    if (found === undefined || prGeneration.get(s.key) !== generation || store.get(s.key)?.branch !== s.branch) return false;
+    s = store.get(s.key);
     const { updated, ...pr } = found || {};
     const next = found ? pr : null;
     const changed = JSON.stringify(next) !== JSON.stringify(s.pr);
@@ -756,21 +791,59 @@ export function createHub({
   }
 
   // --- talking back -------------------------------------------------------
+  const sending = new Set();
   // A double click or a client retry must not type the message twice.
-  const commands = new Map(); // command id -> result
-  async function sendMessage(s, text, commandId) {
-    if (commandId && commands.has(commandId)) return commands.get(commandId);
+  const delivery = deliveryCenter(store, () => {
+    for (const res of clients) res.write('event: delivery\ndata: {}\n\n');
+  }, isLocal, now, deliveryProviders, (run, prompt) => {
+    store.append({ type: 'human.managed', agent: 'codex', session_id: run.thread, ts: now(), host: localHost, cwd: run.folder,
+      data: { run: run.id, status: run.status, branch: run.name, prompt: prompt.slice(0,600), output: run.output?.slice(-1200) } });
+  }, deliveryProviders?.availability || (async ids => (await auth.availability(ids)).map(row => {
+    const id = accounts.of({ agent:row.id, host:localHost, runtime:'local' },true);
+    const windows = liveWindows(id).filter(w=>now()-sampled.get(id+':'+w.kind)<=15*60000 || w.used>=100 && w.resets_at);
+    return capacity(row,windows,now());
+  })), rate_limits => { if (store.db.isOpen!==false) noteStatus('claude',{rate_limits}); });
+  async function dispatchMessage(s, text, expected, commandId) {
+    const via = replyRoute(s);
+    if (sending.has(s.key)) throw Object.assign(new Error('Another message is being submitted'), { status: 409 });
+    if (expected && (expected.turns !== s.turns || expected.since !== s.since ||
+        expected.cwd !== s.cwd || expected.route !== via || promptOpen(s) || s.archived ||
+        ('host' in expected && expected.host !== s.host) ||
+        ('lastDispatch' in expected && expected.lastDispatch !== (s.dispatch?.id || null)) ||
+        ('branch' in expected && expected.branch !== s.branch) ||
+        ('pr' in expected && (expected.pr !== prAlertKey(s.pr) || expected.kind !== s.waiting?.kind ||
+          expected.tip !== s.tip || expected.detail !== s.waiting?.detail)))) {
+      throw Object.assign(new Error('Target changed. Review the session first'), { status: 409 });
+    }
+    const action = expected?.kind;
+    const previous = s.dispatch;
+    if (action && previous?.kind === action && previous.pr === expected.pr && previous.tip === expected.tip &&
+        previous.since === s.since && previous.state !== 'failed' && expected.retry !== previous.id) {
+      throw Object.assign(new Error('Already submitted. Check the original session before retrying'), { status: 409 });
+    }
+    sending.add(s.key);
+    try {
+      emit(s, 'human.dispatch', { id: commandId || randomUUID(), via, kind: action || null, pr: prAlertKey(s.pr),
+        since: s.since, tip: s.tip, text: text.slice(0,600), hash:promptHash(text), truncated:text.length > 600 });
+      return await sendMessage(s, text);
+    } catch (err) {
+      const reason = err.message.replace(/(Bearer\s+|token=)\S+/gi, '$1…').slice(0, 350);
+      emit(s, 'human.dispatch_error', { reason, uncertain: !!(err.uncertain || err.killed) });
+      throw Object.assign(new Error(reason), { status: err.status || 502 });
+    } finally { sending.delete(s.key); }
+  }
+  async function sendMessage(s, text) {
     const done = (result) => {
-      if (commandId) {
-        commands.set(commandId, result);
-        if (commands.size > 500) commands.delete(commands.keys().next().value);
-      }
       // Recorded as sent; it becomes "delivered" only when the agent's own
       // hook reports this prompt.
       emit(s, 'reply.sent', { text, via: result.via });
       return result;
     };
     const route = replyRoute(s);
+    if (route === 'managed') {
+      await delivery.resume(s, text);
+      return done({ via: 'managed' });
+    }
     if (route === 'tmux') {
       const t = ['-S', s.tmux.socket];
       // Asked separately: tmux rewrites control characters in its output, so
@@ -795,19 +868,21 @@ export function createHub({
       return done({ via: 'tmux' });
     }
     if (route === 'hook') {
+      if (s.queued.length >= 10 || text.length > 2000) throw Object.assign(new Error('Hook queue full or message longer than 2000 characters'), { status: 409 });
       emit(s, 'reply.queued', { text });
       return done({ via: 'hook' });
     }
     if (route === 'cloud') {
-      const out = await new Promise((resolve) => execFile('claude', ['-p', text, '--cloud', `https://claude.ai/code/session_${s.cloud_id}`],
-        { timeout: 60_000 }, (err, stdout, stderr) => resolve({ err, text: `${stdout || ''}${stderr || ''}`.trim() })));
-      if (out.err) throw Object.assign(new Error(`could not reach the cloud session: ${out.text.split('\n').pop() || out.err.message}`), { status: 502 });
+      const out = await new Promise((resolve) => cloudClaude('claude', ['-p', text, '--cloud', `https://claude.ai/code/session_${s.cloud_id}`],
+        { timeout: 60_000, windowsHide: true, env:agentEnv('claude') }, (err, stdout, stderr) => resolve({ err, text: `${stdout || ''}${stderr || ''}`.trim() })));
+      if (out.err) throw Object.assign(new Error(`Claude Cloud: ${out.text.split('\n').pop() || out.err.code || 'CLI error'}`), { status: 502, uncertain: !!out.err.killed });
       return done({ via: 'cloud' });
     }
     if (route === 'queue') {
-      const out = await new Promise((resolve) => execFile('codex', ['queue', '--thread', s.session_id, '--message', text, '--resume'],
-        { cwd: s.cwd && existsSync(s.cwd) ? s.cwd : undefined, timeout: 20_000 }, (err, stdout, stderr) => resolve({ err, text: `${stdout || ''}${stderr || ''}`.trim() })));
-      if (out.err) throw Object.assign(new Error(`codex queue failed: ${out.text.split('\n').pop() || out.err.message}`), { status: 502 });
+      if (!s.cwd || !existsSync(s.cwd)) throw Object.assign(new Error('Original Codex directory unavailable'), { status: 409 });
+      const out = await new Promise((resolve) => queueCodex('codex', ['queue', '--thread', s.session_id, '--message', text, '--resume'],
+        { cwd: s.cwd, env:agentEnv('codex'), timeout: 20_000 }, (err, stdout, stderr) => resolve({ err, text: `${stdout || ''}${stderr || ''}`.trim() })));
+      if (out.err) throw Object.assign(new Error(`codex queue failed: ${out.text.split('\n').pop() || out.err.code || 'CLI error'}`), { status: 502, uncertain: !!out.err.killed });
       // Queued, but no Codex server has the session open to run it (no
       // daemon). Codex keeps it and runs it when the session is next opened
       // (verified on 0.172); the board says so rather than "sent".
@@ -820,7 +895,7 @@ export function createHub({
       const [cmd, args] = s.agent === 'claude'
         ? ['claude', ['-p', text, '--resume', s.session_id]]
         : ['codex', ['exec', 'resume', s.session_id, text]];
-      launch(cmd, args, s.cwd);
+      await launch(cmd, args, s.cwd);
       return done({ via: 'headless' });
     }
     throw Object.assign(
@@ -919,17 +994,21 @@ export function createHub({
 
   // Would this session's branch merge cleanly with the branches of the other
   // live sessions in the same repository? A dry run: nothing is written.
-  async function conflicts(s) {
+  async function conflicts(s, coverage) {
     if (!isLocal(s) || !s.cwd || !s.branch || s.branch === 'HEAD' || !existsSync(s.cwd)) return [];
     const repo = s.repo_id || s.repo;
     const others = store.list().filter((o) => o.key !== s.key && !o.archived && o.state !== 'ended' &&
       (o.repo_id || o.repo) === repo && o.branch && o.branch !== s.branch && o.branch !== 'HEAD');
     const out = [];
-    for (const branch of [...new Set(others.map((o) => o.branch))].slice(0, 6)) {
-      const res = await new Promise((resolve) => execFile('git', ['-C', s.cwd, 'merge-tree', '--write-tree', '--name-only', s.branch, branch],
+    const branches = [...new Set(others.map(o => o.branch))];
+    coverage.skipped = branches.slice(6);
+    for (const branch of branches.slice(0, 6)) {
+      const res = await new Promise((resolve) => execFile('git', ['-C', s.cwd, 'merge-tree', '--write-tree', '--name-only', '--', s.branch, branch],
         { timeout: 8000, maxBuffer: 4 << 20 }, (err, stdout) => resolve({ code: err ? err.code : 0, stdout: stdout || '' })));
-      if (res.code !== 1) continue; // 0 = clean; anything else = could not tell
-      const files = res.stdout.split('\n').slice(1).filter((l) => l && !l.includes(' ')).slice(0, 8);
+      if (![0,1].includes(res.code)) { coverage.unknown.push(branch); continue; }
+      coverage.checked.push(branch);
+      if (!res.code) continue;
+      const files = res.stdout.split('\n\n')[0].split('\n').slice(1,9).filter(Boolean);
       out.push({ branch, with: others.filter((o) => o.branch === branch).map((o) => o.title || o.session_id).slice(0, 2), files });
     }
     return out;
@@ -1019,23 +1098,26 @@ export function createHub({
   async function branchReview(s) {
     const at = cloudRef.get(s.key);
     if (!at) return { available: false };
-    const d = await branchDiff(at.dir, at.ref);
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(s.tip || '')) return { available: false };
+    const d = await branchDiff(at.dir, s.tip);
     if (!d) return { available: false };
     return {
-      available: true, scope: 'branch', base: s.base_branch, baseline: true, attributed: d.files.length, status: '', stat: d.stat, diff: d.diff, truncated: d.truncated,
+      available: true, scope: 'branch', tip: s.tip, base: s.base_branch, baseline: true, attributed: d.files.length, status: '', stat: d.stat, diff: d.diff, truncated: d.truncated,
       files: d.files.map((f) => ({ ...f, viewed: s.viewed[f.path] === f.hash, changed_since_viewed: !!s.viewed[f.path] && s.viewed[f.path] !== f.hash })),
     };
   }
   // Would it conflict with the other session branches on the same remote?
-  async function branchClashes(s) {
+  async function branchClashes(s, coverage) {
     const at = cloudRef.get(s.key);
     if (!at) return [];
     const out = [];
     for (const [key, other] of cloudRef) {
-      if (key === s.key || other.url !== at.url || out.length >= 5) continue;
+      if (key === s.key || other.url !== at.url) continue;
       const o = store.get(key);
       if (!o || o.archived || o.state === 'ended') continue;
+      if (out.length >= 5) { coverage.skipped.push(o.branch); continue; }
       const files = await branchConflicts(at.dir, at.ref, other.ref);
+      (files ? coverage.checked : coverage.unknown).push(o.branch);
       if (files?.length) out.push({ branch: o.branch, with: [o.title || o.session_id], files });
     }
     return out;
@@ -1043,6 +1125,7 @@ export function createHub({
 
   // Codex through its own local server: every Codex thread on this machine,
   // from any client, plus the account's usage windows.
+  const codexSeen = new Map();
   async function scanCodex() {
     if (!codexApp) return null;
     const snap = await codexApp.poll().catch(() => null);
@@ -1052,15 +1135,20 @@ export function createHub({
       const fresh = t.status === 'active' || (t.updated && now() - t.updated < 3 * 86_400_000) || store.get(`codex:${t.id}`);
       if (!fresh) continue;
       const data = { title: t.title, cwd: t.cwd, branch: t.branch, repo_id: t.repo_id, client: t.client, status: t.status, waiting: t.waiting, unread: t.unread };
-      store.append({ agent: 'codex', session_id: t.id, ts: now(), host: localHost, cwd: t.cwd, eid: `app:${JSON.stringify(data)}`, type: 'codex.thread', data });
+      // Only adjacent identical observations are duplicates. Active → idle → active is real.
+      const sig = JSON.stringify(data);
+      if (codexSeen.get(t.id) === sig) continue;
+      store.append({ agent: 'codex', session_id: t.id, ts: now(), host: localHost, cwd: t.cwd, type: 'codex.thread', data });
+      codexSeen.set(t.id, sig);
     }
-    if (snap.limits && JSON.stringify(snap.limits) !== JSON.stringify(codexLimits)) {
+    if (snap.limits) {
       codexLimits = snap.limits;
       // The local server runs with this hub's CODEX_HOME, so these are that account's.
       const id = accounts.of({ agent: 'codex', host: localHost, runtime: 'local' }, true);
-      if (id) noteLimits(id, snap.limits);
-      dirty.add('__quota__');
-      broadcast({});
+      if (id && noteLimits(id, snap.limits)) {
+        dirty.add('__quota__');
+        broadcast({});
+      }
     }
     return { threads: snap.threads.length, limits: !!snap.limits, live: !!snap.live };
   }
@@ -1321,7 +1409,10 @@ export function createHub({
     if (site && site !== 'same-origin' && site !== 'none') return false;
     const origin = req.headers.origin;
     if (!origin) return true;
-    try { return new URL(origin).host === req.headers.host; } catch { return false; }
+    try {
+      const u = new URL(origin);
+      return u.origin===origin && ['http:','https:'].includes(u.protocol) && u.host===req.headers.host;
+    } catch { return false; }
   };
   function guard(req) {
     if (token) {
@@ -1333,18 +1424,13 @@ export function createHub({
     }
     const host = (req.headers.host || '').replace(/:\d+$/, '');
     if (!hostNames.has(host)) return 403;
-    const origin = req.headers.origin;
-    if (origin) {
-      try {
-        if (new URL(origin).host !== req.headers.host) return 403;
-      } catch {
-        return 403;
-      }
-    }
-    return null;
+    return sameOrigin(req) ? null : 403;
   }
 
   async function handle(req, res, { admitted = false, dropBox: viaDrop = false } = {}) {
+    res.setHeader('X-Content-Type-Options','nosniff');
+    res.setHeader('Referrer-Policy','no-referrer');
+    res.setHeader('Content-Security-Policy',"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     const url = new URL(req.url, 'http://localhost');
     const path = url.pathname;
     const body = async () => JSON.parse((await readBody(req)) || '{}');
@@ -1439,6 +1525,25 @@ export function createHub({
     }
 
     // --- api ------------------------------------------------------------
+    if (path === '/api/connections') {
+      if (viaDrop || !['::1','127.0.0.1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress) ||
+          !LOCAL_NAMES.has(req.headers.host?.replace(/:\d+$/, '')) || req.method !== 'POST' ||
+          !req.headers.origin || !sameOrigin(req) || req.headers['content-type']?.split(';')[0] !== 'application/json')
+        return json(res, 403, { error: 'Open Session Board on localhost to connect accounts' });
+      res.setHeader('Cache-Control', 'no-store');
+      return json(res, 200, await auth.action(await body()));
+    }
+    if (path === '/api/delivery') {
+      res.setHeader('Cache-Control','no-store');
+      if (req.method === 'GET') return json(res, 200, delivery.snapshot());
+      if (req.method === 'POST') {
+        if (!sameOrigin(req) || req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 403, { error: 'forbidden' });
+        const data = await body();
+        if (!req.headers.origin && !(token && sameToken(req.headers.authorization || '', 'Bearer '+token)))
+          return json(res,403,{error:'Origin required'});
+        return json(res, 200, await delivery.action(data));
+      }
+    }
     if (path === '/api/sessions' && req.method === 'GET') return json(res, 200, snapshot());
     if (path === '/api/stream' && req.method === 'GET') {
       res.writeHead(200, {
@@ -1541,6 +1646,9 @@ export function createHub({
       return json(res, 200, { accepted: taken });
     }
     if (path === '/ingest/status' && req.method === 'POST') {
+      if (viaDrop || !['::1','127.0.0.1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress) ||
+          (url.searchParams.get('agent') || 'claude') !== 'claude' || req.headers.origin)
+        return json(res,403,{error:'Local Claude status only'});
       // From the status line bridge: quota windows and context fill.
       const p = await body().catch(() => ({}));
       noteStatus(url.searchParams.get('agent') || 'claude', p || {});
@@ -1662,7 +1770,7 @@ export function createHub({
         : json(res, 410, { error: 'this request is no longer waiting on the board' });
     }
 
-    const act = path.match(/^\/api\/sessions\/([^/]+)\/(ack|unack|archive|unarchive|seen|unseen|snooze|unsnooze|mute|unmute|events|message|diff|rule|detail|task|rename|viewed|stop|terminal)$/);
+    const act = path.match(/^\/api\/sessions\/([^/]+)\/(ack|unack|archive|unarchive|seen|unseen|snooze|unsnooze|mute|unmute|events|message|checked|diff|rule|detail|task|rename|viewed|stop|terminal)$/);
     if (act) {
       const key = decodeURIComponent(act[1]);
       const s = store.get(key);
@@ -1672,15 +1780,27 @@ export function createHub({
         if (verb === 'events') return json(res, 200, store.events(key));
         if (verb === 'detail') {
           const since = Number(url.searchParams.get('since')) || 0;
-          return json(res, 200, { ...full(s), brief: brief(s, since), conflicts: isLocal(s) ? await conflicts(s) : await branchClashes(s) });
+          const coverage = { checked: [], unknown: [], skipped: [] };
+          return json(res, 200, { ...full(s), brief: brief(s, since), coverage, conflicts: isLocal(s) ? await conflicts(s, coverage) : await branchClashes(s, coverage) });
         }
         if (verb === 'diff') return json(res, 200, await workingTree(s, url.searchParams.get('scope') || 'all'));
       }
       if (req.method === 'POST') {
+        if (verb === 'checked') {
+          const { id, ts } = await body();
+          const target = store.get(key);
+          const receipt = target.dispatch || target.outgoing;
+          if (!needsCheck(target) || receipt.id !== id || receipt.ts !== ts) return json(res, 409, { error:'Receipt changed. Check again.' });
+          emit(target, 'human.dispatch_checked', { id, ts });
+          return json(res, 200, { ok:true });
+        }
         if (verb === 'message') {
-          const { text, command_id } = await body();
+          const { text, command_id, expected } = await body();
           if (typeof text !== 'string' || !text.trim()) return json(res, 400, { error: 'empty message' });
-          return json(res, 200, await sendMessage(s, text.trim(), command_id));
+          const target = store.get(key);
+          const result = await delivery.dispatch(command_id, [key, text.trim(), expected], () =>
+            dispatchMessage(target, text.trim(), expected, command_id));
+          return json(res, 200, result);
         }
         if (verb === 'rule') {
           const { tool, allow } = await body();
@@ -1760,7 +1880,7 @@ export function createHub({
       if (file.startsWith(PUBLIC) && MIME[extname(file)]) {
         try {
           const data = await readFile(file);
-          res.writeHead(200, { 'content-type': MIME[extname(file)], 'cache-control': 'no-cache' });
+          res.writeHead(200, { 'content-type': MIME[extname(file)], 'cache-control': 'no-cache', 'x-frame-options': 'DENY' });
           return res.end(data);
         } catch {
           /* fall through to 404 */
@@ -1852,6 +1972,7 @@ export function createHub({
         clearInterval(cloudScanner);
         clearInterval(codexScanner);
         codexApp?.close?.();
+        auth.close();
         clearTimeout(pending);
         clearTimeout(orphanTimer);
         for (const id of [...held.keys()]) release(id);

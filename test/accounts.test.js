@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import { configDirOf, loginHash, createAccounts } from '../src/accounts.js';
 import { createHub } from '../src/hub.js';
 import { createNotifier } from '../src/notify.js';
@@ -22,8 +23,8 @@ test('a login is reduced to a short one-way hash, and only Claude Code\'s own co
     '/h/.claude-work/.claude.json': { oauthAccount: { accountUuid: 'uuid-work' } },
   };
   const opened = [];
-  const read = (f) => { opened.push(f); if (!files[f]) throw new Error('ENOENT'); return JSON.stringify(files[f]); };
-  const personal = loginHash('claude', '/h/.claude', { home: '/h', read });
+  const read = (f) => { opened.push(f); return JSON.stringify(files[f.replaceAll('\\', '/')]); };
+  const personal = loginHash('claude', join('/h','.claude'), { home: '/h', read });
   assert.match(personal, /^[0-9a-f]{12}$/);
   assert.equal(loginHash('claude', '/h/.claude-alt', { home: '/h', read }), personal, 'the same login in two directories is one account');
   assert.notEqual(loginHash('claude', '/h/.claude-work', { home: '/h', read }), personal);
@@ -35,13 +36,13 @@ test('a login is reduced to a short one-way hash, and only Claude Code\'s own co
 });
 
 test('sessions are attributed to an account by directory, by login when known, or not at all', () => {
-  const read = (f) => { if (f === '/h/.claude-work/.claude.json') return JSON.stringify({ oauthAccount: { accountUuid: 'w' } }); throw new Error('ENOENT'); };
+  const read = (f) => { if (f === join('/h','.claude-work','.claude.json')) return JSON.stringify({ oauthAccount: { accountUuid: 'w' } }); throw new Error('ENOENT'); };
   const acc = createAccounts({ env: {}, home: '/h', read });
   const work = acc.of({ agent: 'claude', transcript: '/h/.claude-work/projects/p/1.jsonl', host: 'laptop' }, true);
   assert.match(work, /^claude:[0-9a-f]{12}$/);
   assert.equal(acc.label(work), '~/.claude-work');
   assert.equal(acc.of({ agent: 'claude', transcript: '/h/.claude/projects/p/1.jsonl', host: 'laptop' }, true), 'claude:/h/.claude');
-  assert.equal(acc.of({ agent: 'codex', host: 'laptop' }, true), 'codex:/h/.codex', 'no transcript on this machine: the default directory');
+  assert.equal(acc.of({ agent: 'codex', host: 'laptop' }, true), 'codex:' + join('/h','.codex'), 'no transcript on this machine: the default directory');
   assert.equal(acc.of({ agent: 'claude', host: 'box', transcript: '/home/b/.claude/projects/p/1.jsonl' }, false), 'claude:box:/home/b/.claude');
   assert.equal(acc.label('claude:box:/home/b/.claude'), 'box:/home/b/.claude');
   assert.equal(acc.of({ agent: 'claude', host: 'claude-cloud', runtime: 'cloud' }, false), null, 'a cloud session: unknown account');

@@ -97,3 +97,18 @@ test('the real Codex local server answers the handshake and a thread listing', {
   conn.close();
   assert.ok(snap && Array.isArray(snap.threads), 'thread/list answered');
 });
+
+test('exec discovery distinguishes saved threads and preserves repeated transitions', async t => {
+  let type = 'notLoaded';
+  const conn = { call: async (method, options) => {
+    if (method !== 'thread/list') return {};
+    return { data: options.sourceKinds?.includes('exec') ? [{ id:'job', source:'exec', updatedAt:Date.now(), status:{ type } }] : [] };
+  } };
+  const hub = createHub({ localHost:'local', codexApp:{ poll: () => snapshot(conn) } });
+  t.after(() => hub.close());
+  for (const [status, state] of [['notLoaded','unobserved'],['active','working'],['idle','idle'],['active','working'],['notLoaded','unobserved']]) {
+    type = status;
+    await hub.scanCodex();
+    assert.equal(hub.store.get('codex:job').state,state);
+  }
+});

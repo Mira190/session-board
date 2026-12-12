@@ -6,6 +6,33 @@
 
 ![处理台](docs/workbench.png)
 
+## 授权中心
+
+首次打开本机看板会显示授权中心。可从这里发起 Codex、Claude Code、GitHub 和 Google Antigravity 的官方登录。服务商负责密码和二次验证。登录状态与 hooks 权限独立。核对命令、配置路径和事件后，勾选确认并信任本看板的 Codex hooks。定义变化需要重新审核。远程页面不提供本机登录和信任操作。
+
+在 [Google 官方指南](https://antigravity.google/docs/getting-started/?tab=cli) 安装 agy，建议 1.5.29 或更新版本。看板优先使用 ~/.session-board/bin 中的 agy，其次查找 Windows 官方安装目录和 PATH。登录后可查看模型与额度。在交付任务中选择 Antigravity，填写账户列出的 Gemini 模型 ID，留空使用当前默认模型。费用由 Google 账户和 CLI 配置决定，云项目或 API 密钥可能单独计费。看板使用标准权限运行单轮任务，结果在运行记录中查看，暂不支持接管外部 Antigravity 会话。
+
+## 交付控制中心
+
+打开任务，选择 **自主交付**，指定允许参与的代理、额度预留、预算和测试环境。看板按阶段规划、实施、测试、修复与独立审查。发布、合并和最终验收由你决定。[操作步骤、调度规则和限制](docs/autonomous-delivery.zh-CN.md)
+
+已有会话可从处理台标题旁点 **跟踪交付**。交付页的 **派发待核对** 汇总失败、超时、未唤醒和迟迟没有回执的消息。点击 **我已核对这次派发** 只清除该次提醒，原审批和 PR 仍需处理。未发送的回复和交接草稿保留在当前标签页，刷新可恢复。[调研依据与验收方法](docs/delivery-research.zh-CN.md)
+
+从源码运行 `node bin/session-board.js serve`，打开 [本地看板](http://127.0.0.1:4590)，选择 **交付 → 新建任务**。也可以从收件箱点“跟踪”。已有会话的接入沿用下方的 hooks 安装步骤。
+
+![交付控制中心，使用示例会话](docs/delivery.png)
+
+“让它去修”的回执会保留在按钮旁。Claude 云端提交成功后，先打开原会话核对执行情况。超时也可能已经提交，重试可能重复派发。看板启动的 Codex 任务可在原工作树和线程续跑。外部 Codex 会话走原生队列，未能唤醒时请打开原线程。看板无法观察的线程显示为状态未知。
+
+1. 写下目标和验收条件，关联多个会话，勾选依赖。可推进数只统计解除当前依赖后不再等待其他任务的直接下游。手动解决任务不会批准操作、合并分支或自动运行下游。
+2. 添加可信的本地 Git 目录，选择基线、Claude Code 或 Codex、可选模型和审查模式。启动前检查 CLI。每次从选定提交创建相邻目录和独立分支，最多同时启动 8 个进程。Claude 使用计划模式审查，Codex 使用只读沙箱。工作树共享仓库配置，不能用来隔离不可信代码。
+3. 在“交接”中编辑草稿，可附加来源会话的最近指令、回复和文件名。逐个检查接收方、仓库与内容，再勾选发送。提交到队列后仍需看代理回执。状态不明时检查原会话。运行记录在服务重启后可能显示未知，不会自动重启代理。
+4. 展开已退出的运行记录，选择“审查工作树”。分开暂存已有改动和新文件，检查暂存差异后提交。干净的托管分支可以推送到 GitHub，再通过已登录的 `gh` 创建草稿 PR。两步分别确认。工作树和分支会保留，确认成果已保存后再通过 Git 管理。
+5. 使用 Git 2.38+，在“组合分支”中按顺序追加最多 31 个本地分支。预检在对象库写入临时对象，保持当前检出、索引和分支不变。只比较已提交版本。指令指纹只覆盖列出的仓库路径，不代表代理实际加载了这些指令。重跑后显示两次组合之间的差异统计。
+6. 可选的“测试组合版本”要求本地 Docker 已运行且已有 `node:22-bookworm-slim` 镜像。对 Git 导出内容运行最长 90 秒的 `node --test`，不联网、不安装依赖、不挂载宿主目录。Git 导出规则可能排除文件。运行结果、人工审查、任务解决相互独立。切换版本后先重新核对，新预检替代旧预检。
+
+任务、决定、运行输出末尾、预检和回执保存在本地数据库，可能包含敏感内容。备份时请停止服务或使用 SQLite 一致性备份。升级只新增表，使用旧版本可继续查看原会话。请仅让可信人员访问主服务。
+
 ## 它解决什么问题
 
 并行跑多个 agent 时，瓶颈是你一个人的注意力。时间浪费在四件事上：
@@ -34,10 +61,11 @@
 
 ## 哪些东西会离开你的电脑
 
-没有遥测，不需要账号，不会偷偷联网上报。看板知道的一切都在 `~/.session-board` 里（事件日志 `board.db`、hub 地址、git 缓存；可用 `SESSION_BOARD_HOME` 改位置），看板自己的服务只监听 `127.0.0.1`。下面是代码可能发起的全部出站连接：
+没有遥测，不需要看板账号。看板数据默认放在 `~/.session-board`（可用 `SESSION_BOARD_HOME` 改位置），工作树和 Git 对象留在本地项目附近。看板服务默认只监听 `127.0.0.1`。
 
 | 什么 | 连到哪里 | 什么时候 | 怎么关 |
 |---|---|---|---|
+| 交付视图的代理启动、交接、推送和草稿 PR | 所选代理服务、GitHub | 仅手动触发。Git 和代理可运行可信项目的配置与钩子 | 不触发即可 |
 | `git ls-remote` / `git fetch` | 你仓库自己的 remote，用你自己的 git 凭据 | 每分钟一次，用来找云端会话的分支 | `SESSION_BOARD_CLOUD_GIT=off` |
 | `gh pr list`、`gh repo list`（`gh` 未登录时改用 `https://api.github.com`） | GitHub，或 `GITHUB_API_URL` | 每轮结束时和每两分钟查 PR 状态；每十分钟查最近推送过的仓库 | `SESSION_BOARD_GITHUB=off`、`SESSION_BOARD_CLOUD_DISCOVER=off` |
 | 手机推送 | 你设置的 ntfy 主题或 webhook 地址 | 只有设置了推送目标（在设置里，或 `SESSION_BOARD_NTFY` / `SESSION_BOARD_WEBHOOK`）才会发；默认不含命令文本，除非 `SESSION_BOARD_NOTIFY_DETAIL=1` | 不设置即可 |
@@ -86,7 +114,7 @@ npx session-board doctor
 - 检查安装情况：`npx session-board status`。
 - **在 tmux 里启动 agent**，才能从看板直接往它的终端里发消息。
 
-`install` 只往 agent 自己的配置文件（`~/.claude/settings.json`、`~/.codex/hooks.json`）里追加 hooks，不动已有的，写入前留一份 `.session-board.bak`；内容没变就不重写。`uninstall claude` 或 `uninstall codex` 从单个 agent 原样移除，`--dry-run` 只看不写。Codex 要求你在它里面执行一次 `/hooks` 来信任新 hooks。
+`install` 只往 agent 自己的配置文件（`~/.claude/settings.json`、`~/.codex/hooks.json`）里追加 hooks，不动已有的，写入前留一份 `.session-board.bak`；内容没变就不重写。`uninstall claude` 或 `uninstall codex` 从单个 agent 原样移除，`--dry-run` 只看不写。可在授权中心或 Codex 的 `/hooks` 中审核新 hooks。
 
 ## 平台
 
@@ -387,12 +415,12 @@ hub 怎么知道一个会话在云端：在云端容器里，Claude Code 会设�
 
 用 Codex 0.172.0（`npm i -g @openai/codex`，linux x64）在这里实际跑过，没有 OpenAI 登录：tmux 里的两个终端界面、`codex exec`、`codex queue` 和共享的后台服务，配合 session-board 自己的 hooks 和 hub。模型请求发给本地的模型接口替身，所以回合、工具调用和批准都是 Codex 的真实行为，只有模型说的话是写好的脚本。录下来的回答和 hook 内容放在 `test/fixtures/codex-0.172/`，测试会回放它们。
 
-- **Hooks**：Codex 接受 `install codex` 写出的 `hooks.json`，11 个事件全部列出，没有警告。在 Codex 里用 `/hooks` 信任之前它们不会运行；`doctor` 会去问 Codex 是否已信任。实际触发过的：SessionStart、UserPromptSubmit、PreToolUse、PermissionRequest、PostToolUse、Stop、Interrupt、SessionEnd。没见过的：PreCompact、SubagentStart、SubagentStop。
+- **Hooks**：Codex 接受 `install codex` 写出的 `hooks.json`，11 个事件全部列出，没有警告。在授权中心或 Codex 的 `/hooks` 中信任之前它们不会运行；`doctor` 会去问 Codex 是否已信任。实际触发过的：SessionStart、UserPromptSubmit、PreToolUse、PermissionRequest、PostToolUse、Stop、Interrupt、SessionEnd。没见过的：PreCompact、SubagentStart、SubagentStop。
 - **在看板里批准**：PermissionRequest hook 等待期间，Codex 终端显示“Running hooks”，不显示它自己的确认提示，所以看板只在有页面开着时才扣住请求。批准、带理由拒绝（Codex 显示“Blocked by hook”和理由）、“去终端回答”（Codex 随即显示它自己的提示）都可用。
 - **Codex 的 hook 跑在共享的后台服务里。** 终端界面启动它一次，之后的会话都跑在里面，所以每个 hook 带的都是第一个终端的环境（tmux 窗格 %2 里的会话报的是窗格 %1）。因此看板忽略 Codex hook 里的终端信息，从不通过 tmux 往 Codex 会话里打字。退出终端界面并不结束会话：它继续在那个服务里跑，也不会发 SessionEnd。
 - **回复**：`codex queue --thread <id> --message <text> --resume` 会立刻送进开着的会话。没有后台服务在跑时它照样入队，但启动不了会话；Codex 会存着这条消息，下次打开这个会话（`codex resume`）时执行，看板会如实说明，而不是显示“已发送”。
 - **没有“命令失败”事件**：失败的命令照常以 PostToolUse 到达，回应只是纯文本输出，没有退出码。所以 Codex 会话的测试证据保持“未知”，不会把失败显示成通过。
-- **从 Codex 自己的本机服务读会话（默认开）**：hub 每 15 秒向 Codex 要一次这台机器上**所有** Codex 会话，不管是哪个客户端启动的，区分“在等批准”和“在等你输入”，并读账号的额度窗口。只有后台服务知道哪些会话正在跑：另起一个 `codex app-server` 会从磁盘读到同样的会话，但全部报告为未加载。所以有后台服务在跑时 hub 从它那里读（经 `codex app-server proxy`），否则退回到另起的 `codex app-server`；hub 自己从不启动后台服务。它只调用只读方法（列会话、读额度、列 hooks），所以从不恢复会话、不占会话的写锁，只是终端之外多出来的一个客户端。额度窗口在这里得到的是“需要登录”；登录后会去读，但还没见过。这个协议被标为实验性。不用它：设 `SESSION_BOARD_CODEX_APP=off`。
+- **从 Codex 自己的本机服务读会话（默认开）**：hub 每 15 秒向 Codex 要一次这台机器上**所有** Codex 会话，不管是哪个客户端启动的，区分“在等批准”和“在等你输入”，并读账号的额度窗口。只有后台服务知道哪些会话正在跑：另起一个 `codex app-server` 会从磁盘读到同样的会话，但全部报告为未加载。所以有后台服务在跑时 hub 从它那里读（经 `codex app-server proxy`），否则退回到另起的 `codex app-server`；hub 自己从不启动后台服务。轮询只调用只读方法（列会话、读额度、列 hooks），所以从不恢复会话、不占会话的写锁，只是终端之外多出来的一个客户端。额度窗口在这里得到的是“需要登录”；登录后会去读，但还没见过。这个协议被标为实验性。不用它：设 `SESSION_BOARD_CODEX_APP=off`。
 - **没有验证**：一切需要登录账号的部分（额度数字、token 数）、IDE 插件和桌面应用作为客户端、选择题、MCP、压缩和子 agent 的 hooks、历史导入、Windows 和 macOS。
 - **Codex 云端任务（可选，默认关）**：设 `SESSION_BOARD_CODEX_CLOUD=1` 后，hub 每两分钟用官方命令 `codex cloud list --json` 列一次云端任务并显示出来。这是正规途径，不碰私有接口。但那份 JSON 的格式没有文档，这里也没法登录验证，所以读取是按常见字段名宽松匹配的；先跑 `node bin/session-board.js codex-cloud` 看看它把你的真实数据读成了什么。
 
@@ -479,7 +507,7 @@ cd /work/shop-api && codex resume 019a…      # Codex
 claude mcp add session-board -- node /path/to/session-board/bin/session-board.js mcp
 ```
 
-提供四个工具：`whats_waiting`（谁在等人）、`list_sessions`、`get_session`、`wait_for_session`（等某个会话做完，不用轮询）。
+提供五个只读工具。用 `delivery_status` 查询任务标题、依赖和历史预检状态，`whats_waiting` 查看谁在等人，`list_sessions` 和 `get_session` 查看会话，`wait_for_session` 等待会话完成。
 
 **默认模式是只读的，而且是故意的**：如果 agent 能批准自己的权限请求，或者把自己的活标成已验收，看板就失去意义了。决定权只在界面上。分诊用的 `mcp --triage` 模式多一个写备注的工具，仍然不能做决定。
 

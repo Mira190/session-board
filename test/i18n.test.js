@@ -13,7 +13,7 @@ test('every string the board passes through t() has a Chinese translation', () =
   const block = src.slice(src.indexOf('{', start), src.indexOf('\n};', start) + 3);
   const zh = new Set(Object.keys(new Function(`return ${block}`)()));
   const used = new Map();
-  for (const file of ['app.js', 'review.js']) {
+  for (const file of ['app.js', 'review.js', 'delivery.js']) {
     const code = read(file);
     for (const m of code.matchAll(/\bt\(\s*'((?:[^'\\]|\\.)*)'/g)) used.set(m[1].replace(/\\'/g, "'"), file);
     for (const m of code.matchAll(/\bt\(\s*"((?:[^"\\]|\\.)*)"/g)) used.set(m[1], file);

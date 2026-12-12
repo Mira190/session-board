@@ -4,14 +4,66 @@ import { createHub, cloudSuffix } from '../src/hub.js';
 import { plan } from '../src/install.js';
 import { groupTasks } from '../src/tasks.js';
 
-async function start() {
-  const hub = createHub({ localHost: 'laptop' });
+async function start(opts) {
+  const hub = createHub({ localHost: 'laptop', ...opts });
   const { port } = await hub.listen(0, '127.0.0.1');
   const base = `http://127.0.0.1:${port}`;
   const post = (path, body, headers = {}) => fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
   const rows = async () => Object.fromEntries((await (await fetch(base + '/api/sessions')).json()).sessions.map((s) => [s.title, s]));
   return { hub, post, rows };
 }
+
+test('cloud PR fix returns a durable receipt, blocks double clicks and rejects obsolete targets', async t => {
+  let count = 0, complete;
+  const { hub, post } = await start({ cloudClaude(cmd, args, options, cb) {
+    count++;
+    assert.deepEqual(args, ['-p','fix this','--cloud','https://claude.ai/code/session_01ABCDEF12']);
+    complete = cb;
+  } });
+  t.after(() => hub.close());
+  const ev = { ts:Date.now(), agent:'claude', session_id:'p', runtime:'cloud', cloud_id:'01ABCDEF12' };
+  const pr = { number:2, state:'open', head_sha:'a'.repeat(40), checks:'failing' };
+  hub.ingest([{ ...ev, type:'cloud.branch', data:{ tip:pr.head_sha, branch:'feature', recent:false } },
+    { ...ev, type:'pr.updated', data:{pr} }]);
+  const row = () => hub.snapshot().sessions[0];
+  const s = row();
+  const expected = { turns:s.turns, since:s.since, route:s.reply, cwd:s.cwd, branch:s.branch, kind:'pr', pr:s.prTarget, tip:s.tip, detail:'checks' };
+  const send = id => post('/api/sessions/claude:p/message', { text:'fix this', command_id:id, expected });
+  const pending = send('first');
+  for (let i=0; i<100 && !complete; i++) await new Promise(r=>setTimeout(r,10));
+  assert.equal(row().dispatch.state,'sending');
+  assert.equal((await send('second')).status,409);
+  complete(null, 'queued', '');
+  assert.equal((await pending).status,200);
+  assert.equal(row().dispatch.state,'submitted');
+  assert.equal(row().waiting.kind,'pr');
+  assert.equal((await send('first')).status,200);
+  assert.equal((await send('another')).status,409);
+  const otherTab = { ...expected, kind:undefined, pr:undefined, lastDispatch:null };
+  assert.equal((await post('/api/sessions/claude:p/message', {text:'from stale tab', expected:otherTab})).status,409);
+  expected.retry = 'first';
+  const previous = complete;
+  const retry = send('retry');
+  for (let i=0; i<100 && complete===previous; i++) await new Promise(r=>setTimeout(r,10));
+  assert.notEqual(complete,previous);
+  complete({ killed:true }, '', 'timeout token=secret');
+  assert.equal((await retry).status,502);
+  assert.equal(row().dispatch.state,'uncertain');
+  assert.equal(row().dispatchHistory,undefined);
+  assert.equal(hub.store.get('claude:p').dispatchHistory[0].state,'submitted');
+  assert.doesNotMatch(row().dispatch.reason,/secret/);
+  assert.equal(row().delivery_issue,true);
+  const checked = id => post('/api/sessions/claude:p/checked', {id,ts:row().dispatch.ts});
+  assert.equal((await checked('first')).status,409);
+  assert.equal((await checked('retry')).status,200);
+  assert.ok(!row().delivery_issue);
+  assert.equal(row().waiting.kind,'pr');
+  assert.equal(row().dispatch.state,'uncertain');
+  expected.retry = 'retry';
+  hub.ingest([{ ...ev, type:'pr.updated', data:{pr:{...pr,head_sha:'b'.repeat(40)}} }]);
+  assert.equal((await send('stale')).status,409);
+  assert.equal(count,2);
+});
 
 test('the same hooks report a session as cloud when they run in a cloud container, and as local otherwise', async () => {
   assert.equal(cloudSuffix('cse_01ABCDEFGH23'), '01ABCDEFGH23');
@@ -268,6 +320,8 @@ test('control through hooks: a queued message is handed over at turn end, and a 
   assert.deepEqual(await hook({ hook_event_name: 'Stop', last_assistant_message: 'built' }), { decision: 'block', reason: 'also add tests\n\nand update the docs' });
   let s = await row();
   assert.deepEqual([s.state, s.turns, s.queued.length, s.outgoing, s.last_prompt], ['working', 2, 0, null, 'also add tests\n\nand update the docs']);
+  assert.equal(hub.store.get('claude:c').dispatchHistory[0].state,'handed');
+  assert.equal(s.dispatch.state,'handed');
   assert.deepEqual(await hook({ hook_event_name: 'Stop', last_assistant_message: 'tests and docs done' }), {}, 'nothing queued: it stops as usual');
   assert.equal((await row()).state, 'review');
   // Once it is idle, hooks cannot wake it: the route changes to the CLI's --cloud.
@@ -281,6 +335,8 @@ test('control through hooks: a queued message is handed over at turn end, and a 
   assert.deepEqual(await hook({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 't2', tool_input: { command: 'make' } }), { continue: false, stopReason: 'Stopped from session-board by the user.' });
   s = await row();
   assert.deepEqual([s.state, s.stop_requested, s.queued.length, s.unseen], ['idle', false, 0, false], 'stopped by you: not something to tell you about');
+  assert.equal(s.dispatch.state,'cancelled');
+  assert.equal(s.outgoing,null);
   assert.deepEqual(await hook({ hook_event_name: 'UserPromptSubmit', prompt: 'carry on' }), {}, 'the stop was for that moment only');
 
   // Stopping a session that is blocked on a request also answers the request, or it would never reach its next hook.

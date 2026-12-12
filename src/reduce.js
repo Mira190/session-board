@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+
+export const promptHash = text => createHash('sha256').update(text).digest('hex');
 // Pure state machine: (session | undefined, event) -> session.
 // Everything the UI shows is derived from the event log through this function,
 // so the projection can be rebuilt at any time by replaying the log (the store
@@ -7,7 +10,7 @@
 // at its prompt, or else the one taken when the turn before it ended.
 export const turnBase = (s) => s.turn_trees?.[s.turns]?.start || s.turn_trees?.[s.turns - 1]?.end || null;
 
-export const STATES = ['working', 'needs_input', 'review', 'idle', 'failed', 'unknown', 'ended'];
+export const STATES = ['working', 'needs_input', 'review', 'idle', 'failed', 'unknown', 'unobserved', 'ended'];
 
 // Events that mean "the human has seen / handled the pending request".
 const QUESTION_TOOLS = new Set(['AskUserQuestion', 'request_user_input']);
@@ -312,7 +315,18 @@ export function reduce(prev, ev) {
     case 'prompt.submitted': {
       // "Sent" is not "received": a reply from the board counts as delivered
       // only when the agent's own hook reports that very prompt.
-      if (s.outgoing && clip(d.prompt, 600) === s.outgoing.text) s.outgoing = null;
+      const hash = !d.via && s.dispatch && typeof d.prompt === 'string' && promptHash(d.prompt);
+      const matches = r => hash && ['sending','submitted','uncertain'].includes(r.state) &&
+        (r.hash ? r.hash === hash : r.text.length < 600 && r.text === d.prompt);
+      // A delayed receipt belongs to the oldest outstanding matching message.
+      const earlier = s.dispatchHistory?.find(matches);
+      if (earlier) {
+        s.dispatchHistory = s.dispatchHistory.map(r => r === earlier ? { ...r, state:'received', confirmed:ts } : r);
+        if (s.outgoing?.id === earlier.id) s.outgoing = null;
+      } else if (s.dispatch && matches(s.dispatch)) {
+        s.dispatch = { ...s.dispatch, state: 'received', confirmed: ts };
+        s.outgoing = null;
+      } else if (!s.dispatch && s.outgoing && d.prompt === s.outgoing.text) s.outgoing = null;
       else s.terminal_ts = ts; // typed in the session's own terminal, not sent from the board
       s.turns += 1;
       s.helpers_pending = false;
@@ -376,6 +390,7 @@ export function reduce(prev, ev) {
 
     case 'files.attributed':
       // Files that changed while one of this session's shell commands ran.
+      if (d.files?.length) s.last_edit_ts = ts;
       for (const f of d.files || []) if (!s.files.includes(f) && s.files.length < MAX_FILES) s.files.push(f);
       break;
 
@@ -582,6 +597,30 @@ export function reduce(prev, ev) {
       s.activity = 'gone';
       break;
 
+    case 'human.managed': {
+      s.managed = d.run;
+      s.branch = d.branch;
+      s.client = 'exec';
+      s.title ||= clip(d.prompt, 120);
+      s.last_prompt = d.prompt;
+      s.exited = d.status !== 'running';
+      if (!s.exited) {
+        if (!s.hooked) s.turns++;
+        enter(s, 'working', ts);
+      } else if (['paused','cancelled'].includes(d.status)) {
+        enter(s,'idle',ts);
+        s.error = null;
+      } else {
+        enter(s, d.status === 'exited' ? 'review' : 'failed', ts);
+        if (s.phase === 'failed') s.error = d.output || 'Codex exited with an error';
+        else if (d.output) s.last_message = d.output;
+      }
+      if (s.dispatch?.via === 'managed') {
+        s.outgoing = null;
+        s.dispatch = { ...s.dispatch, state: d.status, confirmed: ts };
+      }
+      break;
+    }
     case 'codex.thread': {
       // A row from Codex's own local server: every thread on this machine,
       // whichever client started it.
@@ -592,6 +631,13 @@ export function reduce(prev, ev) {
       s.client = d.client || s.client || null;
       s.listed = true;
       if (s.hooked) break; // its hooks give finer detail
+      if (s.managed && d.status === 'notLoaded') break;
+      if (d.status === 'active') s.exited = false;
+      if (d.status === 'notLoaded') {
+        s.requests = s.requests.filter(r => r.kind === 'pr' || r.kind === 'rebase');
+        if (!s.imported && s.phase !== 'ended') enter(s, 'unobserved', ts);
+        break;
+      }
       if (d.status === 'active' && d.waiting) {
         enter(s, 'working', ts);
         if (!s.requests.some((r) => r.kind === d.waiting)) s.requests = [{ id: null, kind: d.waiting, tool: null, detail: null, ts, questions: null, risky: false }];
@@ -603,7 +649,7 @@ export function reduce(prev, ev) {
         enter(s, 'failed', ts);
         s.error = 'Codex reports a system error';
       } else {
-        s.requests = [];
+        s.requests = s.requests.filter(r => r.kind === 'pr' || r.kind === 'rebase');
         // Stopped. Unread means there is a result you have not looked at.
         if (d.unread && s.phase !== 'review') enter(s, 'review', ts);
         else if (!d.unread && s.phase !== 'idle' && s.phase !== 'review' && s.phase !== 'ended') enter(s, 'idle', ts);
@@ -648,29 +694,48 @@ export function reduce(prev, ev) {
       s.triage = { for: d.for, summary: clip(d.summary, 240), suggestion: d.suggestion || 'none', ts };
       break;
 
+    case 'human.dispatch':
+      if (s.dispatch) {
+        const previous = s.dispatch.state === 'sending' ? { ...s.dispatch, state:'uncertain' } : s.dispatch;
+        s.dispatchHistory = [...(s.dispatchHistory || []).slice(-8), previous];
+      }
+      s.dispatch = { ...d, state: 'sending', ts };
+      break;
+    case 'human.dispatch_error':
+      if (s.dispatch && s.dispatch.state !== 'received') s.dispatch = { ...s.dispatch, state: d.uncertain ? 'uncertain' : 'failed', reason: d.reason };
+      break;
+    case 'human.dispatch_checked':
+      if (s.dispatch) s.dispatch = { ...s.dispatch, checked:ts };
+      else if (s.outgoing) s.outgoing = { ...s.outgoing, checked:ts };
+      break;
     case 'reply.queued':
       if (s.queued.length < 10) s.queued.push({ text: clip(d.text, 2000), ts });
       break;
 
     case 'reply.delivered':
+    case 'human.stopped': {
+      const settle = r => r.via === 'hook' && r.state === 'submitted'
+        ? { ...r, state:ev.type === 'reply.delivered' ? 'handed' : 'cancelled', confirmed:ts } : r;
+      if (s.dispatchHistory) s.dispatchHistory = s.dispatchHistory.map(settle);
+      if (s.dispatch) s.dispatch = settle(s.dispatch);
       s.queued = [];
-      s.outgoing = null;
+      if (s.outgoing?.via === 'hook') s.outgoing = null;
+      if (ev.type === 'human.stopped') {
+        s.stop_requested = false;
+        s.requests = [];
+        enter(s, 'idle', ts);
+      }
       break;
+    }
 
     case 'human.stop_requested':
       s.stop_requested = true;
       break;
 
-    case 'human.stopped':
-      // The agent has been told to stop. The human did it, so it is not news to them.
-      s.stop_requested = false;
-      s.requests = [];
-      s.queued = [];
-      enter(s, 'idle', ts);
-      break;
-
     case 'reply.sent':
-      s.outgoing = { text: clip(d.text, 600), via: d.via, ts };
+      if (['received', 'running', 'exited'].includes(s.dispatch?.state)) break;
+      if (s.dispatch) s.dispatch = { ...s.dispatch, state: 'submitted', via: d.via, hash: promptHash(d.text), truncated:d.text.length > 600 };
+      s.outgoing = { text: clip(d.text, 600), via: d.via, ts, ...(s.dispatch && { id:s.dispatch.id }) };
       break;
 
     case 'session.settled':

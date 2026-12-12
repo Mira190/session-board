@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Session Board</title>
 <link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/delivery.css">
 </head>
 <body>
 <header>
@@ -12,6 +13,7 @@
   <p id="summary" aria-live="polite"></p>
   <div class="tools">
     <div class="seg" role="group" data-i18n-aria-label="View" aria-label="View">
+      <button id="view-delivery" aria-pressed="false" data-i18n="Delivery">Delivery</button>
       <button id="view-inbox" aria-pressed="true" data-i18n="Workbench">Workbench</button>
       <button id="view-board" aria-pressed="false" data-i18n="Board">Board</button>
       <button id="view-office" aria-pressed="false" data-i18n="Office">Office</button>
@@ -21,6 +23,7 @@
     <button id="learn" title="Suggestions learned from what you decide, and last week's numbers" data-i18n-title="Suggestions learned from what you decide, and last week's numbers" data-i18n="Learned">Learned</button>
     <label><input type="checkbox" id="notify"> <span data-i18n="Desktop notifications">Desktop notifications</span></label>
     <label><input type="checkbox" id="sound"> <span data-i18n="Sound">Sound</span></label>
+    <button id="connections" data-i18n="Connections">Connections</button>
     <button id="settings" title="Settings" data-i18n-title="Settings" aria-label="Settings" data-i18n-aria-label="Settings">⚙</button>
     <span id="cli-notice" class="cli-notice" hidden></span>
     <span id="conn" class="conn">Connecting…</span>
@@ -40,6 +43,9 @@
   <section id="bench"></section>
   <p id="bench-said" class="sr-only" aria-live="polite"></p>
 </main>
+<section id="delivery" hidden></section>
+<dialog id="delivery-dialog"></dialog>
+<dialog id="connections-dialog" aria-labelledby="connections-title"></dialog>
 <div id="toast" role="status" hidden></div>
 <dialog id="rules-dialog"><article></article></dialog>
 <dialog id="learn-dialog"><article></article></dialog>

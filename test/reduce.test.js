@@ -1,9 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { reduce, attentionQueue } from '../src/reduce.js';
+import { reduce, attentionQueue, promptHash } from '../src/reduce.js';
 import { fromHook } from '../src/adapters/hooks.js';
 
 let clock = 1000;
+test('late and early hook confirmations match the full message, preserving only ten receipts', () => {
+  let s;
+  const event = (type,data) => { s = reduce(s, { agent:'codex', session_id:'long', type, data, ts:++clock }); };
+  const prefix = '长'.repeat(600);
+  for (let i=0;i<12;i++) {
+    const text = prefix + i;
+    event('human.dispatch', {id:String(i), text:prefix, hash:promptHash(text)});
+    if (i===11) event('prompt.submitted', {prompt:text});
+    event('reply.sent', {via:'queue',text});
+  }
+  assert.equal(s.dispatch.state,'received');
+  assert.equal(s.dispatchHistory.length,9);
+  event('prompt.submitted', {prompt:prefix});
+  assert.ok(s.dispatchHistory.every(r=>r.state==='submitted'));
+  event('prompt.submitted', {prompt:prefix+'6'});
+  assert.deepEqual(s.dispatchHistory.filter(r=>r.state==='received').map(r=>r.id),['6']);
+  assert.equal(s.dispatch.id,'11');
+});
 const run = (agent, id, steps, start) =>
   steps.reduce((s, [hook_event_name, extra]) => {
     clock += 1000;
