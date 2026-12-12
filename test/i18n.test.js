@@ -25,3 +25,39 @@ test('every string the board passes through t() has a Chinese translation', () =
   const missing = [...used].filter(([k]) => !zh.has(k)).map(([k, f]) => `${f}: ${k}`);
   assert.deepEqual(missing, []);
 });
+
+// Errors from the delivery API reach the page as t(err.message), so each fixed
+// message the server can send there needs a Chinese entry too.
+function serverMessages(code) {
+  const found = new Set();
+  const literal = /^'((?:[^'\\]|\\.)*)'$/;
+  for (const m of code.matchAll(/\b(?:new Error|Error)\(\s*'((?:[^'\\]|\\.)*)'\s*\)/g)) found.add(m[1]);
+  for (const m of code.matchAll(/\brequireThat\(/g)) {
+    const args = [];
+    let depth = 0, quote = null, start = m.index + m[0].length, i = start;
+    for (; i < code.length; i++) {
+      const c = code[i];
+      if (quote) { if (c === '\\') i++; else if (c === quote) quote = null; continue; }
+      if (c === "'" || c === '"' || c === '`') quote = c;
+      else if ('([{'.includes(c)) depth++;
+      else if (')]}'.includes(c)) { if (!depth--) break; }
+      else if (c === ',' && !depth) { args.push(code.slice(start, i).trim()); start = i + 1; }
+    }
+    args.push(code.slice(start, i).trim());
+    const message = args[1]?.match(literal);
+    if (message) found.add(message[1].replace(/\\'/g, "'"));
+  }
+  return found;
+}
+
+test('every fixed error the delivery API can return has a Chinese translation', () => {
+  const src = read('i18n.js');
+  const start = src.indexOf('const ZH = {');
+  const zh = new Set(Object.keys(new Function(`return ${src.slice(src.indexOf('{', start), src.indexOf('\n};', start) + 3)}`)()));
+  const messages = new Set();
+  for (const file of ['delivery.js', 'workspaces.js', 'workflow.js', 'connections.js']) {
+    for (const m of serverMessages(readFileSync(new URL('../src/' + file, import.meta.url), 'utf8'))) messages.add(m);
+  }
+  assert.ok(messages.size > 40, 'found the messages');
+  assert.deepEqual([...messages].filter(m => !zh.has(m)).sort(), []);
+});

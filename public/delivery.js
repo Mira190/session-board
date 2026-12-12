@@ -570,7 +570,7 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
     root.replaceChildren(
       row(el('h2', {}, t('Delivery center')), small([t('Execution slots')+' '+(data.slots?.used ?? 0)+'/'+(data.slots?.total ?? 8),t('Scheduled')+' '+data.runs.filter(r=>r.schedule).length,t('Blocked') + ' ' + waiting, t('In queue') + ' ' + urgent.size].join('   /   ')),
         btn(t('Refresh'), () => refresh()), btn('+ ' + t('New task'), () => edit(), true)),
-      error && el('p', { role: 'alert' }, error),
+      error && el('p', { role: 'alert' }, t(error)),
       el('div', { className:'dc-row dc-lanes' },
         ...lanes.map(([id,label], i) => el('button', { ariaPressed:String(id === lane),
           onclick:() => { lane = id; limit = 50; paint(); root.scrollTop = 0; } }, label, ' ', el('b', {}, counts[i]))),
