@@ -253,7 +253,7 @@ export function startAgent(agent, prompt, cwd, finished, { model, review, thread
           if (Object.keys(limits).length) onUsage?.(limits);
         } else if (ev.type==='result') {
           success=ev.subtype==='success' && !ev.is_error;
-          reply=String(ev.result || '').slice(-6000);
+          reply=String(ev.result || '').slice(0,6000);
           if (!success) failure=reply || 'Claude command failed';
         }
         return;
@@ -267,7 +267,10 @@ export function startAgent(agent, prompt, cwd, finished, { model, review, thread
       }
       if (ev.type === 'thread.started' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(ev.thread_id)) started?.(ev.thread_id);
       if (ev.type === 'turn.completed' || ev.type === 'turn.failed') success = ev.type === 'turn.completed';
-      if (ev.type === 'item.completed' && ev.item?.type === 'agent_message') reply = String(ev.item.text || '').slice(-6000);
+      if (ev.type === 'item.completed' && ev.item?.type === 'agent_message') {
+        const message=String(ev.item.text || '');
+        reply=auto ? message.slice(0,6000) : message.slice(-6000);
+      }
       if (ev.type === 'error' || ev.type === 'turn.failed') failure = ev.message || ev.error?.message || 'Codex error';
     });
   } else child.stdout.setEncoding('utf8').on('data', data => { reply = (reply + data).slice(-6000); });
@@ -275,7 +278,7 @@ export function startAgent(agent, prompt, cwd, finished, { model, review, thread
   child.stdin.on('error', () => {});
   child.stdin.end(agent === 'agy' ? JSON.stringify({ event:'user', message:{ content:prompt } }) + '\n' : prompt);
   child.on('error', err => append(err.message));
-  child.once('close', (code,signal) => finished(code === 0 && success && (agent !== 'claude' || !!reply.trim()),
+  child.once('close', (code,signal) => finished(code === 0 && success && (!(auto || agent==='claude') || !!reply.trim()),
     code === 0 && success && reply ? reply : failure || (signal && agent + ' stopped: ' + signal) ||
       output.split(/\r?\n/).filter(line=>!/^\S+\s+WARN\s/.test(line)).join('\n').trim() || reply || agent + ' returned no result'));
   return () => {

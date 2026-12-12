@@ -14,7 +14,7 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
   const api = '/api/delivery';
   let data = { tasks: [], runs: [] }, selected, generation = 0, signature, error = '', limit = 50;
   let lane = 'all';
-  const running = task => runs(task).some(r => ['starting','running','pausing','stopping'].includes(r.status));
+  const running = task => runs(task).some(r => ['starting','running','pausing','stopping','scheduled'].includes(r.status));
   const taskById = id => data.tasks.find(x => x.id === id);
   const byTask = new Map();
   const runs = task => byTask.get(task.id) || [];
@@ -208,6 +208,7 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
 
   const providerName = { codex:'Codex', claude:'Claude Code', agy:'Antigravity', auto:t('Automatic') };
   const statuses = {
+    scheduled:t('Scheduled'), dependencies:t('Waiting for dependencies'), quota:t('Waiting for quota'), retry:t('Retrying GitHub'),
     waiting:t('Waiting for quota'),retrying:t('Retrying GitHub'),blocked:t('Blocked'),
     starting:t('Preparing'), running:t('Running'), pausing:t('Pausing'), stopping:t('Stopping'), failed:t('Run failed'),
     unknown:t('Check run status'), exited:t('Finished'), paused:t('Paused'), cancelled:t('Stopped'),
@@ -243,6 +244,9 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
     const calls = select(['10','6','12','16','20']);
     const repairs = select(['2','0','1','3','4']);
     const waitForQuota = check(true);
+    const waitMinutes = select(['10','60','480','1440']);
+    waitForQuota.onchange = () => { waitMinutes.disabled = !waitForQuota.checked; };
+    const afterDependencies = task.waiting.length>0;
     const budget = input('','0');
     const costs = choices.map(x=>({ id:x.id, price:input('','0') }));
     const cents = field => {
@@ -252,7 +256,7 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
     const goal = area(brief(task),5);
     const version = small(info.tips[base.value]);
     base.onchange = () => { version.textContent = info.tips[base.value]; };
-    const send = btn(t('Start workflow'), async () => {
+    const send = btn(afterDependencies ? t('Start after dependencies') : t('Start workflow'), async () => {
       const allowed = choices.filter(x=>x.field.checked).map(x=>x.id);
       if (allowed.length < 2) throw Error(t('Choose at least two signed-in agents.'));
       if (preferred.value && !allowed.includes(preferred.value)) throw Error(t('Select the preferred agent first.'));
@@ -260,7 +264,7 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
       const limit = budget.value.trim() ? cents(budget) : 0;
       const prices = limit ? Object.fromEntries(costs.filter(x=>allowed.includes(x.id)).map(x=>[x.id,cents(x.price)])) : {};
       await submit(task,'automate',{base:base.value,sha:info.tips[base.value],allowed,preferred:preferred.value,
-        budget:limit, prices, waitForQuota:waitForQuota.checked, model:allowed.includes('codex') ? codexModel.value.trim() : '',
+        budget:limit, prices, afterDependencies, waitMinutes:Number(waitMinutes.value), waitForQuota:waitForQuota.checked, model:allowed.includes('codex') ? codexModel.value.trim() : '',
         unknown:choices.filter(x=>x.field.checked && x.remaining==null).map(x=>x.id),
         prompt:goal.value,runner:runner.value,localTrusted:local.checked,trusted:true,
         reserve:Number(reserve.value),maxCalls:Number(calls.value),maxRepairs:Number(repairs.value)});
@@ -277,7 +281,10 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
       !document.querySelector('#connections').hidden && btn(t('Connections'),()=>document.querySelector('#connections').click()),
       label(t('Codex model (blank uses CLI default)'),codexModel),
       row(label(t('Preference'),preferred),label(t('Reserve (%)'),reserve),label(t('Agent call cap'),calls),label(t('Repair cap'),repairs)),
-      label(t('Wait up to 10 minutes for quota and recheck before resuming'),waitForQuota),
+      row(label(t('Wait for quota'),waitForQuota),label(t('Maximum wait (minutes)'),waitMinutes)),
+      small(t('If a selected agent is below reserve, a known reset within the wait limit allows queuing. Planning needs two available agents.')),
+      small(t('Scheduled work resumes after a restart. Waiting releases the execution slot.')),
+      afterDependencies && small(t('Start within 24 hours after all dependencies resolve. Uses the selected commit without merging upstream changes.')),
       small(t('Measured quota, load and your preference determine routing. Call caps do not cap charges.')),
       el('details',{},el('summary',{},t('Estimated cost control (optional)')),
         small(t('Set an estimated USD budget and per-call costs. Zero disables this budget. These estimates are not provider billing limits.')),
@@ -319,15 +326,17 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
       r.verified && el('div',{className:'dc-proof'},el('b',{},t('Tests and independent review passed')),
         small([r.runner + ' · node --test',providerName[r.verified.author] + ' → ' + providerName[r.verified.reviewer],
           t('Reviewed tree') + ' ' + r.verified.tree.slice(0,12)].join(' · '))),
-      r.wait && ['paused','running'].includes(r.status) && small([t('Waiting for quota'),providerName[r.wait.agent],date(r.wait.reset),r.status==='paused' && t('Resume to check again')].filter(Boolean).join(' · ')),
+      r.schedule && small([state(r.schedule.kind),r.schedule.kind==='dependencies' ?
+        t('Automatic start deadline')+' '+date(r.schedule.until) : t('Next check')+' '+date(r.schedule.at)].join(' · ')),
+      r.wait && ['paused','running','scheduled'].includes(r.status) && small([t('Waiting for quota'),providerName[r.wait.agent],date(r.wait.reset),r.status==='paused' && t('Resume to check again')].filter(Boolean).join(' · ')),
       r.ci && box(row(r.ci.number ? el('a',{href:'https://github.com/'+r.ci.repo+'/pull/'+r.ci.number,target:'_blank',rel:'noreferrer',textContent:'PR #'+r.ci.number}) : 'GitHub',
         small(r.ci.head.slice(0,12)+' · '+state(r.ci.status||'pending'))),
         r.phase==='ready' && r.ci.status==='failing' && small(t('Repair reviewed locally. Publish to retest this PR.')),
         r.ci.output && el('details',{},el('summary',{},t('GitHub checks')),pre(r.ci.output))),
-      r.output && pre(r.status==='failed'?t(r.output):r.output),
+      r.output && pre(['failed','paused'].includes(r.status)?t(r.output):r.output),
       el('details',{},el('summary',{},t('Worktree')),pre([r.name,r.folder,r.sha].filter(Boolean).join('\n'))),
-      row(r.status==='running' && btn(t('Pause'),()=>control('pause')),
-        r.status==='running' && btn(t('Stop run'),()=>confirm(t('Interrupt this managed run? Worktree files will be retained.')) && control('stop')),
+      row(['running','scheduled'].includes(r.status) && btn(t('Pause'),()=>control('pause')),
+        ['running','scheduled'].includes(r.status) && btn(t('Stop run'),()=>confirm(t('Interrupt this managed run? Worktree files will be retained.')) && control('stop')),
         canResume && btn(t('Resume'),resume,true),
         !r.auto && r.folder && ['exited','failed','paused','cancelled'].includes(r.status) && btn(t('Transfer work'),takeover),
         r.folder && ['exited','failed','paused','cancelled'].includes(r.status) && btn(t('Review worktree'),()=>publish(task,r)),
@@ -483,7 +492,7 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
         el('strong', {}, next.delivery_issue && !next.waiting?.decidable ? t('Check delivery') : describe(next).what),
         small(name(next)), next.delivery_issue && small(dispatchStatus(next.dispatch || next.outgoing)),
         btn(t('Open session') + ' →', () => open(next))),
-      row(btn(t('Autonomous delivery'), () => workspace(task, 'auto'), true, !task.cwd || blocked || task.done),
+      row(btn(blocked ? t('Start after dependencies') : t('Autonomous delivery'), () => workspace(task, 'auto'), true, !task.cwd || running(task) || task.done),
         btn(t('Start agent'), () => workspace(task, true), false, !task.cwd || blocked || task.done),
         btn(t('Handoff'), () => handoff(task)), btn(t('Combine branches'), () => workspace(task, false), false, !task.cwd)),
       !task.cwd && small(t('Add a local Git folder in Edit task to launch or preview.')),
@@ -534,12 +543,15 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
     const next = task && !task.done && member(task).filter(s => priority(s) < 4).sort(rank)[0];
     const progress = x => {
       if (x.done) return t('Resolved');
+      const scheduled = runs(x).find(r=>r.schedule);
+      if (scheduled) return state(scheduled.schedule.kind);
       if (x.waiting.length) return t('Blocked') + ' · ' + x.waiting.length;
       const linked = member(x);
       if (linked.some(issue)) return t('Check delivery');
       if (linked.some(needs)) return t('Needs you');
       if (running(x) || linked.some(s => s.state === 'working')) return t('In progress');
       const last = runs(x).at(-1);
+      if (last?.status === 'paused') return t('Paused');
       if (last?.status === 'failed') return t('Run failed');
       if (last?.status === 'unknown') return t('Check run status');
       if (last?.status === 'exited' || linked.some(review)) return t('To review');
@@ -554,7 +566,7 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
     const expanded = new Set([...root.querySelectorAll('details[open] summary')].map(s => s.textContent));
     const waiting = tasks.filter(x => !x.done && x.waiting.length).length;
     root.replaceChildren(
-      row(el('h2', {}, t('Delivery center')), small([t('Blocked') + ' ' + waiting, t('In queue') + ' ' + urgent.size].join('   /   ')),
+      row(el('h2', {}, t('Delivery center')), small([t('Execution slots')+' '+(data.slots?.used ?? 0)+'/'+(data.slots?.total ?? 8),t('Scheduled')+' '+data.runs.filter(r=>r.schedule).length,t('Blocked') + ' ' + waiting, t('In queue') + ' ' + urgent.size].join('   /   ')),
         btn(t('Refresh'), () => refresh()), btn('+ ' + t('New task'), () => edit(), true)),
       error && el('p', { role: 'alert' }, error),
       el('div', { className:'dc-row dc-lanes' },

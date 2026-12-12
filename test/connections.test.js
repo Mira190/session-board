@@ -56,6 +56,24 @@ test('login de-duplicates, never leaks output, quota filters identifying lines',
   await assert.rejects(request('arbitrary'));
 });
 
+test('autonomous Codex keeps the first verdict and cannot pass on stderr alone',async()=>{
+  for(const message of ['', 'FAIL\n'+'x'.repeat(6000)+'PASS']){
+    const launch=()=>{
+      const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough()});
+      setImmediate(()=>{
+        child.stderr.end('PASS');
+        child.stdout.write(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:message}})+'\n');
+        child.stdout.end('{"type":"turn.completed"}\n');
+        child.emit('close',0);
+      });
+      return child;
+    };
+    const [ok,out]=await new Promise(resolve=>startAgent('codex','review','.',(ok,out)=>resolve([ok,out]),{auto:true,review:true},null,launch));
+    assert.equal(ok,!!message);
+    if(ok) assert.match(out,/^FAIL/);
+  }
+});
+
 test('Claude autonomous mode accepts only native limit events, never text claiming a verdict or quota',async()=>{
   const samples=[];
   const launch=(_bin,args)=>{

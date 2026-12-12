@@ -24,16 +24,19 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
   const tasks = () => list('deliveries');
   const read = id => JSON.parse(db.prepare('SELECT data FROM deliveries WHERE id=?').get(id)?.data || 'null');
   const active = new Map();
-  const cooldown = new Map();
+  const maxActive = 8;
+  db.exec(`CREATE TABLE IF NOT EXISTS provider_cooldown (agent TEXT PRIMARY KEY, until INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS scheduled_runs ON runs(json_extract(data,'$.schedule.at')) WHERE json_extract(data,'$.status')='scheduled'`);
   const publishing = new Set();
   const runs = () => list('runs').map(r => active.has(r.id) || !['starting','running','pausing','stopping'].includes(r.status) ? r : { ...r, status: 'unknown' });
   async function pool(ids) {
     const rows = await availability(ids);
+    const cooldown = new Map(db.prepare('SELECT * FROM provider_cooldown').all().map(r=>[r.agent,r.until]));
     return rows.map(row => ({ ...row, ...(cooldown.get(row.id) > now() && { remaining:0, cooling:true, reset:Math.max(cooldown.get(row.id),row.remaining===0 && row.reset || 0) }),
       load:[...active.values()].filter(c=>c.busy && c.run.agent === row.id).length }));
   }
   function acquire(run) {
-    requireThat(!publishing.has(run.id) && !active.has(run.id) && active.size < 8, 'Run busy', 409);
+    requireThat(!publishing.has(run.id) && !active.has(run.id) && active.size < maxActive, 'Run busy', 409);
     active.set(run.id, { run, abort:new AbortController() });
     run.attempt = (run.attempt || 0) + 1;
   }
@@ -114,7 +117,38 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
       impact.set(id, (impact.get(id) || 0) + 1);
     }
     for (const t of all) t.unlocks = impact.get(t.id) || 0;
-    return { tasks: all, runs: jobs };
+    return { tasks: all, runs: jobs, slots:{used:active.size,total:maxActive} };
+  }
+
+  // A stale timer or browser must never overwrite a newer pause or claim.
+  function claim(run,status) {
+    const version = run.version;
+    run.version++;
+    run.status = status;
+    delete run.schedule;
+    return db.prepare(`UPDATE runs SET data=? WHERE id=? AND json_extract(data,'$.status')='scheduled'
+      AND json_extract(data,'$.version')=?`).run(JSON.stringify(run),run.id,version).changes;
+  }
+  function tick() {
+    if (active.size >= maxActive || db.isOpen === false) return;
+    const due = db.prepare(`SELECT data FROM runs WHERE json_extract(data,'$.status')='scheduled'
+      AND json_extract(data,'$.schedule.at')<=? ORDER BY json_extract(data,'$.schedule.at')`).all(now());
+    for (const row of due) {
+      if (active.size >= maxActive) break;
+      const run = JSON.parse(row.data);
+      const task = read(run.task);
+      const expired = now() > run.schedule.until;
+      const changed = !task || task.done || run.spec !== spec(task);
+      if (expired || changed) {
+        run.output = expired ? 'Automatic resume window expired' : 'Task changed while waiting';
+        if (claim(run,'paused')) notify();
+        continue;
+      }
+      if (run.schedule.kind==='dependencies' && task.deps.some(id=>!read(id)?.done)) continue;
+      if (!claim(run,'running')) continue;
+      acquire(run);
+      execute(run,run.prompt);
+    }
   }
 
   function execute(run, prompt) {
@@ -128,7 +162,8 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
       if (active.get(run.id) !== ctl) return;
       active.delete(run.id);
       if (db.isOpen === false) return;
-      run.status = ctl.intent || (ok ? run.wait?.manual ? 'paused' : 'exited' : 'failed');
+      if (ctl.intent || !ok) delete run.schedule;
+      run.status = ctl.intent || (!ok ? 'failed' : run.schedule ? 'scheduled' : run.wait?.manual ? 'paused' : 'exited');
       run.output = String(output || '').slice(-6000);
       saveRun(run);
       if (run.thread) onRun(run, prompt);
@@ -147,7 +182,7 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
         ctl.stop = null;
         if (ctl.timedOut) { ok = false; output = 'Agent timed out'; ctl.timedOut = false; }
         if (!ok && /quota exhausted|rate.limit(?:ed| exceeded| reached)|usage limit reached|insufficient_quota|too many requests|you.ve hit your .*limit|\bHTTP 429\b/i.test(output)) {
-          cooldown.set(run.agent,now()+300000);
+          if (db.isOpen !== false) db.prepare('INSERT OR REPLACE INTO provider_cooldown VALUES (?,?)').run(run.agent,now()+300000);
         }
         done(ok, output);
       };
@@ -168,6 +203,10 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
       return;
     }
     drive(run, { guard, save:saveRun, now, pool, signal:ctl.abort.signal, remoteCheck:providers.remoteCheck,
+      defer(kind,ms) {
+        const at = now()+ms;
+        run.schedule = {kind,at,until:kind==='quota' ? run.wait.until : at+600000};
+      },
       test:providers.test, invoke:input => new Promise(resolve => launch(input, (ok,output) => resolve({ok,output}))),
     }).then(() => finish(true, run.verified?.report), err => finish(false, err.message));
   }
@@ -178,7 +217,7 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
     requireThat(run && ['exited','failed','paused','cancelled'].includes(run.status) && run.folder === s.cwd, 'Original run unavailable', 409);
     const info = await inspect(run.folder);
     requireThat(info.cwd === run.folder && info.current === run.name, 'Worktree or branch changed', 409);
-    requireThat(!publishing.has(run.id) && !active.has(run.id) && active.size < 8 && store.get(s.key).state !== 'working', 'Run busy', 409);
+    requireThat(!publishing.has(run.id) && !active.has(run.id) && active.size < maxActive && store.get(s.key).state !== 'working', 'Run busy', 409);
     run.prompt = prompt;
     acquire(run);
     execute(run, prompt);
@@ -196,6 +235,13 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
     if (body.action === 'control') {
       const ctl = active.get(body.run);
       if (['pause','stop'].includes(body.op)) {
+        if (!ctl) {
+          const run = runs().find(r=>r.id===body.run && r.task===task.id);
+          requireThat(run && run.version===body.version && run.attempt===body.attempt && body.confirm===true &&
+            claim(run,body.op==='pause'?'paused':'cancelled'), 'Run no longer scheduled',409);
+          notify();
+          return {ok:true};
+        }
         requireThat(ctl && ctl.run.task === task.id && ctl.run.attempt === body.attempt && !ctl.intent && ctl.run.status === 'running', 'Run no longer active', 409);
         ctl.intent = body.op === 'pause' ? 'paused' : 'cancelled';
         ctl.run.status = body.op === 'pause' ? 'pausing' : 'stopping';
@@ -205,7 +251,7 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
         return { ok:true };
       }
       const run = runs().find(r => r.id === body.run && r.task === task.id);
-      requireThat(run?.folder && !ctl && run.version === body.version && body.confirm === true, 'Review current run first',409);
+      requireThat(run?.folder && !ctl && run.status!=='scheduled' && run.version === body.version && body.confirm === true, 'Review current run first',409);
       requireThat(!task.done && (!run.spec || run.spec === spec(task)) && task.deps.every(id=>read(id).done), 'Task or prerequisites changed',409);
       requireThat(['resume','ci','takeover','validate'].includes(body.op), 'Invalid control');
       const state = await candidate(run);
@@ -241,6 +287,7 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
         else {
           requireThat(run.phase==='ci' || run.calls < run.maxCalls && run.repairs <= run.maxRepairs, 'Agent call limit reached');
           run.excluded = [];
+          if (run.wait) delete run.wait.until;
           if (run.phase === 'ci') { run.ci.polls = 0; run.ci.retries = 0; }
         }
       }
@@ -299,7 +346,7 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
       return save(task);
     }
     if (body.action === 'complete') {
-      if (!task.done) requireThat(!runs().some(r => r.task === task.id && active.has(r.id)), 'Task still running', 409);
+      if (!task.done) requireThat(!runs().some(r => r.task === task.id && (active.has(r.id) || r.status==='scheduled')), 'Task still running', 409);
       if (!task.done) requireThat(task.deps.every(id => read(id).done), 'Resolve dependencies first', 409);
       task.done = !task.done;
       return save(task);
@@ -339,7 +386,8 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
       requireThat(!model || /^[a-zA-Z0-9][\w.:/-]*$/.test(model), 'Invalid model');
       requireThat(prompt && body.trusted === true && !task.done, 'Confirm prompt and trusted repository');
       requireThat(body.agent !== 'agy' || !body.review, 'Antigravity does not guarantee read-only review');
-      const ready = () => requireThat(task.deps.every(id => read(id).done), 'Resolve dependencies first', 409);
+      const queue = auto && body.afterDependencies===true && task.deps.some(id=>!read(id).done);
+      const ready = () => requireThat(queue || task.deps.every(id => read(id).done), 'Resolve dependencies first', 409);
       ready();
       let config = {};
       if (auto) {
@@ -361,23 +409,46 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
           requireThat(Number.isSafeInteger(price) && price >= 0 && price <= budget,'Enter a cost for each selected agent');
           prices[id] = price;
         }
-        const rows = await pool(allowed);
+        const waitMinutes = body.waitMinutes ?? 10;
+        requireThat([10,60,480,1440].includes(waitMinutes),'Invalid quota wait');
+        const rows = (await pool(allowed)).filter(row=>allowed.includes(row.id));
         const unknown = unique(body.unknown ?? []).filter(id=>allowed.includes(id));
-        requireThat(rows.filter(r=>r.signedIn && (r.remaining == null ? unknown.includes(r.id) : r.remaining > reserve)).length >= 2, 'Need two available agents above reserve',409);
-        config = { auto:true, waitForQuota:body.waitForQuota===true, codexModel:model, allowed, unknown, preferred, reserve, maxCalls, maxRepairs, runner, budget, prices, estimate:0, calls:0, repairs:0, step:0,
+        const at = now();
+        // A known reset permits queueing only. drive rechecks live capacity before spending.
+        const candidates = rank(rows,{phase:'build',reserve,unknown},at).filter(row =>
+          !row.reason || row.reason==='reviewer' || (body.waitForQuota===true &&
+            ['reserve','cooldown'].includes(row.reason) && row.reset>at && row.reset+1000<=at+waitMinutes*60000));
+        requireThat(candidates.length>=2, 'Need two available agents above reserve',409);
+        if (budget) requireThat(rank(candidates.map(({id,signedIn})=>({id,signedIn})),
+          {phase:'plan',reserve,prices,budget},at).some(row=>!row.reason),
+          'Budget must cover planning, implementation and independent review',409);
+        config = { auto:true, waitMinutes, waitForQuota:body.waitForQuota===true, codexModel:model, allowed, unknown, preferred, reserve, maxCalls, maxRepairs, runner, budget, prices, estimate:0, calls:0, repairs:0, step:0,
           phase:'plan', events:[], excluded:[], spec:spec(task), agent:'auto', model:'', review:false };
       } else await providers.checkProvider(body.agent);
       current(body);
       ready();
-      requireThat(active.size < 8, 'Eight launches already active', 409);
+      requireThat(active.size < maxActive, 'Eight launches already active', 409);
+      if (auto) requireThat(!runs().some(r=>r.task===task.id && r.auto && (active.has(r.id) || r.status==='scheduled')), 'Workflow already active',409);
       const run = { id: randomUUID(), task: task.id, agent: body.agent, model, review: body.review === true, at: now(), status: 'starting', prompt, ...config };
       acquire(run);
       saveRun(run);
       save(task);
       try {
         Object.assign(run, await newWorkspace(task.cwd, body.base, body.sha));
+        if (queue) {
+          const {tree,head,changes} = await candidate(run);
+          requireThat(head===run.sha && !changes,'Workspace changed',409);
+          run.initial = {tree,head};
+        }
         requireThat(read(task.id).rev === task.rev, 'Task changed during launch', 409);
         ready();
+        if (queue) {
+          active.delete(run.id);
+          run.status = 'scheduled';
+          run.schedule = {kind:'dependencies',at:now(),until:now()+86400000};
+          saveRun(run);
+          return run;
+        }
         execute(run, prompt);
         return run;
       } catch (err) {
@@ -390,5 +461,5 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
     }
     throw new Error('Unknown action');
   }
-  return { snapshot, action, dispatch, resume };
+  return { snapshot, action, dispatch, resume, tick };
 }

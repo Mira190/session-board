@@ -793,6 +793,7 @@ export function createHub({
   // --- talking back -------------------------------------------------------
   const sending = new Set();
   // A double click or a client retry must not type the message twice.
+  let deliveryTimer;
   const delivery = deliveryCenter(store, () => {
     for (const res of clients) res.write('event: delivery\ndata: {}\n\n');
   }, isLocal, now, deliveryProviders, (run, prompt) => {
@@ -1963,11 +1964,17 @@ export function createHub({
     importIfEmpty,
     healthReport,
     decide,
-    listen: (port, host) => new Promise((ok) => server.listen(port, host, () => ok(server.address()))),
+    listen: (port, host) => new Promise((ok) => server.listen(port, host, () => {
+      deliveryTimer = setInterval(() => {
+        try { delivery.tick(); } catch (err) { console.error('Delivery scheduler',err.message); }
+      },1000);
+      ok(server.address());
+    })),
     listenDropBox,
     close: () =>
       new Promise((ok) => {
         clearInterval(tick);
+        clearInterval(deliveryTimer);
         clearInterval(reconciler);
         clearInterval(cloudScanner);
         clearInterval(codexScanner);

@@ -22,36 +22,130 @@ test('routing accounts for headroom, concurrency, consent, reserve and reviewer 
   assert.equal(best([{...rows[0],load:2},rows[1]]),'claude');
   assert.equal(best(rows,{phase:'review',writer:'codex'}),'claude');
   assert.equal(best(rows,{phase:'plan',reserve:80}),undefined);
+  assert.equal(best(rows.slice(0,1),{auto:true}),undefined);
+  assert.equal(best(rows.slice(0,1)),'codex');
   assert.equal(best([rows[0],rows[2]],{phase:'build'}),'agy');
   assert.equal(best([{...rows[0],signedIn:false},rows[1],rows[2]],{phase:'review',writer:'claude'}),undefined);
   const auth=connections('host',{run: async ()=>({stdout:'5h 40% remaining\nWeekly remaining: 8%'})});
   assert.equal((await auth.availability(['agy']))[0].remaining,8);
 });
 
-function fixture(t, providers) {
+function fixture(t, providers, clock=Date.now, db=':memory:') {
   const cwd=mkdtempSync(join(tmpdir(),'sb-auto-'));
   const git=(...args)=>execFileSync('git',args,{cwd,encoding:'utf8'}).trim();
   git('init','-b','main');
   writeFileSync(join(cwd,'a.test.cjs'),"require('node:test')('answer',()=>require('node:assert').equal(require('./answer.cjs'),42))");
   git('add','.');
   git('-c','user.name=Tester','-c','user.email=board@example.org','commit','-m','initial');
-  const store=new Store();
+  let store,center;
   t.after(()=>store.close());
-  const center=deliveryCenter(store,()=>{},()=>true,Date.now,{
-    availability:async ids=>rows.filter(r=>ids.includes(r.id)),
-    dockerRuntime:async()=>{throw new Error('offline');},
-    checkProvider:async()=>{},...providers,
-  });
+  function reopen(){
+    store?.close();
+    store=new Store(db);
+    center=deliveryCenter(store,()=>{},()=>true,clock,{
+      availability:async ids=>rows.filter(r=>ids.includes(r.id)),
+      dockerRuntime:async()=>{throw new Error('offline');},
+      checkProvider:async()=>{},...providers,
+    });
+    return center;
+  }
+  reopen();
   const task=()=>center.action({action:'edit',title:'answer',criteria:'42',cwd,keys:[],deps:[]});
-  const start=async (extra={})=>center.action({...await task(),action:'automate',sha:git('rev-parse','HEAD'),base:'main',prompt:'answer',trusted:true,
+  const start=async (extra={})=>center.action({...extra.id ? extra : await task(),action:'automate',sha:git('rev-parse','HEAD'),base:'main',prompt:'answer',trusted:true,
     allowed:['codex','claude'],runner:'local',localTrusted:true,maxCalls:10,maxRepairs:2,reserve:5,...extra});
   const control=(op,extra={})=>{
     const {tasks,runs}=center.snapshot();
     const r=runs[0];
     return center.action({...tasks.find(x=>x.id===r.task),action:'control',op,run:r.id,version:r.version,attempt:r.attempt,confirm:true,...extra});
   };
-  return {start,center,control,cwd};
+  return {start,center,control,cwd,reopen,task};
 }
+test('quota waits release slots, survive SQLite reopen and recheck quota once before review', async t=>{
+  let at=Date.now(),low=false,reviews=0;
+  const reset=at+1800000;
+  let polls=0;
+  const f=fixture(t,{
+    remoteCheck:async()=>({number:7,status:++polls===1?'pending':'passing',output:''}),
+    availability:async()=>[rows[0],{...rows[1],remaining:low?0:65,reset}],
+    startAgent(agent,input,folder,done,r){
+      if(r.phase==='plan') return done(true,'STEP: implement');
+      if(r.phase==='review'){ reviews++; return done(true,'PASS'); }
+      low=true;
+      writeFileSync(join(folder,'answer.cjs'),'module.exports = 42');
+      done(true,'done');
+    },
+  },()=>at,join(tmpdir(),'board-'+crypto.randomUUID()+'.sqlite'));
+  const dep=await f.task();
+  const task=await f.center.action({...await f.task(),action:'edit',deps:[dep.id]});
+  await assert.rejects(f.start(task),/Resolve dependencies/);
+  await f.start({...task,afterDependencies:true,waitForQuota:true,waitMinutes:60});
+  f.center.tick();
+  assert.equal(f.center.snapshot().runs[0].calls,0);
+  await f.center.action({...dep,action:'complete'});
+  f.center.tick();
+  const r=await settled(f.center);
+  assert.equal(r.status,'scheduled',r.output);
+  assert.equal(r.schedule.kind,'quota');
+  assert.equal(f.center.snapshot().slots.used,0);
+  const center=f.reopen();
+  center.tick();
+  assert.equal(center.snapshot().runs[0].attempt,r.attempt);
+  at=reset+1000;
+  low=false;
+  center.tick();
+  center.tick();
+  const ready=await settled(center);
+  assert.equal(ready.phase,'ready',ready.output);
+  assert.equal(reviews,1);
+  assert.equal(ready.calls,3);
+  const git=(...args)=>execFileSync('git',args,{cwd:ready.folder,stdio:'pipe'});
+  git('remote','add','origin','https://github.com/example/fixture.git');
+  git('add','.');
+  git('-c','user.name=Test','-c','user.email=test@localhost','commit','-m','fixture');
+  await f.control('ci');
+  const waiting=await settled(center);
+  assert.equal(waiting.schedule?.kind,'ci',waiting.output);
+  await f.control('pause');
+  await assert.rejects(f.control('stop',{version:waiting.version}),/no longer scheduled/);
+  at+=16000;
+  center.tick();
+  assert.equal(center.snapshot().runs[0].status,'paused');
+  await f.control('resume');
+  assert.equal((await settled(center)).phase,'green');
+});
+
+test('dependency queue respects cancellation, expiry, task changes and worktree drift',async t=>{
+  let at=Date.now(), calls=0;
+  const f=fixture(t,{startAgent(){calls++;throw Error('unexpected launch');}},()=>at);
+  const dep=await f.task();
+  const enqueue=async()=>{
+    const task=await f.center.action({...await f.task(),action:'edit',deps:[dep.id]});
+    return f.start({...task,afterDependencies:true});
+  };
+  const cancelled=await enqueue();
+  assert.equal(cancelled.schedule.kind,'dependencies');
+  await f.control('stop');
+  const expired=await enqueue();
+  at+=86400001;
+  f.center.tick();
+  const changed=await enqueue();
+  const task=f.center.snapshot().tasks.find(x=>x.id===changed.task);
+  await f.center.action({...task,action:'edit',title:'new goal'});
+  const drift=await enqueue();
+  writeFileSync(join(drift.folder,'answer.cjs'),'changed');
+  f.center.tick();
+  assert.equal(f.center.snapshot().slots.used,0);
+  await f.center.action({...dep,action:'complete'});
+  f.center.tick();
+  const get=id=>f.center.snapshot().runs.find(r=>r.id===id);
+  for(let i=0;i<300 && get(drift.id).status==='running';i++) await new Promise(resolve=>setTimeout(resolve,30));
+  assert.equal(get(cancelled.id).status,'cancelled');
+  assert.match(get(expired.id).output,/expired/);
+  assert.match(get(changed.id).output,/Task changed/);
+  assert.match(get(drift.id).output,/workspace changed/);
+  assert.equal(calls,0);
+});
+
 async function settled(center) {
   for(let i=0;i<1000;i++){
     const r=center.snapshot().runs[0];
@@ -292,6 +386,71 @@ test('no edits and blocked reviews trigger failover without inventing a repair',
     assert.equal(r.events.at(-1).status,'failed');
   }
 });
+test('initial quota shortage queues only within the deadline and requires fresh capacity before planning',async t=>{
+  let at=100000, calls=0, reset=at+900000;
+  const f=fixture(t,{
+    availability:async()=>[rows[0],{...rows[1],remaining:1,reset}],
+    startAgent(){calls++; throw Error('unexpected spend');},
+  },()=>at);
+  const opts={waitForQuota:true,waitMinutes:60};
+  await assert.rejects(f.start(),/Need two/);
+  await assert.rejects(f.start({...opts,waitMinutes:10}),/Need two/);
+  await assert.rejects(f.start({...opts,budget:99,prices:{codex:60,claude:20}}),/Budget must cover/);
+  assert.equal(f.center.snapshot().runs.length,0);
+  await f.start(opts);
+  const waiting=await settled(f.center);
+  assert.equal(waiting.schedule?.at,reset+1000);
+  assert.equal(waiting.phase,'plan');
+  assert.equal(f.center.snapshot().slots.used,0);
+  at=waiting.schedule.at;
+  reset=at+3600000;
+  f.center.tick();
+  const paused=await settled(f.center);
+  assert.equal(paused.status,'paused');
+  assert.equal(paused.wait.reset,reset);
+  assert.equal(calls,0);
+});
+
+test('rejects a budget that cannot cover three roles before starting a worktree or spending',async t=>{
+  const {start,center}=fixture(t,{startAgent(){assert.fail('must not launch');}});
+  await assert.rejects(start({budget:99,prices:{codex:60,claude:20}}),/Budget must cover/);
+  assert.equal(center.snapshot().runs.length,0);
+});
+
+test('reserves the final pair, limits the plan and preserves all work in the last step',async()=>{
+  const r={...structuredClone(base),budget:100,estimate:0,prices:{codex:60,claude:20}};
+  let tree='original';
+  await drive(r,simulation({
+    check:async()=>({tree,head:'h',changes:'files'}),
+    invoke:async prompt=>{
+      if(r.phase==='plan'){
+        assert.equal(r.agent,'claude');
+        assert.match(prompt,/at most 1 ordered/);
+        return {ok:true,output:'STEP: implementation\nSTEP: regression tests'};
+      }
+      if(r.phase==='build'){
+        assert.match(prompt,/implementation\nregression tests/);
+        tree='changed';
+      }
+      return {ok:true,output:'PASS'};
+    },test:async()=>({status:'passed'}),
+  }));
+  assert.equal(r.phase,'ready');
+  assert.equal(r.calls,3);
+  assert.equal(r.estimate,100);
+  const options={...base,phase:'build',plan:['first','last'],prices:r.prices,budget:100};
+  assert.equal(rank(rows.slice(0,2),options)[0].id,'claude');
+  assert.equal(rank(rows.slice(0,2),{...base,maxCalls:3})[0].stepLimit,1);
+});
+
+test('a long failing report cannot turn into PASS when bounded for storage',async()=>{
+  const r={...structuredClone(base),phase:'review',writer:'claude',tested:'t',maxRepairs:0};
+  const report='FAIL\n'+ 'x'.repeat(6000)+'PASS\n'+'y'.repeat(3995);
+  await assert.rejects(drive(r,simulation({invoke:async()=>({ok:true,output:report})})),/Repair limit/);
+  assert.match(r.events.at(-1).detail,/^FAIL/);
+  assert.ok(!r.verified);
+});
+
 test('review fails closed on drift, unknown evidence, repeated failures and exhausted budgets',async()=>{
   const run=()=>structuredClone(base);
   await assert.rejects(drive({...run(),phase:'test'},simulation({test:async()=>({status:'unknown'})})),/No passing/);
@@ -306,6 +465,21 @@ test('review fails closed on drift, unknown evidence, repeated failures and exha
   await assert.rejects(drive(r,simulation({invoke:async()=>({ok:false,output:'quota'})})),/No eligible/);
   assert.equal(r.calls,2);
 });
+test('quota recovery rechecks CI before spending a repair call on an obsolete failure',async()=>{
+  const r={...structuredClone(base),phase:'repair',writer:'codex',rejected:'t',
+    wait:{head:'h',tree:'t',reset:100},ci:{head:'h',failedTree:'t',status:'failing',number:7}};
+  await assert.rejects(drive(r,simulation({
+    remoteCheck:async(run,cmd,diagnostics)=>{
+      assert.equal(diagnostics,false);
+      assert.equal(run.ci.number,7);
+      return {status:'passing',output:'rerun succeeded'};
+    },invoke:async()=>assert.fail('obsolete repair'),
+  })),/CI changed/);
+  assert.equal(r.calls,0);
+  assert.equal(r.ci.status,'passing');
+  assert.ok(!r.wait);
+});
+
 test('CI binds to an exact head and retries a failed check through tests and another reviewer',async()=>{
   const run=()=>({...structuredClone(base),phase:'ci',verified:{tree:'t'},ci:{head:'h'}});
   await assert.rejects(drive({...run(),ci:{head:'other'}},simulation()),/candidate changed/);

@@ -23,11 +23,12 @@ jobs:
         # The oldest supported Node, the current LTS, and the newest release.
         node: ['22.13.0', 'lts/*', 'latest']
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
+          package-manager-cache: false
           node-version: ${{ matrix.node }}
       # No dependencies: the lockfile only pins that there are none.
       - run: npm ci --ignore-scripts
@@ -35,24 +36,21 @@ jobs:
       - name: Package contents
         run: npm pack --dry-run
 
-  # Native Windows runs the suites that do not drive git working trees, tmux or
-  # POSIX paths: the reducer, rules, tasks, and the platform checks (which also
-  # exercise the real PowerShell process list). The git-based review, cloud and
-  # PR suites have not been made to run on Windows yet, so they are not run
-  # here rather than skipped inside the files.
+  # Exercise native child processes and real worktrees without provider logins.
   windows:
-    name: windows-latest / Node lts (platform-neutral suites)
+    name: windows-latest / Node lts (platform and delivery)
     runs-on: windows-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
+          package-manager-cache: false
           node-version: 'lts/*'
-      - run: node --test test/platform.test.js test/reduce.test.js test/rules.test.js test/tasks.test.js
+      - run: node --test --test-timeout=120000 test/platform.test.js test/reduce.test.js test/rules.test.js test/tasks.test.js test/connections.test.js test/delivery.test.js test/quota.test.js test/workflow.test.js
 
   # On a Node without node:sqlite the command must stop with a clear message,
   # not an import error.
@@ -65,11 +63,12 @@ jobs:
       matrix:
         node: ['18', '20', '22.12.0']
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
+          package-manager-cache: false
           node-version: ${{ matrix.node }}
       - name: session-board up says which Node it needs
         shell: bash
