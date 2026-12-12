@@ -43,10 +43,23 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
       } finally { button.disabled = disabled; }
     },
   });
+  let opener;
+  // A repaint can replace the button that opened the dialog, so focus goes back to its successor.
+  dialog.addEventListener('close', () => {
+    const back = opener;
+    opener = null;
+    if (back?.isConnected && !root.contains(document.activeElement)) back.focus({ preventScroll: true });
+  });
   function modal(heading, ...items) {
-    dialog.replaceChildren(el('article', {}, row(title(heading), btn(t('Close'), () => dialog.close())),
+    const name = title(heading);
+    name.id = 'delivery-dialog-title';
+    dialog.setAttribute('aria-labelledby', name.id);
+    dialog.replaceChildren(el('article', {}, row(name, btn(t('Close'), () => dialog.close())),
       ...items, el('p', { role: 'alert' })));
-    if (!dialog.open) dialog.showModal();
+    if (!dialog.open) {
+      if (root.contains(document.activeElement)) opener = document.activeElement;
+      dialog.showModal();
+    }
   }
   let tracking;
   async function refresh(seed) {
@@ -312,9 +325,13 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
     const stages = ['plan','build','test','review','ready'];
     const phase = ['green','ci'].includes(r.phase) ? 'ready' : r.phase === 'repair' ? 'build' : r.phase;
     return box(row(title(r.auto ? t('Autonomous delivery') : providerName[r.agent]), small(state(r.status))),
-      r.auto && el('div',{className:'dc-stages'},stages.map((stage,i)=>el('span',{
-        dataset:{progress:i < stages.indexOf(phase) ? 'done' : stage === phase ? 'current' : 'later'}},
-        stage === 'ready' ? t('Acceptance') : state(stage)))),
+      r.auto && el('ol',{className:'dc-stages'},stages.map((stage,i)=>{
+        const progress = i < stages.indexOf(phase) ? 'done' : stage === phase ? 'current' : 'later';
+        // Colour alone does not say which stages are done.
+        const item = el('li',{dataset:{progress}},(progress === 'done' ? '✓ ' : '') + (stage === 'ready' ? t('Acceptance') : state(stage)));
+        if (progress === 'current') item.setAttribute('aria-current','step');
+        return item;
+      })),
       small([date(r.at),r.auto && state(r.phase),r.auto && providerName[r.agent],r.model,r.review && !r.auto && t('Read-only review')].filter(Boolean).join(' · ')),
       r.auto && small([t('Agent calls') + ' ' + r.calls + '/' + r.maxCalls,t('Repairs') + ' ' + r.repairs + '/' + r.maxRepairs,
         r.allowed.map(a=>providerName[a]).join(' / ')].join(' · ')),
