@@ -67,6 +67,17 @@ result closed several ways around the board's own promises.
 - Higher contrast for primary buttons in dark mode and the Claude badge in
   light mode; two missing Chinese strings, now checked by a test.
 - Every environment variable is documented.
+- Autonomous delivery: stopping the board now stops the agents it started,
+  instead of leaving them running with no one to record their result.
+- A message the board refused before sending can be sent again with the same
+  command; it no longer stays "uncertain" for good.
+- The delivery page loads the full run history only for the task on screen
+  and refetches at most four times a second.
+- Delivery errors are shown in Chinese, checked by a test; the delivery
+  dialog has a name for screen readers, gives focus back when it closes, and
+  marks finished stages with a tick as well as a colour.
+- A launch that fails before its agent starts leaves no empty worktree or
+  branch behind; overlapping capacity checks share one run of the CLIs.
 
 ## 0.1.0
 
