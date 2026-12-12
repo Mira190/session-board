@@ -153,3 +153,51 @@ test('launch pins base, preflights provider, keeps worktree isolated and records
   await assert.rejects(publish({ operation:'push', revision:committed.revision }),/GitHub origin/);
   assert.equal(git('rev-parse','HEAD'), req.sha);
 });
+
+test('a dispatch refused before sending can be retried with the same id; old receipts are capped', async () => {
+  const store = new Store();
+  const center = deliveryCenter(store, () => {}, () => true, Date.now);
+  let count = 0;
+  const refuse = async () => { throw Object.assign(Error('Target changed'), { status: 409, notSent: true }); };
+  await assert.rejects(center.dispatch('retry', ['t', 'x'], refuse), /Target changed/);
+  assert.equal(await center.dispatch('retry', ['t', 'x'], () => ++count), 1);
+  // A failure that may have reached the agent still blocks a silent retry.
+  await assert.rejects(center.dispatch('maybe', ['t', 'y'], async () => { throw Error('timeout'); }));
+  await assert.rejects(center.dispatch('maybe', ['t', 'y'], () => ++count), /uncertain/);
+  for (let i = 0; i < 5010; i++) await center.dispatch('c' + i, [i], () => i);
+  assert.ok(store.db.prepare('SELECT COUNT(*) AS n FROM dispatches').get().n <= 5001);
+  store.close();
+});
+
+test('the hub message route lets a refused command id be sent again', async t => {
+  const h = createHub({ localHost: 'laptop' });
+  t.after(() => h.close());
+  const { port } = await h.listen(0, '127.0.0.1');
+  const base = 'http://127.0.0.1:' + port;
+  const post = (p, b) => fetch(base + p, { method: 'POST', headers: { origin: base, 'content-type': 'application/json' }, body: JSON.stringify(b) });
+  await post('/ingest/claude?host=laptop', { hook_event_name: 'SessionStart', session_id: 'abc12345-1111-2222-3333-444455556666', cwd: tmpdir(), source: 'startup' });
+  const key = encodeURIComponent('claude:abc12345-1111-2222-3333-444455556666');
+  const stale = { text: 'hi', command_id: 'cmd-1', expected: { turns: 99 } };
+  assert.equal((await post(`/api/sessions/${key}/message`, stale)).status, 409);
+  const again = await (await post(`/api/sessions/${key}/message`, stale)).json();
+  assert.doesNotMatch(again.error, /uncertain/);
+});
+
+test('closing the hub stops running agents and ignores their late exit', async t => {
+  const { cwd } = gitFixture();
+  let stopped = 0, finish;
+  const h = createHub({ localHost: 'laptop', deliveryProviders: {
+    checkProvider: async () => {},
+    startAgent: (agent, prompt, folder, done) => { finish = done; return () => { stopped++; }; },
+    availability: async ids => ids.map(id => ({ id })),
+  } });
+  const { port } = await h.listen(0, '127.0.0.1');
+  const url = 'http://127.0.0.1:' + port + '/api/delivery';
+  const post = body => fetch(url, { method: 'POST', headers: { origin: new URL(url).origin, 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(r => r.json());
+  const task = await post(edit('run', [], cwd));
+  const run = await post({ ...task, action: 'launch', base: 'main', sha: (await inspect(cwd)).tips.main, agent: 'codex', prompt: 'go', trusted: true });
+  assert.equal(run.status, 'running');
+  await h.close();
+  assert.equal(stopped, 1);
+  assert.doesNotThrow(() => finish(true, 'late'));
+});

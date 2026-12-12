@@ -794,6 +794,7 @@ export function createHub({
   const sending = new Set();
   // A double click or a client retry must not type the message twice.
   let deliveryTimer;
+  let closing = false;
   const delivery = deliveryCenter(store, () => {
     for (const res of clients) res.write('event: delivery\ndata: {}\n\n');
   }, isLocal, now, deliveryProviders, (run, prompt) => {
@@ -803,10 +804,10 @@ export function createHub({
     const id = accounts.of({ agent:row.id, host:localHost, runtime:'local' },true);
     const windows = liveWindows(id).filter(w=>now()-sampled.get(id+':'+w.kind)<=15*60000 || w.used>=100 && w.resets_at);
     return capacity(row,windows,now());
-  })), rate_limits => { if (store.db.isOpen!==false) noteStatus('claude',{rate_limits}); });
+  })), rate_limits => { if (!closing && store.db.isOpen!==false) noteStatus('claude',{rate_limits}); });
   async function dispatchMessage(s, text, expected, commandId) {
     const via = replyRoute(s);
-    if (sending.has(s.key)) throw Object.assign(new Error('Another message is being submitted'), { status: 409 });
+    if (sending.has(s.key)) throw Object.assign(new Error('Another message is being submitted'), { status: 409, notSent: true });
     if (expected && (expected.turns !== s.turns || expected.since !== s.since ||
         expected.cwd !== s.cwd || expected.route !== via || promptOpen(s) || s.archived ||
         ('host' in expected && expected.host !== s.host) ||
@@ -814,13 +815,13 @@ export function createHub({
         ('branch' in expected && expected.branch !== s.branch) ||
         ('pr' in expected && (expected.pr !== prAlertKey(s.pr) || expected.kind !== s.waiting?.kind ||
           expected.tip !== s.tip || expected.detail !== s.waiting?.detail)))) {
-      throw Object.assign(new Error('Target changed. Review the session first'), { status: 409 });
+      throw Object.assign(new Error('Target changed. Review the session first'), { status: 409, notSent: true });
     }
     const action = expected?.kind;
     const previous = s.dispatch;
     if (action && previous?.kind === action && previous.pr === expected.pr && previous.tip === expected.tip &&
         previous.since === s.since && previous.state !== 'failed' && expected.retry !== previous.id) {
-      throw Object.assign(new Error('Already submitted. Check the original session before retrying'), { status: 409 });
+      throw Object.assign(new Error('Already submitted. Check the original session before retrying'), { status: 409, notSent: true });
     }
     sending.add(s.key);
     try {
@@ -830,7 +831,7 @@ export function createHub({
     } catch (err) {
       const reason = err.message.replace(/(Bearer\s+|token=)\S+/gi, '$1…').slice(0, 350);
       emit(s, 'human.dispatch_error', { reason, uncertain: !!(err.uncertain || err.killed) });
-      throw Object.assign(new Error(reason), { status: err.status || 502 });
+      throw Object.assign(new Error(reason), { status: err.status || 502, notSent: !!err.notSent });
     } finally { sending.delete(s.key); }
   }
   async function sendMessage(s, text) {
@@ -851,16 +852,16 @@ export function createHub({
       // the two values cannot be told apart reliably on one line.
       const show = (what) => run('tmux', [...t, 'display-message', '-p', '-t', s.tmux.pane, what]);
       const [shown, where] = await Promise.all([show('#{pane_current_command}'), show('#{pane_current_path}')]);
-      if (shown == null) throw Object.assign(new Error('the tmux pane this session ran in is gone'), { status: 409 });
+      if (shown == null) throw Object.assign(new Error('the tmux pane this session ran in is gone'), { status: 409, notSent: true });
       // Keys go to whatever is in the pane now. If the agent has exited, that
       // is a shell and our text would be run as a command; if the pane was
       // recorded wrongly (a hook fired from a shared daemon), it is someone
       // else's terminal. Either way: do not type.
       const command = shown.trim();
       const path = (where || '').trim();
-      if (SHELLS.has(command)) throw Object.assign(new Error(`the agent is no longer running in that tmux pane (it shows ${command}); typing there would run as a shell command`), { status: 409 });
+      if (SHELLS.has(command)) throw Object.assign(new Error(`the agent is no longer running in that tmux pane (it shows ${command}); typing there would run as a shell command`), { status: 409, notSent: true });
       const related = (a, b) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-      if (s.cwd && path && !related(path, s.cwd)) throw Object.assign(new Error('that tmux pane is in a different directory from this session; refusing to type into it'), { status: 409 });
+      if (s.cwd && path && !related(path, s.cwd)) throw Object.assign(new Error('that tmux pane is in a different directory from this session; refusing to type into it'), { status: 409, notSent: true });
       // -l sends the text literally; Enter is a separate key so it is not typed.
       if ((await run('tmux', [...t, 'send-keys', '-t', s.tmux.pane, '-l', '--', text])) == null ||
           (await run('tmux', [...t, 'send-keys', '-t', s.tmux.pane, 'Enter'])) == null) {
@@ -869,7 +870,7 @@ export function createHub({
       return done({ via: 'tmux' });
     }
     if (route === 'hook') {
-      if (s.queued.length >= 10 || text.length > 2000) throw Object.assign(new Error('Hook queue full or message longer than 2000 characters'), { status: 409 });
+      if (s.queued.length >= 10 || text.length > 2000) throw Object.assign(new Error('Hook queue full or message longer than 2000 characters'), { status: 409, notSent: true });
       emit(s, 'reply.queued', { text });
       return done({ via: 'hook' });
     }
@@ -880,7 +881,7 @@ export function createHub({
       return done({ via: 'cloud' });
     }
     if (route === 'queue') {
-      if (!s.cwd || !existsSync(s.cwd)) throw Object.assign(new Error('Original Codex directory unavailable'), { status: 409 });
+      if (!s.cwd || !existsSync(s.cwd)) throw Object.assign(new Error('Original Codex directory unavailable'), { status: 409, notSent: true });
       const out = await new Promise((resolve) => queueCodex('codex', ['queue', '--thread', s.session_id, '--message', text, '--resume'],
         { cwd: s.cwd, env:agentEnv('codex'), timeout: 20_000 }, (err, stdout, stderr) => resolve({ err, text: `${stdout || ''}${stderr || ''}`.trim() })));
       if (out.err) throw Object.assign(new Error(`codex queue failed: ${out.text.split('\n').pop() || out.err.code || 'CLI error'}`), { status: 502, uncertain: !!out.err.killed });
@@ -890,7 +891,7 @@ export function createHub({
       return done({ via: /could not resume/i.test(out.text) ? 'queue-held' : 'queue' });
     }
     if (route === 'headless') {
-      if (!s.cwd || !existsSync(s.cwd)) throw Object.assign(new Error('the session directory no longer exists'), { status: 409 });
+      if (!s.cwd || !existsSync(s.cwd)) throw Object.assign(new Error('the session directory no longer exists'), { status: 409, notSent: true });
       // The agent process is gone, so continue the same session without a
       // terminal. Its hooks report back here like any other turn.
       const [cmd, args] = s.agent === 'claude'
@@ -903,7 +904,7 @@ export function createHub({
       new Error(isLocal(s) && s.tmux?.pane
         ? 'the terminal is showing a prompt; typing now would answer it. Deal with the open request first'
         : 'this session is open in a terminal the board cannot type into (not tmux, not on this machine)'),
-      { status: 409 },
+      { status: 409, notSent: true },
     );
   }
 
@@ -1973,8 +1974,10 @@ export function createHub({
     listenDropBox,
     close: () =>
       new Promise((ok) => {
+        closing = true;
         clearInterval(tick);
         clearInterval(deliveryTimer);
+        delivery.close();
         clearInterval(reconciler);
         clearInterval(cloudScanner);
         clearInterval(codexScanner);

@@ -25,9 +25,13 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
   const read = id => JSON.parse(db.prepare('SELECT data FROM deliveries WHERE id=?').get(id)?.data || 'null');
   const active = new Map();
   const maxActive = 8;
+  const maxDispatches = 5000;
   db.exec(`CREATE TABLE IF NOT EXISTS provider_cooldown (agent TEXT PRIMARY KEY, until INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS scheduled_runs ON runs(json_extract(data,'$.schedule.at')) WHERE json_extract(data,'$.status')='scheduled'`);
   const publishing = new Set();
+  // Older node:sqlite has no isOpen, so the center keeps its own flag.
+  let closed = false;
+  const gone = () => closed || db.isOpen === false;
   const runs = () => list('runs').map(r => active.has(r.id) || !['starting','running','pausing','stopping'].includes(r.status) ? r : { ...r, status: 'unknown' });
   async function pool(ids) {
     const rows = await availability(ids);
@@ -41,7 +45,7 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
     run.attempt = (run.attempt || 0) + 1;
   }
   function saveRun(run) {
-    if (db.isOpen === false) return;
+    if (gone()) return;
     run.version = (run.version || 0) + 1;
     db.prepare('INSERT OR REPLACE INTO runs VALUES (?,?,?)').run(run.id, run.task, JSON.stringify(run));
     notify();
@@ -93,8 +97,16 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
       return JSON.parse(row.result);
     }
     db.prepare('INSERT INTO dispatches VALUES (?,?,NULL)').run(id, digest);
-    const result = await send();
-    db.prepare('UPDATE dispatches SET result=? WHERE id=?').run(JSON.stringify(result), id);
+    // Old receipts only guard against double clicks and client retries.
+    db.prepare('DELETE FROM dispatches WHERE rowid <= (SELECT MAX(rowid) FROM dispatches) - ?').run(maxDispatches);
+    let result;
+    try { result = await send(); }
+    catch (err) {
+      // Refused before anything reached the agent: the same command may be tried again.
+      if (err.notSent && !gone()) db.prepare('DELETE FROM dispatches WHERE id=? AND result IS NULL').run(id);
+      throw err;
+    }
+    if (!gone()) db.prepare('UPDATE dispatches SET result=? WHERE id=?').run(JSON.stringify(result), id);
     return result;
   }
 
@@ -130,7 +142,7 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
       AND json_extract(data,'$.version')=?`).run(JSON.stringify(run),run.id,version).changes;
   }
   function tick() {
-    if (active.size >= maxActive || db.isOpen === false) return;
+    if (active.size >= maxActive || gone()) return;
     const due = db.prepare(`SELECT data FROM runs WHERE json_extract(data,'$.status')='scheduled'
       AND json_extract(data,'$.schedule.at')<=? ORDER BY json_extract(data,'$.schedule.at')`).all(now());
     for (const row of due) {
@@ -154,14 +166,14 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
   function execute(run, prompt) {
     const ctl = active.get(run.id);
     const guard = () => {
-      requireThat(!ctl.abort.signal.aborted && store.db.isOpen !== false, 'Interrupted');
+      requireThat(!ctl.abort.signal.aborted && !gone(), 'Interrupted');
       const task = read(run.task);
       requireThat(!task.done && (!run.spec || run.spec === spec(task)) && task.deps.every(id => read(id).done), 'Task or prerequisites changed', 409);
     };
     function finish(ok, output) {
       if (active.get(run.id) !== ctl) return;
       active.delete(run.id);
-      if (db.isOpen === false) return;
+      if (gone()) return;
       if (ctl.intent || !ok) delete run.schedule;
       run.status = ctl.intent || (!ok ? 'failed' : run.schedule ? 'scheduled' : run.wait?.manual ? 'paused' : 'exited');
       run.output = String(output || '').slice(-6000);
@@ -182,13 +194,13 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
         ctl.stop = null;
         if (ctl.timedOut) { ok = false; output = 'Agent timed out'; ctl.timedOut = false; }
         if (!ok && /quota exhausted|rate.limit(?:ed| exceeded| reached)|usage limit reached|insufficient_quota|too many requests|you.ve hit your .*limit|\bHTTP 429\b/i.test(output)) {
-          if (db.isOpen !== false) db.prepare('INSERT OR REPLACE INTO provider_cooldown VALUES (?,?)').run(run.agent,now()+300000);
+          if (!gone()) db.prepare('INSERT OR REPLACE INTO provider_cooldown VALUES (?,?)').run(run.agent,now()+300000);
         }
         done(ok, output);
       };
       try {
         ctl.stop = providers.startAgent(run.agent, input, run.folder, end, onUsage ? {...run,onUsage} : run, thread => {
-          if (db.isOpen === false || !ctl.busy || run.auto || (run.thread && run.thread !== thread)) return;
+          if (gone() || !ctl.busy || run.auto || (run.thread && run.thread !== thread)) return;
           run.thread = thread;
           saveRun(run);
           onRun(run, prompt);
@@ -213,11 +225,14 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
   const spec = t => createHash('sha256').update(JSON.stringify([t.title,t.criteria,t.cwd,t.deps,t.decisions])).digest('hex');
 
   async function resume(s, prompt) {
-    const run = runs().find(r => r.id === s.managed && r.thread === s.session_id && r.agent === 'codex');
-    requireThat(run && ['exited','failed','paused','cancelled'].includes(run.status) && run.folder === s.cwd, 'Original run unavailable', 409);
-    const info = await inspect(run.folder);
-    requireThat(info.cwd === run.folder && info.current === run.name, 'Worktree or branch changed', 409);
-    requireThat(!publishing.has(run.id) && !active.has(run.id) && active.size < maxActive && store.get(s.key).state !== 'working', 'Run busy', 409);
+    let run;
+    try {
+      run = runs().find(r => r.id === s.managed && r.thread === s.session_id && r.agent === 'codex');
+      requireThat(run && ['exited','failed','paused','cancelled'].includes(run.status) && run.folder === s.cwd, 'Original run unavailable', 409);
+      const info = await inspect(run.folder);
+      requireThat(info.cwd === run.folder && info.current === run.name, 'Worktree or branch changed', 409);
+      requireThat(!gone() && !publishing.has(run.id) && !active.has(run.id) && active.size < maxActive && store.get(s.key).state !== 'working', 'Run busy', 409);
+    } catch (err) { throw Object.assign(err, { notSent: true }); }
     run.prompt = prompt;
     acquire(run);
     execute(run, prompt);
@@ -461,5 +476,22 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
     }
     throw new Error('Unknown action');
   }
-  return { snapshot, action, dispatch, resume, tick };
+  // Agents run in their own process group, so they outlive the hub unless stopped here.
+  function close() {
+    if (closed) return;
+    for (const ctl of active.values()) {
+      ctl.run.status = 'failed';
+      delete ctl.run.schedule;
+      ctl.run.output = ((ctl.run.output || '') + '\nStopped because session-board shut down').trim().slice(-6000);
+      saveRun(ctl.run);
+    }
+    closed = true;
+    const stopping = [...active.values()];
+    active.clear();
+    for (const ctl of stopping) {
+      ctl.abort.abort();
+      try { ctl.stop?.(); } catch {}
+    }
+  }
+  return { snapshot, action, dispatch, resume, tick, close };
 }
