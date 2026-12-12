@@ -225,3 +225,24 @@ test('the delivery list carries full history only for the task asked about', asy
   assert.equal(b.verified.report, undefined);
   assert.ok(focused.length < (await get('')).length / 20);
 });
+
+test('a launch that fails before the agent starts leaves no worktree or branch behind', async t => {
+  const { cwd, git } = gitFixture();
+  const store = new Store();
+  t.after(() => store.close());
+  let armed = false, center;
+  center = deliveryCenter(store, () => {
+    if (!armed) return;
+    armed = false;
+    // Someone edits the task while its worktree is being made.
+    setImmediate(() => { const task = center.snapshot().tasks[0]; center.action({ ...task, ...edit('changed', [], cwd) }); });
+  }, () => true, Date.now, { checkProvider: async () => {}, startAgent: () => { throw Error('should not start'); } });
+  const task = await center.action(edit('run', [], cwd));
+  armed = true;
+  await assert.rejects(center.action({ ...task, action:'launch', base:'main', sha:(await inspect(cwd)).tips.main, agent:'codex', prompt:'go', trusted:true }), /during launch/);
+  assert.doesNotMatch(git('worktree', 'list'), /-sb-/);
+  assert.doesNotMatch(git('branch', '--list', 'session-board/*'), /session-board/);
+  const run = center.snapshot().runs[0];
+  assert.equal(run.status, 'failed');
+  assert.equal(run.folder, undefined);
+});

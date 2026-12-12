@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
-import { inspect, preview, fresh, newWorkspace, checkProvider, startAgent, testTree, publication, candidate, dockerRuntime } from './workspaces.js';
+import { inspect, preview, fresh, newWorkspace, dropWorkspace, checkProvider, startAgent, testTree, publication, candidate, dockerRuntime } from './workspaces.js';
 import { agents, drive, rank } from './workflow.js';
 
 function requireThat(condition, message, status = 400) {
@@ -476,6 +476,14 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
         return run;
       } catch (err) {
         active.delete(run.id);
+        // Nothing ran in it yet, so leave no empty worktree or branch behind.
+        if (run.folder && run.status === 'starting') {
+          try {
+            await (providers.dropWorkspace || dropWorkspace)(task.cwd, run);
+            delete run.folder;
+            delete run.name;
+          } catch { /* kept for the user to look at */ }
+        }
         run.status = 'failed';
         run.output = err.message;
         saveRun(run);
