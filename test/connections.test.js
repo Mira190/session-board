@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import { EventEmitter } from 'node:events';
-import { connections, agy } from '../src/connections.js';
+import { connections, agy, deliveryEnv } from '../src/connections.js';
 import { startAgent } from '../src/workspaces.js';
 import { createHub } from '../src/hub.js';
 
@@ -129,4 +129,34 @@ test('checks that overlap share one run of the CLIs, and the next check runs the
   assert.equal(second[0].remaining, undefined);
   await auth.availability(['codex']);
   assert.equal(runs, 3);
+});
+
+test('delivery agents get only what their own CLI needs, not other tools\' secrets', () => {
+  const env = { PATH:'/bin', HOME:'/home/me', LANG:'C', HTTPS_PROXY:'http://proxy', GH_TOKEN:'gh', GITHUB_TOKEN:'gh', NPM_TOKEN:'npm',
+    SSH_AUTH_SOCK:'/agent', AWS_SECRET_ACCESS_KEY:'aws', ANTHROPIC_API_KEY:'anthropic', OPENAI_API_KEY:'openai', GEMINI_API_KEY:'gemini',
+    CODEX_HOME:'/codex', CODEX_WINDOWS_REGISTERED_CORE:'stale', SESSION_BOARD_TOKEN:'board',
+    SESSION_BOARD_AGENT_ENV:'MY_SETTING, SESSION_BOARD_TOKEN', MY_SETTING:'1' };
+  const shared = { PATH:'/bin', HOME:'/home/me', LANG:'C', HTTPS_PROXY:'http://proxy', MY_SETTING:'1' };
+  assert.deepEqual(deliveryEnv('claude', env), { ...shared, ANTHROPIC_API_KEY:'anthropic' });
+  assert.deepEqual(deliveryEnv('codex', env), { ...shared, OPENAI_API_KEY:'openai', CODEX_HOME:'/codex' });
+  assert.deepEqual(deliveryEnv('agy', env), { ...shared, GEMINI_API_KEY:'gemini' });
+  // Claude on Bedrock signs in with AWS credentials, so only then do they go along.
+  assert.equal(deliveryEnv('claude', { ...env, CLAUDE_CODE_USE_BEDROCK:'1' }).AWS_SECRET_ACCESS_KEY, 'aws');
+  assert.equal(deliveryEnv('codex', { ...env, CLAUDE_CODE_USE_BEDROCK:'1' }).AWS_SECRET_ACCESS_KEY, undefined);
+});
+
+test('a delivery agent is started without the GitHub token in the board\'s environment', async t => {
+  const saved = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = 'secret-for-test';
+  t.after(() => { if (saved === undefined) delete process.env.GH_TOKEN; else process.env.GH_TOKEN = saved; });
+  let seen;
+  const launch = (_bin, _args, opts) => {
+    seen = opts.env;
+    const child = Object.assign(new EventEmitter(), { stdin:new PassThrough(), stdout:new PassThrough(), stderr:new PassThrough() });
+    setImmediate(() => { child.stdout.end(); child.emit('close', 1, null); });
+    return child;
+  };
+  await new Promise(resolve => startAgent('codex', 'go', '.', resolve, {}, null, launch));
+  assert.equal(seen.GH_TOKEN, undefined);
+  assert.ok(seen.PATH || seen.Path);
 });

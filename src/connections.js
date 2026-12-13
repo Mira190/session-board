@@ -27,6 +27,28 @@ export function agentEnv(agent, env = process.env) {
   return child;
 }
 
+// Delivery agents read repository files and CI logs that others wrote, so they get only what a CLI
+// needs to run and sign in to its own provider: never the GitHub, cloud or other tools' secrets that
+// happen to be in the board's environment. SESSION_BOARD_AGENT_ENV names any extra variables to pass.
+const SYSTEM = /^(?:PATH|PATHEXT|HOME|USER|USERNAME|LOGNAME|SHELL|TERM|COLORTERM|LANG|LANGUAGE|LC_\w+|TZ|TMPDIR|TEMP|TMP|XDG_\w+|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(?:\(X86\))?|PROGRAMW6432|COMMONPROGRAMFILES(?:\(X86\))?|NUMBER_OF_PROCESSORS|PROCESSOR_ARCHITECTURE|OS|(?:HTTPS?|ALL|NO)_PROXY|NODE_EXTRA_CA_CERTS|SSL_CERT_(?:FILE|DIR))$/i;
+const PROVIDER = {
+  claude: /^(?:ANTHROPIC_\w+|CLAUDE_\w+|DISABLE_\w+|MCP_TIMEOUT|BASH_\w+_TIMEOUT_MS)$/i,
+  codex: /^(?:OPENAI_\w+|CODEX_\w+|AZURE_OPENAI_\w+)$/i,
+  agy: /^(?:GEMINI_\w+|GOOGLE_\w+|ANTIGRAVITY_\w+|AGY_\w+)$/i,
+};
+export function deliveryEnv(agent, env = process.env) {
+  const extra = new Set(String(env.SESSION_BOARD_AGENT_ENV || '').split(',').map(k => k.trim().toUpperCase()).filter(Boolean));
+  const has = k => Object.keys(env).some(key => key.toUpperCase() === k);
+  // Claude on Bedrock or Vertex signs in with that cloud's credentials, so they go only when chosen.
+  const cloud = agent !== 'claude' ? null : (has('CLAUDE_CODE_USE_BEDROCK') ? /^AWS_\w+$/i : has('CLAUDE_CODE_USE_VERTEX') ? /^(?:GOOGLE_\w+|GCLOUD_\w+|CLOUDSDK_\w+|CLOUD_ML_REGION)$/i : null);
+  const child = {};
+  for (const [key, value] of Object.entries(agentEnv(agent, env))) {
+    if (/^SESSION_BOARD_/i.test(key)) continue;
+    if (SYSTEM.test(key) || PROVIDER[agent]?.test(key) || cloud?.test(key) || extra.has(key.toUpperCase())) child[key] = value;
+  }
+  return child;
+}
+
 export function connections(host, { run = exec, login = execFile, review = reviewHooks, hookStatus = status, now = Date.now } = {}) {
   const attempts = new Map();
   let cached;
