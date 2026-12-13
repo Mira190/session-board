@@ -123,6 +123,14 @@ export async function newWorkspace(path, branch, expected) {
   return { folder, name, sha, base: branch };
 }
 
+// Undo a newWorkspace whose run never started. Git refuses if anything was written there.
+export async function dropWorkspace(path, { folder, name, sha }) {
+  if (!name?.startsWith('session-board/')) return;
+  const cwd = await repository(path);
+  await git(cwd, 'worktree', 'remove', folder);
+  await git(cwd, 'update-ref', '-d', 'refs/heads/' + name, sha);
+}
+
 // Build an immutable candidate from the working files without disturbing the user's index.
 export async function candidate(run, includeDiff = false) {
   const info = await inspect(run.folder);

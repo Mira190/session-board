@@ -1936,7 +1936,11 @@ function setView(view, seed) {
 
 function connect() {
   const es = new EventSource(api('/api/stream'));
-  es.addEventListener('delivery', () => delivery.refresh());
+  // A running workflow saves often; one refetch per quarter second is enough.
+  let deliveryTimer;
+  es.addEventListener('delivery', () => {
+    deliveryTimer ??= setTimeout(() => { deliveryTimer = null; delivery.refresh(); }, 250);
+  });
   const conn = $('#conn');
   es.onopen = () => { conn.textContent = t('Live'); conn.className = 'conn ok'; };
   es.onerror = () => { conn.textContent = t('Disconnected, reconnecting…'); conn.className = 'conn bad'; };

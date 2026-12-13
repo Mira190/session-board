@@ -13,7 +13,7 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
   const dialog = document.querySelector('#delivery-dialog');
   const api = '/api/delivery';
   let data = { tasks: [], runs: [] }, selected, generation = 0, signature, error = '', limit = 50;
-  let lane = 'all';
+  let lane = 'all', fetching;
   const running = task => runs(task).some(r => ['starting','running','pausing','stopping','scheduled'].includes(r.status));
   const taskById = id => data.tasks.find(x => x.id === id);
   const byTask = new Map();
@@ -43,10 +43,23 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
       } finally { button.disabled = disabled; }
     },
   });
+  let opener;
+  // A repaint can replace the button that opened the dialog, so focus goes back to its successor.
+  dialog.addEventListener('close', () => {
+    const back = opener;
+    opener = null;
+    if (back?.isConnected && !root.contains(document.activeElement)) back.focus({ preventScroll: true });
+  });
   function modal(heading, ...items) {
-    dialog.replaceChildren(el('article', {}, row(title(heading), btn(t('Close'), () => dialog.close())),
+    const name = title(heading);
+    name.id = 'delivery-dialog-title';
+    dialog.setAttribute('aria-labelledby', name.id);
+    dialog.replaceChildren(el('article', {}, row(name, btn(t('Close'), () => dialog.close())),
       ...items, el('p', { role: 'alert' })));
-    if (!dialog.open) dialog.showModal();
+    if (!dialog.open) {
+      if (root.contains(document.activeElement)) opener = document.activeElement;
+      dialog.showModal();
+    }
   }
   let tracking;
   async function refresh(seed) {
@@ -54,7 +67,7 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
     if (seed?.key) tracking = seed.key;
     const seq = ++generation;
     try {
-      const result = await call(api);
+      const result = await call(api + '?task=' + encodeURIComponent(selected || ''));
       if (generation !== seq) return;
       data = result;
       byTask.clear();
@@ -312,15 +325,19 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
     const stages = ['plan','build','test','review','ready'];
     const phase = ['green','ci'].includes(r.phase) ? 'ready' : r.phase === 'repair' ? 'build' : r.phase;
     return box(row(title(r.auto ? t('Autonomous delivery') : providerName[r.agent]), small(state(r.status))),
-      r.auto && el('div',{className:'dc-stages'},stages.map((stage,i)=>el('span',{
-        dataset:{progress:i < stages.indexOf(phase) ? 'done' : stage === phase ? 'current' : 'later'}},
-        stage === 'ready' ? t('Acceptance') : state(stage)))),
+      r.auto && el('ol',{className:'dc-stages'},stages.map((stage,i)=>{
+        const progress = i < stages.indexOf(phase) ? 'done' : stage === phase ? 'current' : 'later';
+        // Colour alone does not say which stages are done.
+        const item = el('li',{dataset:{progress}},(progress === 'done' ? '✓ ' : '') + (stage === 'ready' ? t('Acceptance') : state(stage)));
+        if (progress === 'current') item.setAttribute('aria-current','step');
+        return item;
+      })),
       small([date(r.at),r.auto && state(r.phase),r.auto && providerName[r.agent],r.model,r.review && !r.auto && t('Read-only review')].filter(Boolean).join(' · ')),
       r.auto && small([t('Agent calls') + ' ' + r.calls + '/' + r.maxCalls,t('Repairs') + ' ' + r.repairs + '/' + r.maxRepairs,
         r.allowed.map(a=>providerName[a]).join(' / ')].join(' · ')),
       r.budget > 0 && small(t('Estimated cost') + ' $' + (r.estimate/100).toFixed(2) + ' / $' + (r.budget/100).toFixed(2)),
       r.plan && el('ol',{},r.plan.map((step,i)=>el('li',{},(i<r.step ? '✓ ' : '')+step))),
-      r.auto && r.events.length > 0 && el('details',{},el('summary',{},t('Run history') + ' · ' + r.events.length),
+      r.auto && r.events?.length > 0 && el('details',{},el('summary',{},t('Run history') + ' · ' + r.events.length),
         ...r.events.slice().reverse().map(e=>el('div',{}, small([date(e.at),state(e.phase),providerName[e.agent],state(e.status),
           e.status==='started' && percent(e.remaining),e.reset && t('Resets')+' '+date(e.reset),e.tree?.slice(0,12),e.head?.slice(0,12)].filter(Boolean).join(' · ')),routingDetails(e),e.detail && pre(e.detail)))),
       r.verified && el('div',{className:'dc-proof'},el('b',{},t('Tests and independent review passed')),
@@ -518,6 +535,8 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
         b.unlocks-a.unlocks || a.updated-b.updated);
     const task = tasks.find(x => x.id === selected) || tasks[0];
     if (task) selected = task.id;
+    // The list holds only summaries of other tasks' runs; fetch this one's history once.
+    if (task && data.focus !== task.id && fetching !== task.id) { fetching = task.id; refresh(); }
     const visible = sessions().filter(s => matches([name(s), s.agent, s.branch, s.cwd, s.repo, s.host,
       s.pr?.title, s.pr && '#' + s.pr.number, s.waiting?.detail, s.last_prompt, s.last_message, s.dispatch?.text]));
     const urgent = new Map(queue().map((k, i) => [k,i]));
@@ -568,7 +587,7 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
     root.replaceChildren(
       row(el('h2', {}, t('Delivery center')), small([t('Execution slots')+' '+(data.slots?.used ?? 0)+'/'+(data.slots?.total ?? 8),t('Scheduled')+' '+data.runs.filter(r=>r.schedule).length,t('Blocked') + ' ' + waiting, t('In queue') + ' ' + urgent.size].join('   /   ')),
         btn(t('Refresh'), () => refresh()), btn('+ ' + t('New task'), () => edit(), true)),
-      error && el('p', { role: 'alert' }, error),
+      error && el('p', { role: 'alert' }, t(error)),
       el('div', { className:'dc-row dc-lanes' },
         ...lanes.map(([id,label], i) => el('button', { ariaPressed:String(id === lane),
           onclick:() => { lane = id; limit = 50; paint(); root.scrollTop = 0; } }, label, ' ', el('b', {}, counts[i]))),
