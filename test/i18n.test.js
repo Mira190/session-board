@@ -61,3 +61,19 @@ test('every fixed error the delivery API can return has a Chinese translation', 
   assert.ok(messages.size > 40, 'found the messages');
   assert.deepEqual([...messages].filter(m => !zh.has(m)).sort(), []);
 });
+
+test('the errors a session action can show have a Chinese translation', () => {
+  const src = read('i18n.js');
+  const start = src.indexOf('const ZH = {');
+  const zh = new Set(Object.keys(new Function(`return ${src.slice(src.indexOf('{', start), src.indexOf('\n};', start) + 3)}`)()));
+  const hub = readFileSync(new URL('../src/hub.js', import.meta.url), 'utf8');
+  const messages = new Set([...hub.matchAll(/Object\.assign\(new Error\('([^']+)'\)/g)].map((m) => m[1]));
+  // Refusals answered as JSON to the board's own buttons, and the two ways a
+  // message can find no route.
+  for (const m of hub.matchAll(/json\(res, 4\d\d, \{ error: '([^']+)' \}\)/g)) {
+    if (/no longer|no such session|empty message|decision must|unauthorized|forbidden/.test(m[1])) messages.add(m[1]);
+  }
+  for (const m of hub.matchAll(/\? '(the terminal is showing a prompt[^']+)'\s*: '([^']+)'/g)) { messages.add(m[1]); messages.add(m[2]); }
+  assert.ok(messages.size >= 15, `found the messages (${messages.size})`);
+  assert.deepEqual([...messages].filter((m) => !zh.has(m)).sort(), []);
+});
