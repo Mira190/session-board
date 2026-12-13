@@ -108,6 +108,10 @@ const brief = (s) => ({
   pull_request: s.pr ? { number: s.pr.number, url: s.pr.url, state: s.pr.state, checks: s.pr.checks, review: s.pr.review } : null,
 });
 
+// How long wait_for_session waits: 1 to 600 seconds, and 60 for anything
+// that is not a number (NaN would make it wait for ever).
+export const waitSeconds = (v) => { const n = Number(v); return Number.isFinite(n) ? Math.min(Math.max(n, 1), 600) : 60; };
+
 export function createMcp({ call, post = null, triage = false }) {
   const find = (snap, ref) =>
     snap.sessions.find((s) => s.key === ref) || snap.sessions.find((s) => s.session_id === ref) || null;
@@ -150,7 +154,7 @@ export function createMcp({ call, post = null, triage = false }) {
     },
     async wait_for_session({ session, until, timeout_seconds = 60 }) {
       const want = until?.length ? until : ['needs_input', 'review', 'idle', 'failed', 'unknown', 'ended'];
-      const deadline = Date.now() + Math.min(Math.max(timeout_seconds, 1), 600) * 1000;
+      const deadline = Date.now() + waitSeconds(timeout_seconds) * 1000;
       for (;;) {
         const snap = await call('/api/sessions');
         const s = find(snap, session);
@@ -170,6 +174,7 @@ export function createMcp({ call, post = null, triage = false }) {
 
   // JSON-RPC 2.0. Returns the response object, or null for notifications.
   return async function handle(msg) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } };
     const reply = (result) => ({ jsonrpc: '2.0', id: msg.id, result });
     const fail = (code, message) => ({ jsonrpc: '2.0', id: msg.id, error: { code, message } });
     if (msg.id === undefined) return null;
@@ -206,7 +211,7 @@ export function createMcp({ call, post = null, triage = false }) {
 export async function serveMcp({ endpoint, triage = false }) {
   const call = async (path) => {
     const { url, token } = await endpoint(); // looked up per call: the hub may move
-    const res = await fetch(url + path, { headers: token ? { authorization: `Bearer ${token}` } : {} }).catch(() => null);
+    const res = await fetch(url + path, { headers: token ? { authorization: `Bearer ${token}` } : {}, signal: AbortSignal.timeout(10_000) }).catch(() => null);
     if (!res) throw new Error(`session-board hub is not reachable at ${url} (start it with: session-board serve)`);
     if (!res.ok) throw new Error(`hub answered ${res.status}`);
     return res.json();
@@ -217,6 +222,7 @@ export async function serveMcp({ endpoint, triage = false }) {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
     }).catch(() => null);
     if (!res) throw new Error(`session-board hub is not reachable at ${url}`);
     const out = await res.json().catch(() => ({}));
@@ -234,6 +240,8 @@ export async function serveMcp({ endpoint, triage = false }) {
       continue;
     }
     // Requests are answered as they finish, so a long wait does not block others.
-    handle(msg).then((out) => out && process.stdout.write(JSON.stringify(out) + '\n'));
+    // One request that fails must not end the server and lose the others.
+    handle(msg).catch((err) => (msg?.id === undefined ? null : { jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: String(err?.message || err) } }))
+      .then((out) => out && process.stdout.write(JSON.stringify(out) + '\n'));
   }
 }

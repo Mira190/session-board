@@ -1,6 +1,6 @@
 // Adds / removes session-board's hooks in the agents' own config files.
 // Existing hooks are left untouched; ours are recognised by a marker.
-import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync, renameSync, statSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -103,6 +103,23 @@ export function statuslineStatus(path = configPath('claude')) {
   }
 }
 
+// The agent's own config file: written whole to a temporary file and renamed
+// over it, so a crash or a full disk never leaves it cut short. The backup is
+// taken once, before the board first changes the file, and then kept: a later
+// write must not replace the user's original with the board's own version.
+export function writeConfig(path, config) {
+  mkdirSync(dirname(path), { recursive: true });
+  const bak = `${path}.session-board.bak`;
+  let mode;
+  if (existsSync(path)) {
+    mode = statSync(path).mode & 0o777;
+    if (!existsSync(bak)) copyFileSync(path, bak);
+  }
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(config, null, 2) + '\n', mode == null ? undefined : { mode });
+  renameSync(tmp, path);
+}
+
 // Opt-in: route Claude Code's status line through the bridge so the board can
 // show the usage-limit windows. The user's own status line keeps working.
 export function installStatusline({ path = configPath('claude'), remove = false, remember, forget, original } = {}) {
@@ -112,19 +129,17 @@ export function installStatusline({ path = configPath('claude'), remove = false,
   if (remove) {
     if (ours(config.statusLine)) {
       const prev = original();
-      if (prev) config.statusLine = { type: 'command', command: prev };
+      if (prev) config.statusLine = { ...config.statusLine, type: 'command', command: prev };
       else delete config.statusLine;
       forget();
     }
   } else if (!ours(config.statusLine)) {
     if (config.statusLine?.command) remember(config.statusLine.command);
-    config.statusLine = { type: 'command', command: `node ${JSON.stringify(BIN)} statusline` };
+    config.statusLine = { ...config.statusLine, type: 'command', command: `node ${JSON.stringify(BIN)} statusline` };
   }
   const changed = JSON.stringify(config) !== before;
   if (changed) {
-    mkdirSync(dirname(path), { recursive: true });
-    if (existsSync(path)) copyFileSync(path, `${path}.session-board.bak`);
-    writeFileSync(path, JSON.stringify(config, null, 2) + '\n');
+    writeConfig(path, config);
   }
   return { path, changed, wrapped: !remove && !!original() };
 }
@@ -137,9 +152,7 @@ export function install(agent, opts = {}) {
   // Written only when something changes: Codex re-asks the human to trust
   // hooks whenever the file's contents change.
   if (!opts.dryRun && changed) {
-    mkdirSync(dirname(path), { recursive: true });
-    if (existsSync(path)) copyFileSync(path, `${path}.session-board.bak`);
-    writeFileSync(path, JSON.stringify(after, null, 2) + '\n');
+    writeConfig(path, after);
   }
   return { path, after, changed };
 }

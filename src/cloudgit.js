@@ -37,6 +37,7 @@ const MAX_DIFF = 300 * 1024;
 const cacheDir = (url, cacheRoot) => join(cacheRoot, `${createHash('sha1').update(url).digest('hex').slice(0, 16)}.git`);
 
 async function ensureCache(url, cacheRoot) {
+  if (!url || url.startsWith('-')) return null;
   const dir = cacheDir(url, cacheRoot);
   if (existsSync(join(dir, 'HEAD'))) return dir;
   mkdirSync(cacheRoot, { recursive: true });
@@ -51,7 +52,10 @@ async function ensureCache(url, cacheRoot) {
 // One cheap request: where the session branches and the default branch point.
 // -> { base: 'main', baseSha, heads: Map(branch -> sha) } or null if unreachable.
 export async function lsRemote(url) {
-  const out = await git(['ls-remote', '--symref', url, 'HEAD', `refs/heads/${PREFIX}*`], undefined, { timeout: 30_000 });
+  // A URL that starts with "-" would be read as an option (--upload-pack runs a
+  // command), so it is refused here and the URL is passed after `--`.
+  if (!url || url.startsWith('-')) return null;
+  const out = await git(['ls-remote', '--symref', '--', url, 'HEAD', `refs/heads/${PREFIX}*`], undefined, { timeout: 30_000 });
   if (out == null) return null;
   let base = null;
   let baseSha = null;
@@ -177,4 +181,7 @@ export function claudeProjectDirs(root = join(process.env.CLAUDE_CONFIG_DIR || j
   return [...new Map(found.sort((a, b) => b.at - a.at).map((x) => [x.dir, x])).keys()].slice(0, limit);
 }
 
-export const remoteOf = async (dir) => (existsSync(dir) ? ((await git(['-C', dir, 'remote', 'get-url', 'origin'])) || '').trim() || null : null);
+export const remoteOf = async (dir) => {
+  const url = existsSync(dir) ? ((await git(['-C', dir, 'remote', 'get-url', 'origin'])) || '').trim() : '';
+  return url && !url.startsWith('-') ? url : null;
+};

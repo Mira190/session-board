@@ -17,7 +17,7 @@ test('cloud PR fix returns a durable receipt, blocks double clicks and rejects o
   let count = 0, complete;
   const { hub, post } = await start({ cloudClaude(cmd, args, options, cb) {
     count++;
-    assert.deepEqual(args, ['-p','fix this','--cloud','https://claude.ai/code/session_01ABCDEF12']);
+    assert.deepEqual(args, ['-p','--cloud','https://claude.ai/code/session_01ABCDEF12','--','fix this']);
     complete = cb;
   } });
   t.after(() => hub.close());
