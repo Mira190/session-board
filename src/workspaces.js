@@ -6,7 +6,7 @@ import { isAbsolute, dirname, join, basename } from 'node:path';
 import { lstat, readlink, realpath, mkdtemp, unlink, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { agy, agentEnv } from './connections.js';
+import { agy, agentEnv, deliveryEnv } from './connections.js';
 
 const exec = promisify(execFile);
 const env = { ...agentEnv('git'), GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0',
@@ -238,7 +238,7 @@ export function startAgent(agent, prompt, cwd, finished, { model, review, thread
     : ['exec', '--sandbox', review ? 'read-only' : 'workspace-write'];
   if (model) args.push('--model', model);
   if (agent === 'codex') args.push('--json', ...(thread ? ['resume', thread] : []), '-');
-  const child = launch(agent === 'agy' ? agy : agent, args, { cwd, env:agentEnv(agent), windowsHide: true, detached:process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = launch(agent === 'agy' ? agy : agent, args, { cwd, env:deliveryEnv(agent), windowsHide: true, detached:process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
   let output = '';
   const append = data => { output = (output + data).slice(-6000); };
   let reply = '';

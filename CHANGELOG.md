@@ -48,6 +48,10 @@ result closed several ways around the board's own promises.
   the card is decided one at a time.
 - A session id that could be read as a command-line option gets no reply
   route that puts it on a command line.
+- Delivery agents no longer inherit the board's whole environment. They get
+  system variables and their own provider's, so a repository or CI log they
+  read cannot get them to use `GH_TOKEN` or other tools' keys.
+  `SESSION_BOARD_AGENT_ENV` passes anything more they need.
 
 ### Fixed
 

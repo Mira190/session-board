@@ -526,6 +526,7 @@ claude mcp add session-board -- node /path/to/session-board/bin/session-board.js
 | `SESSION_BOARD_NTFY`、`SESSION_BOARD_WEBHOOK` | 手机推送发到哪里 |
 | `SESSION_BOARD_NOTIFY_ON`、`SESSION_BOARD_NOTIFY_DETAIL`、`SESSION_BOARD_NOTIFY_DELAY`、`SESSION_BOARD_NOTIFY_DELAY_PERMISSION`、`SESSION_BOARD_QUIET` | 推送哪些类型、是否带命令原文、各等多久，以及免打扰时段 |
 | `SESSION_BOARD_LANG` | hub 自己写的文字用 `en` 还是 `zh` |
+| `SESSION_BOARD_AGENT_ENV` | 额外传给交付代理的变量名，用逗号分隔。默认只传系统变量（PATH、HOME、语言、代理）和该代理自己服务商的变量（`ANTHROPIC_*`/`CLAUDE_*`、`OPENAI_*`/`CODEX_*`、`GEMINI_*`/`GOOGLE_*`），`GH_TOKEN` 这类令牌不会交给代理读到的代码 |
 | `SESSION_BOARD_GITHUB`、`SESSION_BOARD_CLOUD_GIT`、`SESSION_BOARD_CLOUD_DISCOVER`、`SESSION_BOARD_CLOUD_BRANCHES` | PR 状态，以及通过 git 找云端会话（设为 `off` 关闭） |
 | `SESSION_BOARD_CODEX_APP`、`SESSION_BOARD_CODEX_CLOUD` | 读 Codex 本地服务（`off` 关闭）和 Codex 云端任务（`1` 开启） |
 

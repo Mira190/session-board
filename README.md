@@ -14,7 +14,7 @@ Install [Google agy](https://antigravity.google/docs/getting-started/?tab=cli) (
 
 ## Delivery center
 
-Use **Autonomous delivery** on a task with a trusted Git folder. Select at least two signed-in agents, quota reserve, call and repair limits, and a test runner. The board plans, implements, tests, repairs and requests independent review. Publishing stays manual. Local Node tests execute project code with your permissions. Cost estimates use your per-call inputs and cannot enforce vendor spending limits. [Workflow guide in Chinese](docs/autonomous-delivery.zh-CN.md)
+Use **Autonomous delivery** on a task with a trusted Git folder. Select at least two signed-in agents, quota reserve, call and repair limits, and a test runner. The board plans, implements, tests, repairs and requests independent review. Publishing stays manual. Local Node tests execute project code with your permissions. Agents get only the environment variables their own CLI needs (see `SESSION_BOARD_AGENT_ENV`). Cost estimates use your per-call inputs and cannot enforce vendor spending limits. [Workflow guide in Chinese](docs/autonomous-delivery.zh-CN.md)
 
 Choose **Track delivery** on a session to create or reopen its task. **Check delivery** collects failed, uncertain, held and overdue submissions. Checking one manually clears only its reminder. Drafts survive refresh in the same browser tab.
 
@@ -521,6 +521,7 @@ Every setting has a flag or a place in the board's Settings; these are the same 
 | `SESSION_BOARD_NTFY`, `SESSION_BOARD_WEBHOOK` | Where phone pushes go |
 | `SESSION_BOARD_NOTIFY_ON`, `SESSION_BOARD_NOTIFY_DETAIL`, `SESSION_BOARD_NOTIFY_DELAY`, `SESSION_BOARD_NOTIFY_DELAY_PERMISSION`, `SESSION_BOARD_QUIET` | Which kinds are pushed, whether command text is included, how long each waits, and quiet hours |
 | `SESSION_BOARD_LANG` | `en` or `zh` for text the hub writes itself |
+| `SESSION_BOARD_AGENT_ENV` | Extra variable names, comma-separated, to pass to delivery agents. They otherwise get only system variables (PATH, HOME, locale, proxy) and their own provider's (`ANTHROPIC_*`/`CLAUDE_*`, `OPENAI_*`/`CODEX_*`, `GEMINI_*`/`GOOGLE_*`), so tokens such as `GH_TOKEN` stay out of reach of code they read |
 | `SESSION_BOARD_GITHUB`, `SESSION_BOARD_CLOUD_GIT`, `SESSION_BOARD_CLOUD_DISCOVER`, `SESSION_BOARD_CLOUD_BRANCHES` | PR status, and finding cloud sessions through git (`off` turns each off) |
 | `SESSION_BOARD_CODEX_APP`, `SESSION_BOARD_CODEX_CLOUD` | Reading Codex's local server (`off` turns it off) and Codex cloud tasks (`1` turns it on) |
 
