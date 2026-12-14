@@ -123,7 +123,14 @@ export class Store {
       if (ev.late) continue;
       const key = sessionKey(ev);
       this.inOrder(key, ev);
-      this.sessions.set(key, reduce(this.sessions.get(key), ev));
+      // A row the reducer cannot fold (written before append checked, or
+      // made unreadable by a code change) is skipped, so one bad report can
+      // never stop the board from starting.
+      try {
+        this.sessions.set(key, reduce(this.sessions.get(key), ev));
+      } catch {
+        this.skipped = (this.skipped || 0) + 1;
+      }
     }
     this.unsaved = n;
     this.replayed = n; // events folded at start-up, after the snapshot if there was one
@@ -157,13 +164,24 @@ export class Store {
     // Idempotent ingestion: an event that names itself is applied once, however
     // many times it is delivered. The event row is its own receipt.
     if (ev.eid && this.receipt.get(key, typeof ev.eid === 'number' ? ev.eid : String(ev.eid))) return this.sessions.get(key);
+    const seqKey = `${key}|${ev.source || ''}`;
+    const lastSeq = this.seqs.get(seqKey);
     if (!this.inOrder(key, ev)) {
       this.record(ev.ts, key, ev.type, JSON.stringify({ ...ev, late: true }));
       return this.sessions.get(key);
     }
-    this.record(ev.ts, key, ev.type, JSON.stringify(ev));
+    // Fold before recording: a report the reducer refuses is never written,
+    // so it cannot break the next start-up's replay of the log.
     const prev = this.sessions.get(key);
-    const next = reduce(prev, ev);
+    let next;
+    try {
+      next = reduce(prev, ev);
+    } catch (err) {
+      // Give back the sequence number this refused report claimed.
+      if (lastSeq === undefined) this.seqs.delete(seqKey); else this.seqs.set(seqKey, lastSeq);
+      throw err;
+    }
+    this.record(ev.ts, key, ev.type, JSON.stringify(ev));
     this.sessions.set(key, next);
     for (const fn of this.listeners) fn(next, prev, ev);
     if (this.unsaved >= this.snapshotEvery) this.saveSnapshot();

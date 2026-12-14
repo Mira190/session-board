@@ -53,6 +53,20 @@ result closed several ways around the board's own promises.
   read cannot get them to use `GH_TOKEN` or other tools' keys.
   `SESSION_BOARD_AGENT_ENV` passes anything more they need.
 
+- A repository whose `origin` URL starts with `-` (for example
+  `--upload-pack=<command>`) could make the hub's cloud-branch scan run that
+  command. Such URLs are now refused and every URL goes after `--`.
+- A message that starts with `-` (a markdown list item, or `--some-flag`) is
+  now passed to `claude -p` and `codex exec resume` after `--`, so it is
+  always the message and never an option.
+- A cloud session, or a report through the drop box, can no longer make the
+  hub run git in a folder on this machine that happens to have the same path.
+- Links that agents report (a PR, "Open in claude.ai") open only as https,
+  and a cloud session's link only on claude.ai.
+- Keys typed for a reply that disappears under the cursor (a permission
+  request arrived) no longer reach the page's a/d/e shortcuts, and focus no
+  longer jumps to the next session's look-alike Allow button.
+
 ### Fixed
 
 - Muting cancels a push already queued.
@@ -82,6 +96,25 @@ result closed several ways around the board's own promises.
   marks finished stages with a tick as well as a colour.
 - A launch that fails before its agent starts leaves no empty worktree or
   branch behind; overlapping capacity checks share one run of the CLIs.
+
+- One malformed report can no longer stop the board from starting: reports
+  the state reducer refuses are not written, a bad row already in the log is
+  skipped on replay, and the rest of a batch is still taken.
+- A cloud session that goes back to working after being idle shows as working
+  again (identical snapshots were ignored for good, not only back to back).
+- The hub lets go of what it keeps per session once a session is archived,
+  and drops a live-update reader that has stopped reading (over 1 MB behind).
+- The MCP server answers a malformed line or an unreadable timeout with an
+  error instead of exiting or waiting for ever; its calls to the hub time out.
+- `~/.claude/settings.json` and Codex's `hooks.json` are written to a
+  temporary file and renamed into place; the `.session-board.bak` backup is the
+  original file and is no longer overwritten by later writes. Wrapping the
+  status line keeps its other settings, such as `padding`.
+- The workbench keeps the diff and event log on screen while it refetches
+  them, and keeps open sections open; the summary line is rewritten only when
+  it changes, so screen readers do not repeat it; the page reconnects after
+  the live stream closes for good; the session API's errors and how a message
+  was delivered are shown in Chinese.
 
 ## 0.1.0
 

@@ -245,6 +245,7 @@ const usageLine = (s) => {
 // ---------------------------------------------------------------- actions --
 
 function say(key, text) {
+  text = t(text); // the hub's fixed error messages have translations
   notice = { key, text };
   render();
   setTimeout(() => { if (notice?.text === text) { notice = null; render(); } }, 6000);
@@ -322,7 +323,7 @@ function dispatchStatus(d) {
   if (d.state === 'exited') return t('Codex returned a result · review required');
   if (d.via === 'managed' && d.state === 'failed' && !d.reason) return t('Codex stopped with an error');
   if (d.state === 'sending') return t('Submitting…');
-  if (d.state === 'failed') return t('Submission failed') + ' · ' + d.reason;
+  if (d.state === 'failed') return t('Submission failed') + ' · ' + t(d.reason || '');
   if (d.state === 'uncertain') return t('No receipt. Check the original session before retrying.');
   if (d.state === 'received') return t('Prompt received by the agent');
   if (d.state === 'handed') return t('Returned to the agent through its hook');
@@ -363,7 +364,7 @@ async function send(s, instruction) {
     toast(dispatchStatus(out));
   } catch (err) {
     say(s.key, err.message);
-    toast(err.message);
+    toast(t(err.message));
   } finally {
     sending.delete(s.key);
     paint.bench = null;
@@ -1408,7 +1409,7 @@ function nowBlock(s, d, history) {
         className: 'primary', textContent: t('Have it fix this'), title: prFixText(s),
         disabled: busy, onclick: () => send(s, prFixText(s)),
       }),
-      s.pr && el('button', { textContent: t('Open PR'), onclick: () => window.open(s.pr.url, '_blank', 'noreferrer') }),
+      s.pr && safeUrl(s.pr.url) && el('button', { textContent: t('Open PR'), onclick: () => window.open(safeUrl(s.pr.url), '_blank', 'noreferrer') }),
       el('button', { textContent: t('Got it (E)'), title: t('Leave it for now; the same problem will not remind you again'), onclick: () => ack(s) }),
     ].filter(Boolean));
   } else if (s.state === 'needs_input' && s.waiting.kind === 'rebase') {
@@ -1500,7 +1501,7 @@ function nowBlock(s, d, history) {
     receipt.ts && el('small', {}, new Date(receipt.ts).toLocaleString()),
     receipt.text && el('div', {}, receipt.text),
     receipt.via === 'queue-held' && s.takeover?.command && el('code', {}, s.takeover.command),
-    receipt.via === 'cloud' && s.url && el('a', { href: s.url, target: '_blank', rel: 'noreferrer', textContent: t('Open in claude.ai') }),
+    receipt.via === 'cloud' && claudeUrl(s.url) && el('a', { href: claudeUrl(s.url), target: '_blank', rel: 'noreferrer', textContent: t('Open in claude.ai') }),
     receipt.truncated && el('small', {}, t('Preview only · first 600 characters')),
     receipt.checked && el('small', {}, t('Manually checked') + ' · ' + new Date(receipt.checked).toLocaleString()),
     !busy && s.delivery_issue && el('button', { className:'mini', textContent:t('I checked this submission'),
@@ -1509,7 +1510,7 @@ function nowBlock(s, d, history) {
     receipt.text && !receipt.truncated && el('button', { className: 'mini', textContent: t('Copy'), onclick: e => copy(receipt.text, e.currentTarget) }),
     history?.length > 0 && el('details', {}, el('summary', {}, t('Previous submissions ({n})', { n:history.length })),
       ...history.slice().reverse().map(r => el('section', {},
-        el('small', {}, new Date(r.ts).toLocaleString(), ' · ', r.via, ' · ', dispatchStatus(r)),
+        el('small', {}, new Date(r.ts).toLocaleString(), ' · ', t(`via ${r.via}`), ' · ', dispatchStatus(r)),
         el('div', {}, r.text, r.truncated ? '…' : ''))))));
   return el('div', { className: 'now', dataset: { tone: d.tone } }, kids);
 }
@@ -1536,7 +1537,9 @@ function renderBench() {
   const active = document.activeElement;
   const typing = active?.id && active.matches('input[type="text"], textarea')
     ? { id: active.id, start: active.selectionStart, end: active.selectionEnd } : null;
-  const pressing = !typing && active && active !== bench && bench.contains(active) && active.matches('button, a, summary, select, input') ? focusMark(bench, active) : null;
+  const pressing = !typing && active && active !== bench && bench.contains(active) && active.matches('button, a, summary, select, input') ? { ...focusMark(bench, active), key: s.key } : null;
+  // <details> the reader opened stay open when the drawer is drawn again.
+  const opened = new Set([...bench.querySelectorAll('details[open] > summary')].map((x) => x.textContent));
   const scope = scopeOf(s);
 
   const diff = more.diff;
@@ -1554,9 +1557,9 @@ function renderBench() {
       setView('delivery', s);
     } })),
     s.pr && el('p', { className: `pr ${prTone(s.pr)}` },
-      el('a', { href: s.pr.url, target: '_blank', rel: 'noreferrer', textContent: prLine(s.pr, diff?.tip) }),
+      el('a', { href: safeUrl(s.pr.url) || undefined, target: '_blank', rel: 'noreferrer', textContent: prLine(s.pr, diff?.tip) }),
       s.pr.title ? `　${s.pr.title}` : '', s.pr.base ? ` → ${s.pr.base}` : ''),
-    s.url && el('p', { className: 'pr' }, el('a', { href: s.url, target: '_blank', rel: 'noreferrer', textContent: t('Open in claude.ai') }),
+    claudeUrl(s.url) && el('p', { className: 'pr' }, el('a', { href: claudeUrl(s.url), target: '_blank', rel: 'noreferrer', textContent: t('Open in claude.ai') }),
       s.hooked ? '' : s.listed ? t('　Known from your cloud session list: state only, no detail of what it is waiting for.')
         : t('　Found through git: its commits and pull request are visible, but not whether it is waiting for you.')),
     notice?.key === s.key && el('div', { className: 'warn', textContent: notice.text }),
@@ -1594,10 +1597,17 @@ function renderBench() {
   ].filter(Boolean));
   if (narrow.matches && cardOpen) phoneCard(bench, s);
 
+  for (const x of bench.querySelectorAll('details > summary')) if (opened.has(x.textContent)) x.parentElement.open = true;
   if (typing) {
     const field = document.getElementById(typing.id);
     if (field) { field.focus(); field.setSelectionRange(typing.start, typing.end); }
-  } else if (pressing) {
+    // The field went away under the cursor (a permission request replaced the
+    // reply box). Keys still being typed must not land on the page, where a,
+    // d and e answer that request: park the focus on the drawer instead.
+    else { bench.focus({ preventScroll: true }); lastTyping = performance.now(); }
+  } else if (pressing && pressing.key === s.key) {
+    // Only back to the same session's control: after moving on to the next
+    // session, the same-looking button there is a different decision.
     focusBack(bench, pressing);
   }
   // A screen reader hears what changed about this session, not the whole
@@ -1606,6 +1616,17 @@ function renderBench() {
   const live = $('#bench-said');
   if (live && live.dataset.key === s.key && live.textContent !== said) live.textContent = said;
   if (live) live.dataset.key = s.key;
+}
+
+// Links that agents report (a PR, a cloud session) are opened only as https,
+// and a cloud session's only on claude.ai: a cloud agent must not be able to
+// point "Open in claude.ai" at a look-alike page.
+function safeUrl(u) {
+  try { const x = new URL(u); return x.protocol === 'https:' ? x.href : null; } catch { return null; }
+}
+function claudeUrl(u) {
+  const x = safeUrl(u);
+  return x && new URL(x).hostname === 'claude.ai' ? x : null;
 }
 
 // Where the focus was, as something that can be found again after a redraw:
@@ -1636,7 +1657,9 @@ async function loadExtra(s) {
   const sig = `${s.state}:${s.last_event_ts}:${s.tip}:${scope}:${reviewTick}`;
   const have = extra.get(s.key);
   if (have?.sig === sig) return;
-  const request = { sig };
+  // Keep showing what was loaded until the new data arrives, so a working
+  // session's diff and log do not vanish and come back on every event.
+  const request = { ...have, sig };
   extra.set(s.key, request);
   if (!openedAt.has(s.key)) openedAt.set(s.key, s.seen_ts || 0);
   const key = encodeURIComponent(s.key);
@@ -1841,11 +1864,12 @@ function paintWorkbench() {
   if (s) loadExtra(s);
 }
 
+let summarySaid = null;
 function paintSummary() {
   const count = { attention: 0, review: 0, working: 0 };
   let onHold = 0;
   for (const x of snap.sessions) if (heldUntil(x)) onHold += 1; else if (column(x) in count) count[column(x)] += 1;
-  $('#summary').replaceChildren(
+  const parts = [
     count.attention ? el('b', { textContent: t('{n} waiting for you', { n: count.attention }) }) : t('Nothing is waiting for you'),
     t(', {r} to review, {w} working', { r: count.review, w: count.working }),
     onHold ? t(', {n} on hold until a usage limit resets', { n: onHold }) : '',
@@ -1855,7 +1879,11 @@ function paintSummary() {
     livenessNote(),
     snap.burn ? el('span', { className: 'burn', title: t('What the agents report having spent, added up. It is what was used, not what is left: the board does not know your limits.'),
       textContent: t(' · ${usd} in the last {h}h across {n} session(s)', { usd: snap.burn.usd.toFixed(2), h: snap.burn.hours, n: snap.burn.sessions }) }) : '',
-  );
+  ];
+  // The summary is a live region: a screen reader reads it out each time it
+  // is rewritten, so it is rewritten only when what it says changed.
+  const said = parts.map((x) => (typeof x === 'string' ? x : x?.outerHTML || '')).join('');
+  if (said !== summarySaid) { summarySaid = said; $('#summary').replaceChildren(...parts.filter((x) => x !== '' && x != null)); }
   $('#rules').textContent = t('Auto rules {n}', { n: snap.rules || 0 });
   cliNotice();
   $('#learn').textContent = snap.suggestions ? t('Learned {n}', { n: snap.suggestions }) : t('Learned');
@@ -1943,7 +1971,13 @@ function connect() {
   });
   const conn = $('#conn');
   es.onopen = () => { conn.textContent = t('Live'); conn.className = 'conn ok'; };
-  es.onerror = () => { conn.textContent = t('Disconnected, reconnecting…'); conn.className = 'conn bad'; };
+  es.onerror = () => {
+    conn.textContent = t('Disconnected, reconnecting…'); conn.className = 'conn bad';
+    // The browser retries by itself only while the stream is "connecting". An
+    // answer such as 502 from a proxy while the hub restarts closes it for
+    // good, so the page opens a new one itself.
+    if (es.readyState === EventSource.CLOSED) { es.close(); setTimeout(connect, 3000); }
+  };
   es.onmessage = (m) => {
     const msg = JSON.parse(m.data);
     if (msg.sessions) { // full picture, on (re)connect
@@ -1969,11 +2003,18 @@ $('#view-board').onclick = () => setView('board');
 $('#view-office').onclick = () => setView('office');
 addEventListener('resize', render);
 
+// When the person last typed into a field. Single-key shortcuts wait a moment
+// after that, so a sentence that keeps going after its field has gone is not
+// read as a, d or e.
+let lastTyping = -Infinity;
+document.addEventListener('input', (e) => { if (e.target.matches?.('input, textarea')) lastTyping = performance.now(); }, true);
+
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && e.target.id === 'filter') { e.target.value = ''; filter = ''; e.target.blur(); return render(); }
   // Single-key shortcuts act only on the page itself: not from any form field
   // (a phone's on-screen keyboard types there), not in a dialog, not mid-IME.
   if (e.target.closest('input, textarea, select, [contenteditable], dialog') || e.isComposing || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (performance.now() - lastTyping < 1500) return;
   const s = byKey(selected);
   const k = e.key.toLowerCase();
   if (k === '/') { e.preventDefault(); return $('#filter').focus(); }

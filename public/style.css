@@ -474,3 +474,4 @@ ul.health .is-fail .mark, ul.health .is-fail > div > span:first-child { color: v
 .insights { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; margin: 0 0 8px; }
 .insights dt { opacity: .75; }
 .insights dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+#bench:focus { outline: none; }

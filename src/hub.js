@@ -177,6 +177,13 @@ export function createHub({
 } = {}) {
   const store = new Store(dbPath);
   const clients = new Set();
+  // A board that stops reading (a sleeping laptop, a stuck tab) would make the
+  // hub buffer every update for it. Past 1 MB unread it is dropped; the page
+  // reconnects and gets a fresh snapshot when it wakes.
+  const send = (res, msg) => {
+    if (res.writableLength > 1 << 20) { clients.delete(res); res.destroy(); return; }
+    res.write(msg);
+  };
   const held = new Map(); // request id -> { res, key, tool, timer }
   // Request ids this process handed out. A held request lives only in the
   // process that holds it: one opened before a restart is still in the log,
@@ -546,7 +553,7 @@ export function createHub({
       if (!clients.size || (!changed.length && !removed.length && !quotaChanged)) return;
       const live = store.list().filter((x) => !x.archived).map(view);
       const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: queueOf(live), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(live), liveness: livenessView(), cli_versions: cliVersions, suggestions: lessons().suggestions.length })}\n\n`;
-      for (const res of clients) res.write(msg);
+      for (const res of clients) send(res, msg);
     }, TICK_MS);
   };
   store.onChange(broadcast);
@@ -569,6 +576,9 @@ export function createHub({
   // machine. Remote hosts can send them explicitly with a meta.updated event.
   const looked = new Map();
   async function refreshGitMeta(s) {
+    // Only folders on this machine: a cloud or remote session's path can name
+    // an unrelated local repository, and git must not run there for it.
+    if (s.runtime === 'cloud' || (localHost && s.host !== localHost)) return;
     if (!s.cwd || !existsSync(s.cwd)) return;
     if (now() - (looked.get(s.key) || 0) < 15_000) return;
     looked.set(s.key, now());
@@ -696,10 +706,16 @@ export function createHub({
     if (at === 'start' && !store.get(s.key)?.baseline) emit(store.get(s.key), 'meta.updated', { baseline: snap.tree });
   }
 
-  function ingest(events) {
+  // -> the last session touched. A report the reducer refuses is dropped
+  // (nothing is written) and counted in `stats.refused`, so one malformed
+  // event in a batch does not stop the rest.
+  function ingest(events, stats) {
     let last = null;
     for (const ev of events) {
-      last = store.append(ev) || last;
+      let next;
+      if (!stats) next = store.append(ev);
+      else try { next = store.append(ev); } catch { stats.refused++; continue; }
+      last = next || last;
       if (last && USAGE_AT.has(ev.type)) {
         refreshUsage(last).catch(() => {});
         const s = last;
@@ -796,7 +812,7 @@ export function createHub({
   let deliveryTimer;
   let closing = false;
   const delivery = deliveryCenter(store, () => {
-    for (const res of clients) res.write('event: delivery\ndata: {}\n\n');
+    for (const res of clients) send(res, 'event: delivery\ndata: {}\n\n');
   }, isLocal, now, deliveryProviders, (run, prompt) => {
     store.append({ type: 'human.managed', agent: 'codex', session_id: run.thread, ts: now(), host: localHost, cwd: run.folder,
       data: { run: run.id, status: run.status, branch: run.name, prompt: prompt.slice(0,600), output: run.output?.slice(-1200) } });
@@ -875,7 +891,7 @@ export function createHub({
       return done({ via: 'hook' });
     }
     if (route === 'cloud') {
-      const out = await new Promise((resolve) => cloudClaude('claude', ['-p', text, '--cloud', `https://claude.ai/code/session_${s.cloud_id}`],
+      const out = await new Promise((resolve) => cloudClaude('claude', ['-p', '--cloud', `https://claude.ai/code/session_${s.cloud_id}`, '--', text],
         { timeout: 60_000, windowsHide: true, env:agentEnv('claude') }, (err, stdout, stderr) => resolve({ err, text: `${stdout || ''}${stderr || ''}`.trim() })));
       if (out.err) throw Object.assign(new Error(`Claude Cloud: ${out.text.split('\n').pop() || out.err.code || 'CLI error'}`), { status: 502, uncertain: !!out.err.killed });
       return done({ via: 'cloud' });
@@ -893,10 +909,11 @@ export function createHub({
     if (route === 'headless') {
       if (!s.cwd || !existsSync(s.cwd)) throw Object.assign(new Error('the session directory no longer exists'), { status: 409, notSent: true });
       // The agent process is gone, so continue the same session without a
-      // terminal. Its hooks report back here like any other turn.
+      // terminal. Its hooks report back here like any other turn. The text
+      // goes after `--` so a message that starts with "-" is not read as a flag.
       const [cmd, args] = s.agent === 'claude'
-        ? ['claude', ['-p', text, '--resume', s.session_id]]
-        : ['codex', ['exec', 'resume', s.session_id, text]];
+        ? ['claude', ['-p', '--resume', s.session_id, '--', text]]
+        : ['codex', ['exec', 'resume', s.session_id, '--', text]];
       await launch(cmd, args, s.cwd);
       return done({ via: 'headless' });
     }
@@ -1128,6 +1145,7 @@ export function createHub({
   // Codex through its own local server: every Codex thread on this machine,
   // from any client, plus the account's usage windows.
   const codexSeen = new Map();
+  const cloudSnap = new Map(); // cloud id -> its last vendor snapshot, as sent
   async function scanCodex() {
     if (!codexApp) return null;
     const snap = await codexApp.poll().catch(() => null);
@@ -1274,7 +1292,7 @@ export function createHub({
       if (!base) continue;
       const short = base.replace(/^origin\//, '');
       if (s.branch === short) continue;
-      const res = await new Promise((resolve) => execFile('git', ['-C', s.cwd, 'merge-tree', '--write-tree', '--name-only', base, s.branch],
+      const res = await new Promise((resolve) => execFile('git', ['-C', s.cwd, 'merge-tree', '--write-tree', '--name-only', '--end-of-options', base, s.branch],
         { timeout: 8000, maxBuffer: 4 << 20 }, (err, stdout) => resolve({ code: err ? err.code : 0, stdout: stdout || '' })));
       if (res.code !== 0 && res.code !== 1) continue; // could not tell
       const files = res.code === 0 ? [] : res.stdout.split('\n').slice(1).filter((l) => l && !l.includes(' ')).slice(0, 12);
@@ -1323,7 +1341,25 @@ export function createHub({
   }
   checkVersions();
 
+  // Per-session memory the hub keeps beside the store. Without this each map
+  // grows by one entry for every session ever seen, for as long as the hub runs.
+  function prune() {
+    const live = (key) => { const x = store.get(key); return !!x && !x.archived; };
+    for (const m of [contextPct, looked, prAsked, prGeneration, cloudRef]) for (const key of m.keys()) if (!live(key)) m.delete(key);
+    for (const id of codexSeen.keys()) if (!live(`codex:${id}`)) codexSeen.delete(id);
+    const clouds = new Set();
+    const open = new Set(held.keys());
+    for (const x of store.list()) {
+      if (x.archived) continue;
+      if (x.cloud_id) clouds.add(x.cloud_id);
+      for (const r of x.requests || []) if (r.id) open.add(r.id);
+    }
+    for (const id of cloudSnap.keys()) if (!clouds.has(id)) cloudSnap.delete(id);
+    for (const id of issued) if (!open.has(id)) issued.delete(id);
+    return { contextPct: contextPct.size, looked: looked.size, prAsked: prAsked.size, cloudRef: cloudRef.size, codexSeen: codexSeen.size, cloudSnap: cloudSnap.size, issued: issued.size };
+  }
   const reconciler = setInterval(() => {
+    prune();
     reconcile().catch(() => {}).then(() => probeSilent()).catch(() => {});
     settle().catch(() => {}).then(() => checkBases()).catch(() => {});
     checkVersions();
@@ -1522,8 +1558,9 @@ export function createHub({
         (e) => e && e.agent && e.session_id && typeof e.type === 'string' && !DECISION_TYPE.test(e.type),
       );
       if (viaDrop) list = list.map(dropped).filter(dropMayTouch);
-      ingest(list.map(({ id, ...e }) => ({ ...e, ...(id != null ? { eid: String(id) } : {}), ts: now(), session_id: String(e.session_id) })));
-      return json(res, 200, { accepted: list.length });
+      const stats = { refused: 0 };
+      ingest(list.map(({ id, ...e }) => ({ ...e, ...(id != null ? { eid: String(id) } : {}), ts: now(), session_id: String(e.session_id) })), stats);
+      return json(res, 200, { accepted: list.length - stats.refused });
     }
 
     // --- api ------------------------------------------------------------
@@ -1634,8 +1671,15 @@ export function createHub({
           summary: r.post_turn_summary?.recent_action || null,
           activity: r.task_summary || r.post_turn_summary?.needs_action || null,
         };
-        const next = store.append({ ...ref, ts: now(), host: 'claude-cloud', runtime: 'cloud', cloud_id: id, eid: `snap:${JSON.stringify(data)}`, type: 'cloud.snapshot', data });
-        if (next) byCloud.set(id, next);
+        // Skip only a repeat of this session's previous snapshot. A content id
+        // (as before) would also skip a return to any earlier state, so a
+        // session going working -> idle -> working stayed idle on the board.
+        const sig = JSON.stringify(data);
+        if (cloudSnap.get(id) !== sig) {
+          cloudSnap.set(id, sig);
+          const next = store.append({ ...ref, ts: now(), host: 'claude-cloud', runtime: 'cloud', cloud_id: id, type: 'cloud.snapshot', data });
+          if (next) byCloud.set(id, next);
+        }
         if (r.parent_session_id) parents.push([id, cloudSuffix(r.parent_session_id)]);
         taken += 1;
       }
@@ -1960,6 +2004,7 @@ export function createHub({
     scanCloudBranches,
     settle,
     checkBases,
+    prune,
     refreshPr: (key, opts) => refreshPr(store.get(key), opts),
     backfill,
     importIfEmpty,

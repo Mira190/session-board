@@ -247,7 +247,7 @@ test('backfill imports history once; replies go by tmux or headless or not at al
 
   const key = encodeURIComponent(s.key);
   assert.deepEqual(await (await post(`/api/sessions/${key}/message`, { text: 'also add /readyz' })).json(), { via: 'headless' });
-  assert.deepEqual(launched, [['claude', ['-p', 'also add /readyz', '--resume', 'sess-1'], dir]]);
+  assert.deepEqual(launched, [['claude', ['-p', '--resume', 'sess-1', '--', 'also add /readyz'], dir]]);
   // Sent is not delivered: the state moves only when the agent's own hook reports the prompt.
   assert.equal(hub.store.get(s.key).state, 'ended');
   assert.equal(hub.store.get(s.key).outgoing.text, 'also add /readyz');
