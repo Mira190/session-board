@@ -295,13 +295,33 @@ const answer = (s) => {
   });
 };
 // Every filing action can be taken back for a few seconds.
+// It stays while the pointer or the focus is on it, and Z takes the last
+// action back from the keyboard without hunting for the button.
 let toastTimer = 0;
+let toastUndo = null;
 function toast(text, undo) {
   const box = $('#toast');
   clearTimeout(toastTimer);
-  box.replaceChildren(text, ...(undo ? [el('button', { textContent: t('Undo'), onclick: async () => { box.hidden = true; await undo().catch(() => {}); } })] : []));
+  toastUndo = undo ? async () => { hideToast(); await undo().catch(() => {}); } : null;
+  box.replaceChildren(text, ...(undo ? [el('button', { textContent: t('Undo'), title: t('Undo') + ' (Z)', ariaKeyShortcuts: 'Z', onclick: toastUndo })] : []));
   box.hidden = false;
-  toastTimer = setTimeout(() => { box.hidden = true; }, 5000);
+  toastTimer = setTimeout(hideToast, 5000);
+}
+function hideToast() {
+  const box = $('#toast');
+  clearTimeout(toastTimer);
+  if (box.contains(document.activeElement)) $('#bench').focus({ preventScroll: true });
+  box.hidden = true;
+  toastUndo = null;
+}
+{
+  const box = $('#toast');
+  const hold = () => clearTimeout(toastTimer);
+  const resume = () => { if (!box.hidden && !box.matches(':hover') && !box.contains(document.activeElement)) toastTimer = setTimeout(hideToast, 3000); };
+  box.addEventListener('pointerenter', hold);
+  box.addEventListener('focusin', hold);
+  box.addEventListener('pointerleave', resume);
+  box.addEventListener('focusout', () => setTimeout(resume));
 }
 const file = (s, verb, reverse, text, body = {}) => act(s, async () => {
   const k = encodeURIComponent(s.key);
@@ -1139,12 +1159,12 @@ function commentableDiff(s, path, text) {
     at.set(k, [...(at.get(k) || []), c]);
   }
   const cls = { add: 'add', del: 'del', hunk: 'hunk', file: 'file' };
-  return el('pre', { className: 'diff numbered' }, lines.flatMap((l) => {
+  const pre = el('pre', { className: 'diff numbered', onkeydown: lineKeys }, lines.flatMap((l) => {
     const a = anchorOf(l);
     if (!a) return [el('span', { className: cls[l.kind] || '', textContent: l.text || ' ' })];
     const row = el('span', { className: cls[l.kind] || '' },
       el('button', {
-        className: 'ln', textContent: String(a.line), title: t('Comment on this line'),
+        className: 'ln', tabIndex: -1, textContent: String(a.line), title: t('Comment on this line'),
         ariaLabel: a.side === 'old' ? t('Comment on removed line {n}', { n: a.line }) : t('Comment on line {n}', { n: a.line }),
         onclick: () => openComposer({ key: s.key, path, side: a.side, line: a.line, quote: quoteOf(l) }),
       }),
@@ -1152,6 +1172,22 @@ function commentableDiff(s, path, text) {
     const notes = (at.get(`${a.side}:${a.line}`) || []).map((c) => commentNote(s, c, false));
     return [row, ...notes, ...(sameSpot(commenting, s.key, path, a.side, a.line) ? [composer(s)] : [])];
   }), lost.map((c) => commentNote(s, c, true)));
+  // One tab stop per file, not one per line: the arrow keys move between
+  // line numbers once one has focus.
+  const first = $('.ln', pre);
+  if (first) first.tabIndex = 0;
+  return pre;
+}
+function lineKeys(e) {
+  if (!e.target.classList?.contains('ln') || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+  const all = [...e.currentTarget.querySelectorAll('.ln')];
+  const i = all.indexOf(e.target);
+  const to = all[e.key === 'Home' ? 0 : e.key === 'End' ? all.length - 1 : Math.max(0, Math.min(all.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))];
+  e.preventDefault();
+  if (!to || to === e.target) return;
+  e.target.tabIndex = -1;
+  to.tabIndex = 0;
+  to.focus();
 }
 
 const spot = (c) => (c.line == null ? c.path : c.side === 'old' ? t('{path}, removed line {line}', { path: c.path, line: c.line }) : `${c.path}:${c.line}`);
@@ -1660,7 +1696,7 @@ async function loadExtra(s) {
   // Keep showing what was loaded until the new data arrives, so a working
   // session's diff and log do not vanish and come back on every event.
   const request = { ...have, sig };
-  extra.set(s.key, request);
+  keepExtra(s.key, request);
   if (!openedAt.has(s.key)) openedAt.set(s.key, s.seen_ts || 0);
   const key = encodeURIComponent(s.key);
   const [diff, events, full] = await Promise.all([
@@ -1669,8 +1705,19 @@ async function loadExtra(s) {
     call(`/api/sessions/${key}/detail?since=${openedAt.get(s.key)}`).catch(() => null),
   ]);
   if (extra.get(s.key) !== request || (diff?.tip && diff.tip !== byKey(s.key)?.tip)) return;
-  extra.set(s.key, { sig, diff, events, full });
+  keepExtra(s.key, { sig, diff, events, full });
   if (selected === s.key) render();
+}
+// Loaded detail (diffs, logs) is kept for the sessions looked at most
+// recently, so a page left open for days does not grow without end.
+const EXTRA_KEPT = 40;
+function keepExtra(key, value) {
+  extra.delete(key);
+  extra.set(key, value);
+  for (const old of extra.keys()) {
+    if (extra.size <= EXTRA_KEPT) break;
+    if (old !== selected) extra.delete(old);
+  }
 }
 let reviewTick = 0; // bumped when a file is marked reviewed, to refetch the diff
 
@@ -1697,8 +1744,12 @@ function select(key, byHuman) {
   }
   if (cardOpen) scrollTo(0, 0);
   render();
+  // Between phone and desktop widths the session opens below the lists, out
+  // of sight: a click there brings it into view instead of the card.
+  if (byHuman && stacked.matches && !narrow.matches) return $('#bench').scrollIntoView({ block: 'start' });
   $(`.card[data-key="${CSS.escape(key)}"]`)?.scrollIntoView({ block: 'nearest' });
 }
+const stacked = matchMedia('(max-width: 860px)');
 
 // ------------------------------------------------------------------ phone --
 // On a narrow screen the board is an inbox: the list, or one card at a time
@@ -1989,12 +2040,22 @@ function connect() {
       for (const key of msg.removed) all.delete(key);
     }
     snap = { now: msg.now, sessions: [...all.values()], queue: msg.queue, rules: msg.rules, burn: msg.burn, quota: msg.quota, accounts: msg.accounts || [], liveness: msg.liveness, cli_versions: msg.cli_versions, suggestions: msg.suggestions };
+    if (msg.sessions || msg.removed.length || msg.changed.some((s) => !s.waiting)) forgetGone();
     skew = snap.now - Date.now();
     noteAccounts();
     alertNew(msg.sessions ? snap.sessions : msg.changed);
     alertHolds(!!msg.sessions);
     render();
   };
+}
+
+// What the page keeps about a session goes when the session does, and a
+// half-made answer to a question goes when the question does.
+function forgetGone() {
+  for (const m of [seen, extra, placed, openedAt]) for (const k of m.keys()) if (!all.has(k)) m.delete(k);
+  for (const k of moreOpen) if (!all.has(k)) moreOpen.delete(k);
+  const asking = new Set(snap.sessions.map((s) => s.waiting?.id).filter(Boolean));
+  for (const id of picks.keys()) if (!asking.has(id)) picks.delete(id);
 }
 
 $('#view-delivery').onclick = () => setView('delivery');
@@ -2018,6 +2079,7 @@ document.addEventListener('keydown', (e) => {
   const s = byKey(selected);
   const k = e.key.toLowerCase();
   if (k === '/') { e.preventDefault(); return $('#filter').focus(); }
+  if (k === 'z' && toastUndo) { e.preventDefault(); return toastUndo(); }
   if ($('#app').dataset.view === 'delivery') return;
   if (k === 'n') {
     if (!snap.queue.length) return;
