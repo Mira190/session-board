@@ -116,6 +116,34 @@ result closed several ways around the board's own promises.
   the live stream closes for good; the session API's errors and how a message
   was delivered are shown in Chinese.
 
+- `session-board doctor` says when the hub refused the token instead of
+  calling it unreachable, warns when `SESSION_BOARD_TOKEN` in the shell does
+  not match the hub's (Claude Code's hooks send that variable, so their
+  reports would be refused), and gives up on a hub that never answers.
+- `session-board remote` now prints hooks that send the token when the hub
+  has one, and says to set `SESSION_BOARD_TOKEN` on the other machine.
+- Phone pushes (ntfy, webhook) time out instead of holding a connection open.
+- Cloud-branch scans keep the ssh program set in `core.sshCommand` (a key or
+  a different program) instead of replacing it with plain `ssh`; prompts stay
+  off, also for PuTTY's plink.
+- Codex on Windows starts (its npm shim needs a shell for the fixed
+  `app-server` and `cloud list` commands), with no console window.
+- A hook or status line called with an option this version does not know
+  (a config written by a newer one) no longer fails the agent; other
+  commands report an unknown option in one line, without a stack trace.
+- Output tokens now count a session's whole file; only its last 6 MB were
+  read, so long sessions showed too few. Only what was added is read again.
+- Snapshots write only the sessions that changed, so thousands of archived
+  sessions no longer make each save rewrite them all. The first start after
+  upgrading replays the log once.
+- On a large board, regrouping sessions into tasks runs at most once per ten
+  times its own cost instead of on every update.
+- The board: Z takes back the last action while its Undo is showing, and the
+  notice stays while the pointer or focus is on it; a diff is one tab stop
+  (arrow keys move between line numbers); between phone and desktop widths
+  opening a session scrolls it into view; a page left open forgets sessions
+  that are gone and keeps loaded diffs for the 40 most recently opened.
+
 ## 0.1.0
 
 First public version.
