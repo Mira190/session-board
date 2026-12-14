@@ -50,6 +50,7 @@ const DEFAULT_ON = 'permission,question,failed,unknown,pr';
 const BURST = 5; // more than this many at once becomes one summary
 const MERGE_MS = 250; // items this close to due are sent along with ones that are due
 const TERMINAL_MS = 120_000; // how long acting in a session's own terminal counts as being there
+const POST_TIMEOUT_MS = 10_000; // a push service that hangs must not hold sockets open forever
 
 const seconds = (v, fallback) => {
   const n = Number(v);
@@ -121,11 +122,13 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
       method: 'POST',
       headers: { Title: encodeURIComponent(title), Priority: priority, ...(click ? { Click: click } : {}), 'X-Title-Encoding': 'url' },
       body,
+      signal: AbortSignal.timeout(POST_TIMEOUT_MS),
     }),
     webhook && fetcher(webhook, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ title, body, priority, url: click || null }),
+      signal: AbortSignal.timeout(POST_TIMEOUT_MS),
     }),
   ]).catch(() => {});
 
