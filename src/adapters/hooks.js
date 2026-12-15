@@ -38,6 +38,9 @@ export function fromHook(agent, p, { host, runtime, now = Date.now(), seq = null
   const eid = p.tool_use_id && /ToolUse/.test(p.hook_event_name) ? `${p.hook_event_name}:${p.tool_use_id}`
     : p.hook_event_name === 'UserPromptSubmit' && p.prompt_id ? `prompt:${p.prompt_id}` : null;
   const ev = (type, data = {}) => [{ ...base, ...(eid ? { eid } : {}), type, data }];
+  // Which tool call a request or a result belongs to: two calls of the same
+  // tool can run side by side, and only this tells them apart.
+  const use = typeof p.tool_use_id === 'string' && p.tool_use_id ? { use: p.tool_use_id.slice(0, 120) } : {};
 
   switch (p.hook_event_name) {
     case 'SessionStart':
@@ -45,16 +48,16 @@ export function fromHook(agent, p, { host, runtime, now = Date.now(), seq = null
     case 'UserPromptSubmit':
       return ev('prompt.submitted', { prompt: text(p.prompt) });
     case 'PreToolUse':
-      return ev('tool.started', { tool: p.tool_name, input: p.tool_input });
+      return ev('tool.started', { tool: p.tool_name, input: p.tool_input, ...use });
     case 'PostToolUse':
     case 'PostToolUseFailure':
       // A command that exits non-zero arrives as PostToolUseFailure (verified
       // on Claude Code 2.1.330): that is how we know a test run failed.
-      return ev('tool.finished', { tool: p.tool_name, input: p.tool_input, ok: outcome(agent, p) });
+      return ev('tool.finished', { tool: p.tool_name, input: p.tool_input, ok: outcome(agent, p), ...use });
     case 'PreCompact':
       return ev('context.compacted', { trigger: p.trigger });
     case 'PermissionRequest':
-      return ev('permission.requested', { tool: p.tool_name, input: p.tool_input });
+      return ev('permission.requested', { tool: p.tool_name, input: p.tool_input, ...use });
     case 'PermissionDenied':
       return ev('permission.denied', { tool: p.tool_name });
     case 'Elicitation':

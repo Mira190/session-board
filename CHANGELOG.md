@@ -28,6 +28,25 @@ result closed several ways around the board's own promises.
 
 ### Security
 
+- The board's git calls in a delivery worktree go through the git directory
+  that worktree was made with, found from the original repository. An agent
+  that swaps the worktree's `.git` for its own can no longer make the board
+  run a command of its choosing through a filter, pager or other config.
+- A standing rule or "allow for this session" no longer covers a Bash call
+  that asks to run outside the sandbox, or carries anything besides the
+  command, a description, a timeout and running in the background.
+- Pushes that overwrite or delete remote branches without `--force`
+  (`+main`, `:main`, `--delete`, `-d`, `--mirror`, `--prune`), `git branch
+  -D` and `gh repo/release delete` count as drastic: never batch-approved,
+  never covered by a rule.
+- The learner proposes the narrowest kind of command you approved: four
+  `aws s3 ls …` approvals propose `aws s3 ls`, not `aws s3` (which would
+  allow `aws s3 rm`). Multi-level tools (aws, gcloud, gh, kubectl, docker,
+  terraform, …) need three words.
+- The drop box no longer takes what the hub works out itself (working-tree
+  snapshots, base checks, attributed files, settled and lost sessions), and
+  a usage report keeps only the model, token counts and cost, each of the
+  right type.
 - The drop box (and `/ingest/event`) no longer accepts decision events, so a
   cloud session holding the drop token cannot approve its own commands or
   queue a reply as you.
@@ -69,6 +88,33 @@ result closed several ways around the board's own promises.
 
 ### Fixed
 
+- A tool call finishing closes only the request it was about: matched by
+  the call's own id where the agent sends it, else by tool and input. A
+  parallel Bash call finishing no longer clears another call's waiting
+  request (nor records it as approved in the terminal), and never closes a
+  pull request or rebase alert. Two identical requests with their own ids
+  stay two.
+- A SubagentStop that never arrived no longer keeps every later turn from
+  reaching review: a new prompt starts the count again.
+- The lost-session check skips a session whose permission request the hub
+  is still holding open.
+- Delivery: `codex` and `claude` start on Windows (npm's .cmd shims); a
+  worktree whose checkout fails leaves no branch behind and may take ten
+  minutes; a run whose agent exited while something it started still holds
+  its output is seen to finish, and Stop reaches that leftover; a reply to
+  a managed Codex session whose task changed is reported as not sent.
+- Notifications: an empty "notify me about" list means nothing, not the
+  defaults; a blank variable counts as unset. Presence is per open page, so
+  one tab in the background no longer turns on phone pushes while another
+  is in front of you.
+- `session-board remote` tunnels to the port the running hub uses unless
+  `--port` says otherwise.
+- The board: a cut-off `#…%` link no longer stops the page loading; Allow,
+  Deny and Answer send one decision however fast they are pressed; a
+  delivery button enabled by a freshness check stays usable after one
+  click; a diff or log that failed to load is tried again; the rules,
+  learned and settings dialogs are named for screen readers; the hub's error
+  messages show in the page's language.
 - Muting cancels a push already queued.
 - A subagent count left from an interrupted turn no longer keeps later turns
   out of review.

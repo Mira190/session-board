@@ -35,12 +35,15 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
   const btn = (textContent, fn, primary = false, disabled = false) => el('button', {
     textContent, disabled, className: primary ? 'primary' : '', onclick: async e => {
       const button = e.currentTarget;
+      // Back to how it was when clicked: a button enabled since it was made
+      // (by a freshness check) must not be left disabled after one use.
+      const before = button.disabled;
       button.disabled = true;
       try { await fn(button); }
       catch (err) {
         if (dialog.open) dialog.querySelector('[role=alert]').textContent = t(err.message);
         else { error = err.message; paint(); }
-      } finally { button.disabled = disabled; }
+      } finally { button.disabled = before; }
     },
   });
   let opener;

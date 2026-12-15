@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import { candidate, localTests, testTree } from './workspaces.js';
+import { candidate, localTests, testTree, worktreeGit } from './workspaces.js';
 import { agentEnv } from './connections.js';
 import { rollup } from './github.js';
 
@@ -167,7 +167,7 @@ export async function drive(r, ctx) {
       if (!before.changes) throw new Error('No changes to validate');
       if (r.rejected === before.tree) throw new Error('Repair did not change the failed candidate');
       save(r);
-      const result = await (ctx.test || (r.runner === 'docker' ? () => testTree({ cwd:r.folder, tree:before.tree }) : () => localTests(r.folder)))(r);
+      const result = await (ctx.test || (r.runner === 'docker' ? async () => testTree({ cwd:r.folder, tree:before.tree, pin:(await worktreeGit(r)).pin }) : () => localTests(r.folder)))(r);
       guard();
       const after = await check(r);
       if (after.tree !== before.tree || after.head !== before.head) throw new Error('Files changed during tests');

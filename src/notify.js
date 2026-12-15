@@ -86,7 +86,7 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
       webhook: e.SESSION_BOARD_WEBHOOK || null,
       lang: serverLang(e),
       detail: e.SESSION_BOARD_NOTIFY_DETAIL === '1',
-      kinds: new Set((e.SESSION_BOARD_NOTIFY_ON || DEFAULT_ON).split(',').map((k) => k.trim())),
+      kinds: new Set((e.SESSION_BOARD_NOTIFY_ON ?? DEFAULT_ON).split(',').map((k) => k.trim())),
       delay: delayMs ?? seconds(e.SESSION_BOARD_NOTIFY_DELAY, 4000),
       permissionDelay: delayMs ?? seconds(e.SESSION_BOARD_NOTIFY_DELAY_PERMISSION, 10_000),
       quiet: e.SESSION_BOARD_QUIET,

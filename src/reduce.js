@@ -124,16 +124,20 @@ function enter(s, phase, ts) {
 // `full` is the whole command when `detail` had to be cut for the card: the
 // risk check reads all of it, and the card shows how it ends.
 const TAIL = 200;
-function open(s, ts, kind, tool, detail, id, questions, full = detail) {
+function open(s, ts, kind, tool, detail, id, questions, full = detail, use = null) {
   const clipped = typeof full === 'string' && typeof detail === 'string' && full.length > detail.length;
   const risky = kind === 'permission' && isRisky(full);
+  // Two requests that each carry their own id are two requests, however alike
+  // they look: merging them would leave the second one unanswerable.
   const same = s.requests.find(
-    (r) => r.kind === kind && (!tool || !r.tool || (r.tool === tool && (!detail || !r.detail || r.detail === detail))),
+    (r) => r.kind === kind && !(id && r.id && r.id !== id) && !(use && r.use && r.use !== use)
+      && (!tool || !r.tool || (r.tool === tool && (!detail || !r.detail || r.detail === detail))),
   );
   if (same) {
     same.tool ??= tool ?? null;
     same.detail ??= detail ?? null;
     same.id ??= id ?? null;
+    same.use ??= use ?? null;
     same.questions ??= questions ?? null;
     if (risky) same.risky = true;
     if (clipped && !same.clipped) Object.assign(same, { clipped: true, tail: full.slice(-TAIL) });
@@ -141,7 +145,7 @@ function open(s, ts, kind, tool, detail, id, questions, full = detail) {
   }
   s.requests.push({
     id: id ?? null, kind, tool: tool ?? null, detail: detail ?? null, ts, questions: questions ?? null,
-    risky,
+    risky, ...(use ? { use } : {}),
     ...(clipped ? { clipped: true, tail: full.slice(-TAIL) } : {}),
   });
 }
@@ -154,6 +158,21 @@ function resolve(s, { id, kind, tool } = {}) {
   );
   if (i >= 0) s.requests.splice(i, 1);
   return i >= 0;
+}
+
+// The request a finished tool call answered. Only a permission or a question
+// is about a tool call; a pull request or a rebase alert never is. With the
+// call's own id on both sides that decides it; without, the same tool with the
+// same input, so a parallel call of the same tool leaves the other one open.
+export function finishedRequest(requests, d, detailOf = (r) => summarizeToolInput(d.tool, d.input)) {
+  return requests.findIndex((r) => {
+    if (r.kind !== 'permission' && r.kind !== 'question') return false;
+    if (d.use && r.use) return r.use === d.use;
+    if (!r.tool) return r.kind === 'permission' && !requests.some((o) => o !== r && o.tool === d.tool);
+    if (r.tool !== d.tool) return false;
+    const detail = d.input === undefined ? null : detailOf(r);
+    return !r.detail || detail == null || r.detail === detail;
+  });
 }
 
 // A cloud session known only through git: what its commits and pull request
@@ -234,6 +253,10 @@ const RISKY = [
   /\bmkfs\b|\bdd\s+if=/, /\bdrop\s+(table|database|schema)\b/i, /\btruncate\s+table\b/i, /\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f)/,
   /\bchmod\s+-R\b|\bchown\s+-R\b/, />\s*\/dev\/(sd|nvme|disk)/, /\b(shutdown|reboot)\b/, /\bkubectl\s+delete\b|\bterraform\s+(destroy|apply)\b/,
   /\bcurl\b.*\|\s*\w*sh\b|\bwget\b.*\|\s*\w*sh\b/, /\bgh\s+pr\s+merge\b|\bnpm\s+publish\b/,
+  // Pushes that overwrite or delete what is on the remote without saying
+  // --force: "+main", ":main", --delete, --mirror, --prune.
+  /\bgit\s+push\b.*\s(\+\S|:\S|--delete\b|-d\b|--mirror\b|--prune\b)/, /\bgit\s+branch\s+(-[a-zA-Z]*D|--delete\s+--force)\b/,
+  /\bgh\s+(repo|release)\s+delete\b/,
 ];
 export const isRisky = (detail) => typeof detail === 'string' && RISKY.some((re) => re.test(detail));
 
@@ -330,6 +353,9 @@ export function reduce(prev, ev) {
       else s.terminal_ts = ts; // typed in the session's own terminal, not sent from the board
       s.turns += 1;
       s.helpers_pending = false;
+      // A SubagentStop that never came would otherwise keep every later turn
+      // from reaching review; whatever helpers really run report again.
+      s.subagents = 0;
       s.last_prompt = clip(d.prompt, 600);
       if (!s.title && d.prompt) s.title = clip(String(d.prompt).split('\n')[0], 120);
       if (!s.first_prompt && d.prompt) s.first_prompt = clip(d.prompt, 600);
@@ -344,7 +370,7 @@ export function reduce(prev, ev) {
 
     case 'tool.started':
       if (QUESTION_TOOLS.has(d.tool)) {
-        open(s, ts, 'question', d.tool, summarizeToolInput(d.tool, d.input), null, questionsOf(d.input));
+        open(s, ts, 'question', d.tool, summarizeToolInput(d.tool, d.input), null, questionsOf(d.input), undefined, d.use);
       } else {
         s.current_tool = { tool: d.tool, detail: summarizeToolInput(d.tool, d.input) };
         s.open_tool = { tool: d.tool ?? null, ts };
@@ -377,7 +403,10 @@ export function reduce(prev, ev) {
       // (e.g. from subagents) leave other requests open.
       // A request still open here was not decided on the board (that, or a
       // rule, resolves it first): the human answered in the agent's own UI.
-      if (resolve(s, { tool: d.tool })) s.terminal_ts = ts;
+      {
+        const i = finishedRequest(s.requests, d);
+        if (i >= 0) { s.requests.splice(i, 1); s.terminal_ts = ts; }
+      }
       if (!s.open_tool || !d.tool || s.open_tool.tool === d.tool) s.open_tool = null;
       // Keep the last few runs of anything that checks the work.
       if (d.ok !== undefined) {
@@ -402,10 +431,10 @@ export function reduce(prev, ev) {
       if (QUESTION_TOOLS.has(d.tool)) {
         // A question tool asks through the permission channel: same request,
         // now with an id the board can answer.
-        open(s, ts, 'question', d.tool, summarizeToolInput(d.tool, d.input), d.request_id, questionsOf(d.input));
+        open(s, ts, 'question', d.tool, summarizeToolInput(d.tool, d.input), d.request_id, questionsOf(d.input), undefined, d.use);
       } else if (d.tool || !s.requests.length) {
         // A bare "needs your permission" notice adds nothing to an open request.
-        open(s, ts, 'permission', d.tool, summarizeToolInput(d.tool, d.input), d.request_id, null, summarizeToolInput(d.tool, d.input, Infinity));
+        open(s, ts, 'permission', d.tool, summarizeToolInput(d.tool, d.input), d.request_id, null, summarizeToolInput(d.tool, d.input, Infinity), d.use);
       }
       working();
       break;
@@ -805,9 +834,18 @@ export function reduce(prev, ev) {
       break;
     }
 
-    case 'usage.updated':
-      s.usage = { ...s.usage, ...d };
+    case 'usage.updated': {
+      // Only the figures the board shows, each of the right kind: a report
+      // from outside must not grow the session without bound or break the page.
+      const u = {};
+      if (typeof d.model === 'string' && d.model) u.model = clip(d.model, 80);
+      for (const k of ['context_tokens', 'output_tokens', 'cost_usd']) {
+        const v = d[k];
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 0) u[k] = v;
+      }
+      if (Object.keys(u).length) s.usage = { ...s.usage, ...u };
       break;
+    }
 
     case 'base.checked':
       // The hub dry-ran merging its branch into the default branch again.

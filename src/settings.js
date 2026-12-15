@@ -89,7 +89,10 @@ export function createSettings({ file = join(home(), 'config.json'), env = proce
       const out = { ...env };
       const saved = notify();
       for (const [name, f] of Object.entries(FIELDS)) {
-        if (setInEnv(env, f) || saved[name] == null) continue;
+        if (setInEnv(env, f)) continue;
+        // A blank variable is unset; an empty list saved here ("tell me about
+        // nothing") is not, and must not fall back to the defaults.
+        if (saved[name] == null) { delete out[f.env]; continue; }
         out[f.env] = f.toEnv ? f.toEnv(saved[name]) : String(saved[name]);
       }
       return out;

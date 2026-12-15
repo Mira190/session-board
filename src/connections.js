@@ -16,6 +16,10 @@ const providers = {
   gh: ['gh', ['auth','status','--hostname','github.com'], ['auth','login','--web','--hostname','github.com','--git-protocol','https']],
 };
 const exec = promisify(execFile);
+// On Windows the npm-installed `codex` and `claude` are .cmd shims, which only
+// start through a shell. Every argument passed to them is fixed or checked
+// first, so that is safe.
+export const viaShell = (bin, platform = process.platform) => platform === 'win32' && (bin === 'codex' || bin === 'claude');
 const opts = { timeout: 12000, windowsHide: true, maxBuffer: 128 * 1024 };
 const reject = (message, status = 409) => { throw Object.assign(new Error(message), { status }); };
 
@@ -56,8 +60,10 @@ export function connections(host, { run = exec, login = execFile, review = revie
     if (cached && cached.account===account && now()<cached.until) return cached.result;
     const entry = {account,until:now()+60000};
     cached = entry;
-    entry.result = run('claude',['-p','--restricted','--strict-mcp-config','--tools','','--max-turns','1',
-      '--no-session-persistence','--output-format','json','/usage'],{...opts,cwd:tmpdir(),env:agentEnv('claude')})
+    // Through cmd.exe an empty argument vanishes; "" reaches claude as one.
+    const shell = viaShell('claude');
+    entry.result = run('claude',['-p','--restricted','--strict-mcp-config','--tools',shell ? '""' : '','--max-turns','1',
+      '--no-session-persistence','--output-format','json','/usage'],{...opts,cwd:tmpdir(),env:agentEnv('claude'),shell})
       .then(({stdout})=>{
         const windows = claudeWindows(JSON.parse(stdout),now());
         for(const w of windows) if(w.resets_at) entry.until=Math.min(entry.until,w.resets_at);
@@ -69,7 +75,7 @@ export function connections(host, { run = exec, login = execFile, review = revie
     const [bin, args] = providers[id];
     const row = { id };
     try {
-      const { stdout } = await run(bin, args, opts);
+      const { stdout } = await run(bin, args, { ...opts, shell: viaShell(bin) });
       const info = id==='claude' && JSON.parse(stdout);
       row.signedIn = id!=='claude' || info?.loggedIn === true;
       if (!hooks && row.signedIn && info.authMethod==='claude.ai') {
@@ -141,7 +147,7 @@ export function connections(host, { run = exec, login = execFile, review = revie
       const [bin,, args] = providers[id];
       const item = {};
       attempts.set(id, item);
-      item.child = login(bin, args, { ...opts, timeout: 300000 }, err => {
+      item.child = login(bin, args, { ...opts, timeout: 300000, shell: viaShell(bin) }, err => {
         item.child = null;
         item.failed = !!err;
         delete item.code;

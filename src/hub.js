@@ -21,6 +21,10 @@ import { ruleMatches, ruleProblem, stemOf } from './rules.js';
 
 // Event types that record a decision or speak for the human. They are only
 // ever written by the board itself, never accepted from outside.
+// What a Bash call can carry besides the command without changing what a rule allows.
+const BASH_KEYS = new Set(['command', 'description', 'timeout', 'run_in_background']);
+const plainCall = (tool, input) => !(input && typeof input === 'object' && (input.dangerouslyDisableSandbox ||
+  (tool === 'Bash' && Object.keys(input).some((k) => !BASH_KEYS.has(k)))));
 const DECISION_TYPE = /^(human\.|rule\.|request\.resolved$|reply\.|task\.assigned$|triage\.noted$)/;
 import { createNotifier, testPush } from './notify.js';
 import { createSettings } from './settings.js';
@@ -484,8 +488,13 @@ export function createHub({
   };
   let rules = store.rules(); // global: [{ tool, detail, mode }]
   // Someone is "present" while a board page has reported itself visible lately.
-  let lookedAt = 0;
-  const present = () => now() - lookedAt < 75_000;
+  // Per open page: one tab going to the background says nothing about
+  // another that is still in front of the human.
+  const lookedAt = new Map(); // page id -> last time it said it was visible
+  const present = () => {
+    for (const [id, at] of lookedAt) if (now() - at >= 75_000) lookedAt.delete(id);
+    return lookedAt.size > 0;
+  };
   // A project is what the board shows as one: the repository, or the folder's name.
   const projectOf = (s) => s.repo || (s.cwd || '').split('/').filter(Boolean).pop() || null;
   let mutedProjects = store.mutedProjects();
@@ -788,9 +797,13 @@ export function createHub({
     // Rules are matched against the whole command, not the clipped summary the
     // card shows: otherwise anything past the cut would ride along unseen.
     const detail = asked ? fullDetail(asked.tool, input, asked.detail) : null;
-    const standing = asked && rules.some((r) => ruleMatches(r, asked.tool, detail));
+    // A rule is about the command. A call that also asks for something the
+    // command does not show (to run outside the sandbox, say) is decided by
+    // the human each time.
+    const plain = plainCall(event.data.tool, input);
+    const standing = plain && asked && rules.some((r) => ruleMatches(r, asked.tool, detail));
     // "Allow this tool for this session" never covers a command that looks drastic.
-    const perSession = event.data.tool && s.auto_allow.includes(event.data.tool) && !isRisky(detail ?? summarizeToolInput(event.data.tool, input, Infinity));
+    const perSession = plain && event.data.tool && s.auto_allow.includes(event.data.tool) && !isRisky(detail ?? summarizeToolInput(event.data.tool, input, Infinity));
     if (perSession || standing) {
       emit(s, 'request.resolved', { id, decision: 'allow', by: standing ? 'standing rule' : 'rule' });
       return json(res, 200, decisionBody('allow'));
@@ -1200,7 +1213,9 @@ export function createHub({
   async function reconcile() {
     const suspects = store.list().filter(
       (s) => !s.archived && isLocal(s) && (s.state === 'working' || s.state === 'needs_input') &&
-        now() - s.last_event_ts > SETTLE_MS,
+        now() - s.last_event_ts > SETTLE_MS &&
+        // A hook we are still holding open is the agent waiting on us, alive.
+        ![...held.values()].some((h) => h.key === s.key),
     );
     // The first run always looks, so the board can say what this check can see.
     if (!suspects.length && liveness) return 0;
@@ -1714,8 +1729,12 @@ export function createHub({
       return json(res, 200, {});
     }
     if (path === '/api/presence' && req.method === 'POST') {
-      const { visible } = await body();
-      lookedAt = visible ? now() : 0;
+      const { visible, page } = await body();
+      const id = typeof page === 'string' && page ? page.slice(0, 64) : '';
+      if (visible) {
+        lookedAt.set(id, now());
+        if (lookedAt.size > 64) lookedAt.delete(lookedAt.keys().next().value);
+      } else lookedAt.delete(id);
       return json(res, 200, { ok: true });
     }
     if (path === '/api/backfill' && req.method === 'POST') {
@@ -1807,7 +1826,7 @@ export function createHub({
         // Requests already waiting that the new rule covers are answered now.
         for (const [id, h] of [...held]) {
           const r = store.get(h.key).requests.find((x) => x.id === id);
-          if (r && ruleMatches({ tool, detail, mode }, r.tool, fullDetail(r.tool, h.input, r.detail))) {
+          if (r && plainCall(r.tool, h.input) && ruleMatches({ tool, detail, mode }, r.tool, fullDetail(r.tool, h.input, r.detail))) {
             release(id, decisionBody('allow'));
             emit(store.get(h.key), 'request.resolved', { id, decision: 'allow', by: 'standing rule' });
           }
@@ -1979,7 +1998,11 @@ export function createHub({
     const data = rest.data && typeof rest.data === 'object' ? (({ tmux: _t, ...d }) => d)(rest.data) : rest.data;
     return { ...rest, host: rest.cloud_id ? 'claude-cloud' : 'remote', runtime: 'cloud', ...(data !== undefined ? { data } : {}) };
   };
+  // What the hub works out for itself, from this machine's own git and
+  // clock, is never taken from a delivery.
+  const HUB_ONLY = new Set(['tree.snapshot', 'base.checked', 'files.attributed', 'session.settled', 'session.lost']);
   const dropMayTouch = (e) => {
+    if (HUB_ONLY.has(e.type)) return false;
     const s = store.get(sessionKey(e));
     return !s || s.runtime === 'cloud';
   };

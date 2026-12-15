@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
-import { inspect, preview, fresh, newWorkspace, dropWorkspace, checkProvider, startAgent, testTree, publication, candidate, dockerRuntime } from './workspaces.js';
+import { inspect, preview, fresh, newWorkspace, dropWorkspace, checkProvider, startAgent, testTree, publication, candidate, dockerRuntime, worktreeGit } from './workspaces.js';
 import { agents, drive, rank } from './workflow.js';
 
 function requireThat(condition, message, status = 400) {
@@ -237,13 +237,16 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
     try {
       run = runs().find(r => r.id === s.managed && r.thread === s.session_id && r.agent === 'codex');
       requireThat(run && ['exited','failed','paused','cancelled'].includes(run.status) && run.folder === s.cwd, 'Original run unavailable', 409);
-      const info = await inspect(run.folder);
-      requireThat(info.cwd === run.folder && info.current === run.name, 'Worktree or branch changed', 409);
+      await worktreeGit(run).catch(() => requireThat(false, 'Worktree or branch changed', 409));
       requireThat(!gone() && !publishing.has(run.id) && !active.has(run.id) && active.size < maxActive && store.get(s.key).state !== 'working', 'Run busy', 409);
+      const task = read(run.task);
+      requireThat(task && !task.done && (!run.spec || run.spec === spec(task)) && task.deps.every(id => read(id)?.done), 'Task or prerequisites changed', 409);
     } catch (err) { throw Object.assign(err, { notSent: true }); }
     run.prompt = prompt;
     acquire(run);
     execute(run, prompt);
+    // A launch refused on the spot never reached the agent: do not report it sent.
+    if (run.status === 'failed') throw Object.assign(new Error(run.output || 'Not sent'), { status: 409, notSent: true });
   }
   async function action(body) {
     if (body.action === 'edit') return edit(body);
