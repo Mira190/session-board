@@ -8,8 +8,11 @@
 // `session-board codex-cloud` to see what it makes of your real data.
 import { execFile } from 'node:child_process';
 
+// On Windows `codex` is an npm .cmd shim, which only starts through a shell;
+// the arguments are fixed, so that is safe here.
+export const runOptions = (platform = process.platform) => ({ timeout: 30_000, maxBuffer: 8 << 20, shell: platform === 'win32', windowsHide: true });
 const sh = (cmd, args) => new Promise((resolve) =>
-  execFile(cmd, args, { timeout: 30_000, maxBuffer: 8 << 20 }, (err, out) => resolve(err ? null : out)));
+  execFile(cmd, args, runOptions(), (err, out) => resolve(err ? null : out)));
 
 const pick = (o, names) => { for (const n of names) if (o?.[n] != null && o[n] !== '') return o[n]; return null; };
 

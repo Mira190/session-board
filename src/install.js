@@ -69,6 +69,13 @@ export function plan(agent, config, { url, host = hostname(), token = null, pin 
   return next;
 }
 
+// The hooks for another machine that reaches this hub through an SSH tunnel to
+// its own localhost. With a token on the hub, they send that machine's
+// SESSION_BOARD_TOKEN, which has to be set there to the same value.
+export function remoteHooks({ port, host, token = false }) {
+  return plan('claude', {}, { url: `http://127.0.0.1:${port}`, host, httpOnly: true, token: !!token }).hooks;
+}
+
 function load(path) {
   if (!existsSync(path)) return {};
   const raw = readFileSync(path, 'utf8').trim();

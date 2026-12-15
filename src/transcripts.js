@@ -9,17 +9,13 @@ import { open, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 
-const TAIL = 6 << 20;
-
-async function readLines(path, { tailOnly = false } = {}) {
+async function readLines(path) {
   const fh = await open(path, 'r');
   try {
     const { size } = await fh.stat();
-    const start = tailOnly && size > TAIL ? size - TAIL : 0;
-    const buf = Buffer.alloc(size - start);
-    await fh.read(buf, 0, buf.length, start);
+    const buf = Buffer.alloc(size);
+    await fh.read(buf, 0, buf.length, 0);
     const lines = buf.toString('utf8').split('\n');
-    if (start > 0) lines.shift(); // partial first line
     const out = [];
     for (const line of lines) {
       if (!line) continue;
@@ -37,51 +33,127 @@ async function readLines(path, { tailOnly = false } = {}) {
 
 const num = (v) => (Number.isFinite(v) ? v : 0);
 
-export function claudeUsage(lines) {
+// Usage is folded one entry at a time, so a long session's file can be read
+// in pieces and only what was added since the last look is read again.
+function claudeUsageFold() {
   let usage = null;
   let model = null;
   let cost = null;
-  const output = new Map();
-  for (const l of lines) {
-    if (l.type === 'assistant' && l.message?.usage && !l.isSidechain) {
-      usage = l.message.usage;
-      model = l.message.model || model;
-      output.set(l.requestId || l.uuid, num(usage.output_tokens));
-    } else if (l.type === 'cost-state' && Number.isFinite(l.totalCostUSD)) {
-      cost = l.totalCostUSD; // Claude Code's own running total for the session
-    }
-  }
-  if (!usage) return null;
+  // Several entries of one request carry its output count so far; the last
+  // one counts. They come close together, so only recent requests are kept
+  // apart and older ones are added up.
+  let settled = 0;
+  const recent = new Map();
   return {
-    model,
-    context_tokens:
-      num(usage.input_tokens) + num(usage.cache_read_input_tokens) + num(usage.cache_creation_input_tokens),
-    output_tokens: [...output.values()].reduce((a, b) => a + b, 0),
-    ...(cost != null ? { cost_usd: Math.round(cost * 10000) / 10000 } : {}),
+    add(l) {
+      if (l.type === 'assistant' && l.message?.usage && !l.isSidechain) {
+        usage = l.message.usage;
+        model = l.message.model || model;
+        const id = l.requestId || l.uuid;
+        recent.delete(id);
+        recent.set(id, num(usage.output_tokens));
+        if (recent.size > 256) {
+          const [oldest, value] = recent.entries().next().value;
+          settled += value;
+          recent.delete(oldest);
+        }
+      } else if (l.type === 'cost-state' && Number.isFinite(l.totalCostUSD)) {
+        cost = l.totalCostUSD; // Claude Code's own running total for the session
+      }
+    },
+    result() {
+      if (!usage) return null;
+      return {
+        model,
+        context_tokens:
+          num(usage.input_tokens) + num(usage.cache_read_input_tokens) + num(usage.cache_creation_input_tokens),
+        output_tokens: settled + [...recent.values()].reduce((a, b) => a + b, 0),
+        ...(cost != null ? { cost_usd: Math.round(cost * 10000) / 10000 } : {}),
+      };
+    },
   };
 }
 
-export function codexUsage(lines) {
+function codexUsageFold() {
   let info = null;
   let model = null;
-  for (const l of lines) {
-    const p = l.payload || {};
-    if (p.type === 'token_count' && p.info) info = p.info;
-    if (typeof p.model === 'string') model = p.model;
-  }
-  if (!info) return null;
-  const last = info.last_token_usage || {};
-  const total = info.total_token_usage || {};
   return {
-    model,
-    context_tokens: num(last.input_tokens) || num(last.total_tokens),
-    output_tokens: num(total.output_tokens),
+    add(l) {
+      const p = l.payload || {};
+      if (p.type === 'token_count' && p.info) info = p.info;
+      if (typeof p.model === 'string') model = p.model;
+    },
+    result() {
+      if (!info) return null;
+      const last = info.last_token_usage || {};
+      const total = info.total_token_usage || {};
+      return {
+        model,
+        context_tokens: num(last.input_tokens) || num(last.total_tokens),
+        output_tokens: num(total.output_tokens),
+      };
+    },
   };
 }
 
-export async function usageFor(agent, path) {
-  const lines = await readLines(path, { tailOnly: true });
-  return agent === 'claude' ? claudeUsage(lines) : codexUsage(lines);
+const foldAll = (fold, lines) => {
+  for (const l of lines) fold.add(l);
+  return fold.result();
+};
+export const claudeUsage = (lines) => foldAll(claudeUsageFold(), lines);
+export const codexUsage = (lines) => foldAll(codexUsageFold(), lines);
+
+// Reads the whole file once, in pieces, then only what was appended since.
+// Reading just its end undercounted the output of a long session.
+const CHUNK = 4 << 20;
+const folds = new Map(); // path -> { agent, ino, offset, fold }
+const FOLDS_KEPT = 500;
+const reading = new Map(); // path -> the read in progress; reads of one file take turns
+export function usageFor(agent, path) {
+  const next = (reading.get(path) || Promise.resolve()).catch(() => {}).then(() => readUsage(agent, path));
+  reading.set(path, next);
+  next.finally(() => { if (reading.get(path) === next) reading.delete(path); }).catch(() => {});
+  return next;
+}
+async function readUsage(agent, path) {
+  const fh = await open(path, 'r');
+  try {
+    const { size, ino } = await fh.stat();
+    let st = folds.get(path);
+    if (!st || st.agent !== agent || st.ino !== ino || size < st.offset) {
+      st = { agent, ino, offset: 0, fold: agent === 'claude' ? claudeUsageFold() : codexUsageFold() };
+    }
+    folds.delete(path);
+    folds.set(path, st);
+    if (folds.size > FOLDS_KEPT) folds.delete(folds.keys().next().value);
+    let carry = Buffer.alloc(0);
+    let pos = st.offset;
+    while (pos < size) {
+      const buf = Buffer.alloc(Math.min(CHUNK, size - pos));
+      const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
+      if (!bytesRead) break;
+      pos += bytesRead;
+      const data = carry.length ? Buffer.concat([carry, buf.subarray(0, bytesRead)]) : buf.subarray(0, bytesRead);
+      const cut = data.lastIndexOf(10); // only whole lines; the rest waits for its newline
+      if (cut < 0) {
+        carry = Buffer.from(data);
+        continue;
+      }
+      for (const line of data.subarray(0, cut).toString('utf8').split('\n')) {
+        if (!line) continue;
+        try {
+          st.fold.add(JSON.parse(line));
+        } catch {
+          /* torn write */
+        }
+      }
+      carry = Buffer.from(data.subarray(cut + 1));
+    }
+    st.offset = pos - carry.length;
+    return st.fold.result();
+  } finally {
+    await fh.close();
+  }
 }
 
 // What a Claude Code transcript ends with, from its last few entries: the

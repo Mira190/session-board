@@ -524,6 +524,9 @@ export function createHub({
   const dirty = new Set();
   const sent = new Map(); // key -> last JSON sent, to drop no-op updates
   const TICK_MS = 120;
+  let tasksAt = -Infinity; // when tasks were last regrouped (performance.now())
+  let tasksCost = 0; // how long that took
+  let tasksOwed = false; // a regroup was skipped and is still to come
   const broadcast = (s) => {
     if (s?.key) dirty.add(s.key);
     // Unknown scope: recheck everything on the board. An archived session left
@@ -532,7 +535,16 @@ export function createHub({
     if (pending) return;
     pending = setTimeout(() => {
       pending = null;
-      for (const key of refreshTasks()) dirty.add(key);
+      // Regrouping looks at every session. On a large board it can take a good
+      // part of a tick, so it runs at most once per ten times its own cost;
+      // a skipped regroup is made up on a later tick.
+      if (performance.now() - tasksAt >= tasksCost * 10) {
+        const t0 = performance.now();
+        for (const key of refreshTasks()) dirty.add(key);
+        tasksAt = performance.now();
+        tasksCost = tasksAt - t0;
+        tasksOwed = false;
+      } else tasksOwed = true;
       const changed = [];
       const removed = [];
       const quotaChanged = dirty.delete('__quota__');
@@ -550,6 +562,7 @@ export function createHub({
         changed.push(v);
       }
       dirty.clear();
+      if (tasksOwed) broadcast({});
       if (!clients.size || (!changed.length && !removed.length && !quotaChanged)) return;
       const live = store.list().filter((x) => !x.archived).map(view);
       const msg = `data: ${JSON.stringify({ now: now(), changed, removed, queue: queueOf(live), rules: rules.length, burn: burn(), quota: allQuota(), accounts: accountsView(live), liveness: livenessView(), cli_versions: cliVersions, suggestions: lessons().suggestions.length })}\n\n`;

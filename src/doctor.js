@@ -172,10 +172,12 @@ export async function localChecks(ctx = {}, checks = LOCAL_CHECKS) {
   return out;
 }
 
-export async function doctor({ url, token, env = process.env, log = console.log, pushTest = false, agents = liveAgents, platform = process.platform, run = sh } = {}) {
+export async function doctor({ url, token, env = process.env, log = console.log, pushTest = false, agents = liveAgents, platform = process.platform, run = sh, timeoutMs = 10_000 } = {}) {
   const headers = { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
   const api = async (path, body) => {
-    const res = await fetch(url + path, body === undefined ? { headers } : { method: 'POST', headers, body: JSON.stringify(body) });
+    // A hub that accepts the connection but never answers must not hang doctor.
+    const signal = AbortSignal.timeout(timeoutMs);
+    const res = await fetch(url + path, body === undefined ? { headers, signal } : { method: 'POST', headers, body: JSON.stringify(body), signal });
     return { ok: res.ok, status: res.status, body: await res.json().catch(() => null) };
   };
   let failed = 0;
@@ -199,12 +201,26 @@ export async function doctor({ url, token, env = process.env, log = console.log,
   log(SECTIONS.hub);
   section = 'hub';
   const up = await api('/api/sessions').catch(() => null);
+  if (up?.status === 401) {
+    fail(`the hub at ${url} refused the token`, token
+      ? 'the token here is not the one the hub was started with; set SESSION_BOARD_TOKEN to that one'
+      : 'the hub was started with a token; set SESSION_BOARD_TOKEN to it here');
+    log('\nThe remaining checks need the hub.');
+    return { failed };
+  }
   if (!up?.ok) {
     fail(`not reachable at ${url}`, 'start it with: session-board up');
     log('\nThe remaining checks need the hub.');
     return { failed };
   }
   pass(`reachable at ${url}`, `${up.body.sessions.length} sessions, ${up.body.queue.length} waiting`);
+  // Claude Code's HTTP hooks send $SESSION_BOARD_TOKEN from the environment
+  // the agent starts in. The bridge and this check read the endpoint file, so
+  // they pass while every HTTP hook report is refused.
+  if (token && env.SESSION_BOARD_TOKEN !== token) {
+    warn(`SESSION_BOARD_TOKEN is ${env.SESSION_BOARD_TOKEN ? 'not the hub\'s token' : 'not set'} in this shell`,
+      'Claude Code sends that variable with each hook; set it to the hub\'s token where your agents start (shell profile), or their reports are refused');
+  }
 
   // A full round trip through the same endpoints the agents use.
   const id = `doctor-${Date.now().toString(36)}`;

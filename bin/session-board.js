@@ -21,30 +21,42 @@ const { parseArgs } = await import('node:util');
 const { homedir, hostname } = await import('node:os');
 const { join } = await import('node:path');
 
-const { values: opt, positionals } = parseArgs({
-  allowPositionals: true,
-  options: {
-    port: { type: 'string', default: process.env.SESSION_BOARD_PORT || '4590' },
-    bind: { type: 'string', default: process.env.SESSION_BOARD_BIND || '127.0.0.1' },
-    db: { type: 'string' },
-    url: { type: 'string' },
-    host: { type: 'string', default: hostname() },
-    days: { type: 'string', default: '7' },
-    sessions: { type: 'string' },
-    triage: { type: 'boolean', default: false },
-    once: { type: 'boolean', default: false },
-    'push-test': { type: 'boolean', default: false },
-    statusline: { type: 'boolean', default: false },
-    'http-only': { type: 'boolean', default: false },
-    'drop-port': { type: 'string' },
-    'drop-bind': { type: 'string', default: '127.0.0.1' },
-    local: { type: 'boolean', default: false },
-    model: { type: 'string' },
-    interval: { type: 'string', default: '20' },
-    'dry-run': { type: 'boolean', default: false },
-    help: { type: 'boolean', short: 'h', default: false },
-  },
-});
+// The hook and statusline commands run inside the agent: an option this
+// version does not know (a config written by a newer one) must not make them
+// fail the agent, so only they read their arguments leniently.
+const quiet = ['hook', 'statusline'].includes(process.argv[2]);
+let parsed;
+try {
+  parsed = parseArgs({
+    allowPositionals: true,
+    strict: !quiet,
+    options: {
+      port: { type: 'string', default: process.env.SESSION_BOARD_PORT || '4590' },
+      bind: { type: 'string', default: process.env.SESSION_BOARD_BIND || '127.0.0.1' },
+      db: { type: 'string' },
+      url: { type: 'string' },
+      host: { type: 'string', default: hostname() },
+      days: { type: 'string', default: '7' },
+      sessions: { type: 'string' },
+      triage: { type: 'boolean', default: false },
+      once: { type: 'boolean', default: false },
+      'push-test': { type: 'boolean', default: false },
+      statusline: { type: 'boolean', default: false },
+      'http-only': { type: 'boolean', default: false },
+      'drop-port': { type: 'string' },
+      'drop-bind': { type: 'string', default: '127.0.0.1' },
+      local: { type: 'boolean', default: false },
+      model: { type: 'string' },
+      interval: { type: 'string', default: '20' },
+      'dry-run': { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+  });
+} catch (err) {
+  console.error(`${err.message}\nsession-board --help lists the commands and options.`);
+  process.exit(1);
+}
+const { values: opt, positionals } = parsed;
 const [cmd, arg] = positionals;
 
 const HELP = `session-board — one place for all your coding-agent sessions
@@ -342,11 +354,13 @@ async function main() {
   // tunnel carries that to this hub. No relay service, nothing exposed.
   if (cmd === 'remote') {
     if (!arg) throw new Error('usage: session-board remote <ssh-host>');
-    const { plan } = await import('../src/install.js');
+    const { remoteHooks } = await import('../src/install.js');
     const { spawn } = await import('node:child_process');
     const port = opt.port;
-    const snippet = JSON.stringify(plan('claude', {}, { url: `http://127.0.0.1:${port}`, host: arg, httpOnly: true }).hooks);
+    const { token } = await endpoint();
+    const snippet = JSON.stringify(remoteHooks({ port, host: arg, token }));
     console.log(`On ${arg}, merge this into ~/.claude/settings.json under "hooks" (it only posts to its own localhost:${port}):\n\n${snippet}\n`);
+    if (token) console.log(`This hub requires a token: on ${arg}, set SESSION_BOARD_TOKEN to the same value in the environment Claude Code starts in.\n`);
     console.log(`Opening the tunnel: ${arg}:${port} -> this hub. Leave this running; Ctrl+C to stop.`);
     console.log('From here you can see those sessions and approve or answer their requests. Replying, diffs and PR status need the files, so they stay on that machine.\n');
     for (;;) {

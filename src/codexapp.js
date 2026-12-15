@@ -129,8 +129,11 @@ export async function reviewHooks(host, approved, options) {
     return { path, command: expected[0][1][0].hooks[0].command, hooks, digest, pending: pending.length };
   } finally { c.close(); }
 }
-function client({ command = 'codex', daemon = false, launch = spawn } = {}, review) {
-  const child = launch(command, daemon ? ['app-server', 'proxy'] : ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'] });
+function client({ command = 'codex', daemon = false, launch = spawn, platform = process.platform } = {}, review) {
+  // On Windows `codex` is an npm .cmd shim, which only starts through a
+  // shell. The arguments are fixed, so that is safe here (a full path given
+  // instead is started as it is).
+  const child = launch(command, daemon ? ['app-server', 'proxy'] : ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'], shell: platform === 'win32' && command === 'codex', windowsHide: true });
   let next = 1;
   const waiting = new Map();
   let closed = false;

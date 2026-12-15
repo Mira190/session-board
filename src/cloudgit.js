@@ -19,13 +19,33 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: `${process.env.GIT_SSH_COMMAND || 'ssh'} -o BatchMode=yes`, GCM_INTERACTIVE: 'never' };
+// Never ask for a password: background fetches have no one to answer. ssh is
+// told the same with BatchMode, added to the user's own ssh command (from
+// GIT_SSH_COMMAND or core.sshCommand) so a key or program they chose there is
+// still used. GIT_SSH names a program git runs as it is, so it is left alone.
+export function sshCommand(env = process.env, configured = '') {
+  if (env.GIT_SSH) return null;
+  const cmd = env.GIT_SSH_COMMAND || configured || 'ssh';
+  return /plink/i.test(cmd) ? `${cmd} -batch` : `${cmd} -o BatchMode=yes`;
+}
+let ENV = null;
+async function gitEnv() {
+  if (ENV) return ENV;
+  const configured = process.env.GIT_SSH_COMMAND || process.env.GIT_SSH ? '' : await new Promise((resolve) =>
+    execFile('git', ['config', '--get', 'core.sshCommand'], { cwd: tmpdir(), timeout: 5000 }, (err, out) => resolve(err ? '' : out.trim())));
+  const ssh = sshCommand(process.env, configured);
+  ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...(ssh ? { GIT_SSH_COMMAND: ssh } : {}) };
+  return ENV;
+}
 // -> stdout, or null on failure. `okCodes` are exit codes that are answers, not errors.
-const git = (args, cwd, { okCodes = [], timeout = 90_000 } = {}) => new Promise((resolve) =>
-  execFile('git', args, { cwd, env: ENV, timeout, maxBuffer: 32 << 20 }, (err, out) => resolve(err && !okCodes.includes(err.code) ? null : out)));
+const git = async (args, cwd, { okCodes = [], timeout = 90_000 } = {}) => {
+  const env = await gitEnv();
+  return new Promise((resolve) =>
+    execFile('git', args, { cwd, env, timeout, maxBuffer: 32 << 20 }, (err, out) => resolve(err && !okCodes.includes(err.code) ? null : out)));
+};
 
 export const PREFIX = process.env.SESSION_BOARD_CLOUD_BRANCHES || 'claude/';
 const NEAR_TIP = 5;

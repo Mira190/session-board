@@ -9,7 +9,7 @@ import { reduce, sessionKey } from './reduce.js';
 // A snapshot is only as good as the code that folded it. Its version is the
 // hash of the reducer and of this file, so any change to how events are folded
 // makes older snapshots unusable and the next start replays the whole log.
-const SNAPSHOT_FORMAT = 1;
+const SNAPSHOT_FORMAT = 2; // 2: one row per session, only changed ones rewritten
 export const SNAPSHOT_VERSION = (() => {
   const h = createHash('sha256').update(String(SNAPSHOT_FORMAT));
   for (const f of ['./reduce.js', './store.js']) h.update(readFileSync(new URL(f, import.meta.url)));
@@ -55,6 +55,13 @@ export class Store {
         ts INTEGER NOT NULL,
         body TEXT NOT NULL
       );
+      -- The sessions of that snapshot, one row each, so a save rewrites only
+      -- the ones that changed (most are archived and never change again).
+      CREATE TABLE IF NOT EXISTS snapshot_sessions (
+        key TEXT PRIMARY KEY,
+        pos INTEGER NOT NULL, -- order of first appearance, as a replay has it
+        body TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS dismissed_suggestions (
         id TEXT PRIMARY KEY,
         created INTEGER NOT NULL
@@ -77,6 +84,8 @@ export class Store {
     this.seqs = new Map(); // `${session}|${source}` -> highest sequence accepted
     this.lastId = 0; // newest event folded into `sessions`
     this.unsaved = 0; // events folded since the last snapshot
+    this.changed = new Set(); // sessions whose snapshot row is out of date
+    this.rewriteAll = false; // the snapshot rows belong to another fold: replace them all
     this.listeners = new Set();
     this.load();
   }
@@ -89,7 +98,10 @@ export class Store {
       const row = this.db.prepare('SELECT version, last_id, body FROM snapshot WHERE id = 1').get();
       if (row && row.version === this.version) {
         const body = JSON.parse(row.body);
-        if (Array.isArray(body.sessions) && Array.isArray(body.seqs)) snap = { lastId: row.last_id, ...body };
+        if (Array.isArray(body.seqs)) {
+          const sessions = this.db.prepare('SELECT body FROM snapshot_sessions ORDER BY pos').all().map((r) => JSON.parse(r.body));
+          snap = { lastId: row.last_id, seqs: body.seqs, sessions };
+        }
       }
     } catch {
       snap = null; // unreadable: the log is still there
@@ -104,6 +116,8 @@ export class Store {
   // Replay the whole log, ignoring any snapshot. This is what a snapshot must
   // always agree with.
   rebuild() {
+    this.rewriteAll = true;
+    this.changed.clear();
     this.sessions = new Map();
     this.seqs = new Map();
     this.lastId = 0;
@@ -128,6 +142,7 @@ export class Store {
       // never stop the board from starting.
       try {
         this.sessions.set(key, reduce(this.sessions.get(key), ev));
+        this.changed.add(key);
       } catch {
         this.skipped = (this.skipped || 0) + 1;
       }
@@ -138,11 +153,30 @@ export class Store {
     return n;
   }
 
+  // Only the sessions changed since the last save are written: with
+  // thousands of archived sessions a full rewrite blocked the hub for a
+  // noticeable moment every few thousand events. One transaction, so a crash
+  // leaves the old snapshot or the new one, never half of each.
   saveSnapshot() {
     if (!this.lastId) return false;
-    const body = JSON.stringify({ sessions: [...this.sessions.values()], seqs: [...this.seqs] });
-    this.db.prepare('INSERT OR REPLACE INTO snapshot (id, version, last_id, ts, body) VALUES (1, ?, ?, ?, ?)')
-      .run(this.version, this.lastId, Date.now(), body);
+    this.db.exec('BEGIN');
+    try {
+      if (this.rewriteAll) this.db.exec('DELETE FROM snapshot_sessions');
+      const put = this.db.prepare('INSERT OR REPLACE INTO snapshot_sessions (key, pos, body) VALUES (?, ?, ?)');
+      let pos = 0;
+      for (const [key, s] of this.sessions) {
+        if (this.rewriteAll || this.changed.has(key)) put.run(key, pos, JSON.stringify(s));
+        pos++;
+      }
+      this.db.prepare('INSERT OR REPLACE INTO snapshot (id, version, last_id, ts, body) VALUES (1, ?, ?, ?, ?)')
+        .run(this.version, this.lastId, Date.now(), JSON.stringify({ seqs: [...this.seqs] }));
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    this.changed.clear();
+    this.rewriteAll = false;
     this.unsaved = 0;
     return true;
   }
@@ -183,6 +217,7 @@ export class Store {
     }
     this.record(ev.ts, key, ev.type, JSON.stringify(ev));
     this.sessions.set(key, next);
+    this.changed.add(key);
     for (const fn of this.listeners) fn(next, prev, ev);
     if (this.unsaved >= this.snapshotEvery) this.saveSnapshot();
     return next;
