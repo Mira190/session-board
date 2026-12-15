@@ -3,17 +3,43 @@ import { promisify } from 'node:util';
 import { pipeline } from 'node:stream/promises';
 import { createInterface } from 'node:readline';
 import { isAbsolute, dirname, join, basename } from 'node:path';
-import { lstat, readlink, realpath, mkdtemp, unlink, rmdir } from 'node:fs/promises';
+import { lstat, readlink, realpath, mkdtemp, unlink, rmdir, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { agy, agentEnv, deliveryEnv } from './connections.js';
+import { agy, agentEnv, deliveryEnv, viaShell } from './connections.js';
 
 const exec = promisify(execFile);
 const env = { ...agentEnv('git'), GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0',
   GIT_AUTHOR_NAME: 'Session Board', GIT_COMMITTER_NAME: 'Session Board',
   GIT_AUTHOR_EMAIL: 'preview@localhost', GIT_COMMITTER_EMAIL: 'preview@localhost' };
-const git = async (cwd, ...args) => (await exec('git', ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'),
-  '-c', 'core.fsmonitor=false', ...args], { cwd, env, windowsHide: true, timeout: 30000, maxBuffer: 2 << 20 })).stdout.trimEnd();
+const SAFE = ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), '-c', 'core.fsmonitor=false'];
+const gitWith = async (extra, cwd, ...args) => (await exec('git', [...SAFE, ...args],
+  { cwd, env: { ...env, ...extra }, windowsHide: true, timeout: 30000, maxBuffer: 2 << 20 })).stdout.trimEnd();
+const git = (cwd, ...args) => gitWith({}, cwd, ...args);
+
+// The git directory a run's worktree really belongs to, found from the
+// repository it was made from and never from the worktree itself. An agent
+// working there can replace its .git with one of its own whose config runs a
+// command of its choosing (a filter, a pager, an ssh command); every git call
+// the board makes in a worktree goes through this, so it never reads that.
+export async function worktreeGit(run) {
+  if (!run?.folder || !run.name?.startsWith('session-board/')) throw new Error('Worktree or branch changed');
+  const folder = await realpath(run.folder);
+  const repo = run.repo || folder.replace(/-sb-[0-9a-f]{12}$/, '');
+  if (repo === folder) throw new Error('Worktree or branch changed');
+  const common = await realpath(await git(await repository(repo), 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const own = join(folder, '.git');
+  for (const id of await readdir(join(common, 'worktrees')).catch(() => [])) {
+    const dir = join(common, 'worktrees', id);
+    const back = (await readFile(join(dir, 'gitdir'), 'utf8').catch(() => '')).trim();
+    if (back && (back === own || (basename(back) === '.git' && await realpath(dirname(back)).catch(() => null) === folder))) {
+      const pin = { GIT_DIR: dir, GIT_WORK_TREE: folder };
+      if (await gitWith(pin, folder, 'symbolic-ref', '--short', 'HEAD').catch(() => null) !== run.name) throw new Error('Worktree or branch changed');
+      return { folder, dir, pin, git: (...args) => gitWith(pin, folder, ...args) };
+    }
+  }
+  throw new Error('Worktree or branch changed');
+}
 
 export async function repository(path) {
   if (typeof path !== 'string' || !isAbsolute(path) || /^[\\/]{2}/.test(path)) throw new Error('Local absolute path required');
@@ -92,10 +118,10 @@ export async function dockerRuntime() {
 }
 
 // Stream a Git export into an ephemeral container. No host mount, credentials or dependency downloads.
-export async function testTree({ cwd, tree }) {
+export async function testTree({ cwd, tree, pin = {} }) {
   const { docker, imageId } = await dockerRuntime();
   const opts = { timeout: 125000, windowsHide: true, maxBuffer: 4 << 20 };
-  const archive = exec('git', ['archive', '--format=tar', tree], { ...opts, cwd, env, maxBuffer: 64 << 20 });
+  const archive = exec('git', [...SAFE, 'archive', '--format=tar', tree], { ...opts, cwd, env: { ...env, ...pin }, maxBuffer: 64 << 20 });
   const runner = exec('docker', [...docker, 'run', '--rm', '-i', '--pull=never', '--network=none', '--read-only',
     '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=128', '--memory=1g', '--cpus=2',
     '--tmpfs', '/tmp:rw,exec,size=512m', '--user=node', '--workdir=/tmp', imageId,
@@ -119,8 +145,17 @@ export async function newWorkspace(path, branch, expected) {
   const id = randomUUID();
   const folder = join(dirname(cwd), basename(cwd) + '-sb-' + id.slice(0, 12));
   const name = 'session-board/' + id;
-  await git(cwd, 'worktree', 'add', '-b', name, folder, sha);
-  return { folder, name, sha, base: branch };
+  try {
+    // Checking out a large repository can take minutes.
+    await exec('git', [...SAFE, 'worktree', 'add', '-b', name, folder, sha], { cwd, env, windowsHide: true, timeout: 600000, maxBuffer: 2 << 20 });
+  } catch (err) {
+    // Git may have made the branch before the checkout failed: leave nothing behind.
+    await git(cwd, 'worktree', 'remove', '--force', folder).catch(() => {});
+    await git(cwd, 'worktree', 'prune').catch(() => {});
+    await git(cwd, 'update-ref', '-d', 'refs/heads/' + name, sha).catch(() => {});
+    throw err;
+  }
+  return { folder, name, sha, base: branch, repo: cwd };
 }
 
 // Undo a newWorkspace whose run never started. Git refuses if anything was written there.
@@ -133,21 +168,19 @@ export async function dropWorkspace(path, { folder, name, sha }) {
 
 // Build an immutable candidate from the working files without disturbing the user's index.
 export async function candidate(run, includeDiff = false) {
-  const info = await inspect(run.folder);
-  if (info.cwd !== run.folder || info.current !== run.name || !run.name.startsWith('session-board/')) throw new Error('Worktree or branch changed');
+  const wt = await worktreeGit(run);
+  const head = await wt.git('rev-parse', '--verify', 'HEAD');
   const dir = await mkdtemp(join(tmpdir(), 'sb-index-'));
   const index = join(dir, 'index');
-  const isolated = async args => (await exec('git', ['-c','core.fsmonitor=false',...args], {
-    cwd:run.folder, env:{ ...env, GIT_INDEX_FILE:index }, timeout:30000, windowsHide:true,
-  })).stdout.trim();
+  const isolated = async args => (await gitWith({ ...wt.pin, GIT_INDEX_FILE:index }, wt.folder, ...args)).trim();
   try {
     await isolated(['read-tree','HEAD']);
     await isolated(['add','-A','--','.']);
     const tree = await isolated(['write-tree']);
-    const changes = await changesSince(run.folder, run.sha, tree);
-    const result = { tree, head:info.tips[run.name], changes:changes.slice(-4000) };
+    const changes = await wt.git('diff', '--no-ext-diff', '--no-textconv', '--stat', run.sha, tree, '--');
+    const result = { tree, head, changes:changes.slice(-4000) };
     if (includeDiff) {
-      const patch = await git(run.folder,'diff','--no-ext-diff','--no-textconv','--no-color',run.sha,tree,'--')
+      const patch = await wt.git('diff','--no-ext-diff','--no-textconv','--no-color',run.sha,tree,'--')
         .catch(err => { if (err.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw err; });
       if (patch && patch.length <= 32000 && !/^Binary files .* differ$/m.test(patch)) result.patch = patch;
     }
@@ -172,47 +205,50 @@ export async function localTests(cwd) {
 
 // Only the generated branch of an exited run can be published. Never infer permission from task status.
 export async function publication(run, request) {
-  const cwd = await repository(run.folder);
-  const { current, tips, dirty } = await inspect(cwd);
-  if (current !== run.name || !current.startsWith('session-board/')) throw new Error('Worktree branch changed');
-  const head = tips[current];
-  const status = await git(cwd, 'status', '--porcelain', '--untracked-files=all');
-  const untracked = (await git(cwd, 'ls-files', '--others', '--exclude-standard', '-z')).split('\0').filter(Boolean);
-  const diff = await git(cwd, 'diff', '--no-ext-diff', '--no-textconv', '--cached', '--binary', 'HEAD', '--');
-  const unstaged = await git(cwd, 'diff', '--no-ext-diff', '--no-textconv', '--binary', '--');
-  const remote = await git(cwd, 'remote', 'get-url', '--push', '--all', 'origin').catch(() => '');
+  const wt = await worktreeGit(run);
+  const cwd = wt.folder;
+  const current = run.name;
+  const head = await wt.git('rev-parse', '--verify', 'HEAD');
+  const status = await wt.git('status', '--porcelain', '--untracked-files=all');
+  const dirty = !!status;
+  const untracked = (await wt.git('ls-files', '--others', '--exclude-standard', '-z')).split('\0').filter(Boolean);
+  const diff = await wt.git('diff', '--no-ext-diff', '--no-textconv', '--cached', '--binary', 'HEAD', '--');
+  const unstaged = await wt.git('diff', '--no-ext-diff', '--no-textconv', '--binary', '--');
+  const remote = await wt.git('remote', 'get-url', '--push', '--all', 'origin').catch(() => '');
   const repo = /^(?:https:\/\/github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?$/.exec(remote)?.[1];
   const content = [];
   for (const file of untracked) {
     const path = join(cwd, file);
     const stat = await lstat(path);
     if (!stat.isFile() && !stat.isSymbolicLink()) throw new Error('Review nested repositories or special files in Git first');
-    content.push([file, stat.mode, stat.isSymbolicLink() ? await readlink(path) : await git(cwd, 'hash-object', '--no-filters', '--', file)]);
+    content.push([file, stat.mode, stat.isSymbolicLink() ? await readlink(path) : await wt.git('hash-object', '--no-filters', '--', file)]);
   }
   const revision = createHash('sha256').update(JSON.stringify([head, status, diff, unstaged, remote, content])).digest('hex');
-  const changes = await changesSince(cwd, run.sha, head);
+  const changes = await wt.git('diff', '--no-ext-diff', '--no-textconv', '--stat', run.sha, head, '--');
   if (!request.operation) return { revision, head, status, diff, unstaged, changes, repo, dirty, untracked };
   if (request.revision !== revision) throw new Error('Workspace changed. Review it again');
-  const options = { cwd, windowsHide: true, timeout: 60000, env: { ...agentEnv('git'), GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1' } };
+  // The human's own identity and credentials, the pinned git directory, and
+  // no hooks: what is committed and pushed is what was reviewed.
+  const options = { cwd, windowsHide: true, timeout: 60000, env: { ...agentEnv('git'), ...wt.pin, GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1' } };
   if (request.operation === 'stage' && unstaged) {
-    await exec('git', ['add', '-u', '--', '.'], options);
+    await exec('git', [...SAFE, 'add', '-u', '--', '.'], options);
     return { ok: true };
   }
   if (request.operation === 'add' && untracked.includes(request.file)) {
-    await exec('git', ['--literal-pathspecs', 'add', '--', request.file], options);
+    await exec('git', [...SAFE, '--literal-pathspecs', 'add', '--', request.file], options);
     return { ok: true };
   }
   if (request.operation === 'commit' && diff && typeof request.message === 'string' && request.message.trim() && request.message.length <= 500) {
-    await exec('git', ['commit', '-m', request.message], options);
+    await exec('git', [...SAFE, 'commit', '-m', request.message], options);
     return { ok: true };
   }
   if (!repo || dirty || !changes || !run.base || run.base.startsWith('-')) throw new Error('Need clean worktree, changes and a GitHub origin');
   if (request.operation === 'push') {
-    await exec('git', ['push', remote, head + ':refs/heads/' + current], options);
+    await exec('git', [...SAFE, 'push', remote, head + ':refs/heads/' + current], options);
     return { ok: true };
   }
   if (request.operation === 'draft') {
-    const tip = await git(cwd, 'ls-remote', remote, 'refs/heads/' + current);
+    const tip = await wt.git('ls-remote', remote, 'refs/heads/' + current);
     if (tip.split('\t')[0] !== head) throw new Error('Push the reviewed version first');
     const { stdout } = await exec('gh', ['pr', 'create', '--repo', repo, '--draft', '--base', run.base, '--head', current, '--fill'], options);
     return { url: stdout.trim() };
@@ -227,7 +263,7 @@ export async function checkProvider(agent) {
     return;
   }
   if (!['claude', 'codex'].includes(agent)) throw new Error('Unsupported provider');
-  await exec(agent, ['--version'], { timeout: 8000, windowsHide: true });
+  await exec(agent, ['--version'], { timeout: 8000, windowsHide: true, shell: viaShell(agent) });
 }
 
 export function startAgent(agent, prompt, cwd, finished, { model, review, thread, auto, onUsage }, started, launch = spawn) {
@@ -236,9 +272,13 @@ export function startAgent(agent, prompt, cwd, finished, { model, review, thread
       '--tools',review ? 'Read,Glob,Grep' : 'Read,Glob,Grep,Edit,Write','--permission-mode',review ? 'plan' : 'acceptEdits']
     : agent === 'claude' ? ['-p', ...(review ? ['--permission-mode', 'plan'] : [])]
     : ['exec', '--sandbox', review ? 'read-only' : 'workspace-write'];
+  // Both can reach a Windows shell (see viaShell): only plain names pass.
+  if (model && !/^[a-zA-Z0-9][\w.:/-]{0,119}$/.test(model)) throw new Error('Invalid model');
+  if (thread && !/^[\w-]{1,80}$/.test(thread)) throw new Error('Invalid thread');
   if (model) args.push('--model', model);
   if (agent === 'codex') args.push('--json', ...(thread ? ['resume', thread] : []), '-');
-  const child = launch(agent === 'agy' ? agy : agent, args, { cwd, env:deliveryEnv(agent), windowsHide: true, detached:process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
+  const bin = agent === 'agy' ? agy : agent;
+  const child = launch(bin, args, { cwd, env:deliveryEnv(agent), windowsHide: true, detached:process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'], shell: viaShell(bin) });
   let output = '';
   const append = data => { output = (output + data).slice(-6000); };
   let reply = '';
@@ -286,11 +326,21 @@ export function startAgent(agent, prompt, cwd, finished, { model, review, thread
   child.stdin.on('error', () => {});
   child.stdin.end(agent === 'agy' ? JSON.stringify({ event:'user', message:{ content:prompt } }) + '\n' : prompt);
   child.on('error', err => append(err.message));
+  // 'close' waits for every holder of the agent's output to let go. Something
+  // it started in the background can hold it for ever: once the agent itself
+  // has exited, give that a few seconds, then stop listening.
+  let closed = false;
+  child.once('exit', () => setTimeout(() => {
+    if (!closed) { child.stdout?.destroy(); child.stderr?.destroy(); }
+  }, 5000).unref());
+  child.once('close', () => { closed = true; });
   child.once('close', (code,signal) => finished(code === 0 && success && (!(auto || agent==='claude') || !!reply.trim()),
     code === 0 && success && reply ? reply : failure || (signal && agent + ' stopped: ' + signal) ||
       output.split(/\r?\n/).filter(line=>!/^\S+\s+WARN\s/.test(line)).join('\n').trim() || reply || agent + ' returned no result'));
   return () => {
-    if (!child.pid || child.exitCode != null || child.signalCode != null) return;
+    // The agent may have exited while what it started still runs: stop the
+    // whole group until the run is really over.
+    if (!child.pid || closed) return;
     if (process.platform === 'win32') {
       execFile('taskkill.exe', ['/PID',String(child.pid),'/T','/F'], { windowsHide:true }, err => {
         if (err && child.exitCode == null) child.kill();

@@ -356,8 +356,11 @@ async function main() {
     if (!arg) throw new Error('usage: session-board remote <ssh-host>');
     const { remoteHooks } = await import('../src/install.js');
     const { spawn } = await import('node:child_process');
-    const port = opt.port;
-    const { token } = await endpoint();
+    // The hub that is running, not the default, unless a port was asked for.
+    const { url, token } = await endpoint();
+    const asked = process.argv.some((a) => a === '--port' || a.startsWith('--port=')) || process.env.SESSION_BOARD_PORT;
+    const port = String((!asked && (() => { try { return new URL(url).port; } catch { return ''; } })()) || opt.port);
+    if (!/^\d{1,5}$/.test(port)) throw new Error(`not a port: ${port}`);
     const snippet = JSON.stringify(remoteHooks({ port, host: arg, token }));
     console.log(`On ${arg}, merge this into ~/.claude/settings.json under "hooks" (it only posts to its own localhost:${port}):\n\n${snippet}\n`);
     if (token) console.log(`This hub requires a token: on ${arg}, set SESSION_BOARD_TOKEN to the same value in the environment Claude Code starts in.\n`);
