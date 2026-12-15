@@ -85,6 +85,19 @@ result closed several ways around the board's own promises.
 - Keys typed for a reply that disappears under the cursor (a permission
   request arrived) no longer reach the page's a/d/e shortcuts, and focus no
   longer jumps to the next session's look-alike Allow button.
+- The learner no longer records a refused command as approved in the
+  terminal when a parallel call of the same tool finishes: its slimmed read of
+  tool runs now keeps the call's id and input.
+- A rule for a kind of command can no longer start with a wrapper that runs
+  whatever follows (timeout, nice, nohup, stdbuf, command, sudo …), a two-word
+  launcher (npm exec, pnpm/yarn dlx, uv run …) or any interpreter (dash, ksh,
+  pwsh, python3.12 …), and the learner no longer proposes one. Saved rules of
+  that shape stop matching.
+- A rule on a tool other than Claude's own covers only a call that carries
+  nothing but the field the rule names, so options it never showed (an
+  environment, a working folder) can't ride along.
+- A permission request that arrived out of order and was not applied is
+  answered at once instead of being held for minutes where nobody could see it.
 
 ### Fixed
 
@@ -189,6 +202,21 @@ result closed several ways around the board's own promises.
   (arrow keys move between line numbers); between phone and desktop widths
   opening a session scrolls it into view; a page left open forgets sessions
   that are gone and keeps loaded diffs for the 40 most recently opened.
+- Delivery: local tests run on a fresh copy of exactly the checked tree, so
+  files Git ignores in the worktree (build output, .env) can't make a candidate
+  pass; installed dependencies are linked in, and npm workspace packages point
+  at their checked-in copy. Stopping a run, or shutting down, stops the tests
+  and every process they started, and removes the copy; copies left by a board
+  that was killed are swept an hour later.
+- Delivery: a container test streams the repository instead of buffering it,
+  so trees over 64 MB work, and a container that fails is reported as such
+  rather than as a broken pipe.
+- Delivery: shutting down while a worktree is being made stops the checkout,
+  starts no agent and leaves no worktree, branch or half-written folder; the
+  board waits up to 8 s for that before saving and exiting, and a request still
+  waiting at shutdown writes nothing. Ctrl-C no longer reaches git directly.
+- Installing hooks into a settings file that is a link (from a dotfiles
+  manager) writes the file it points to and keeps the link.
 
 ## 0.1.0
 

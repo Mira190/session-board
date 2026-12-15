@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
-import { inspect, preview, fresh, newWorkspace, dropWorkspace, checkProvider, startAgent, testTree, publication, candidate, dockerRuntime, worktreeGit } from './workspaces.js';
+import { inspect, preview, fresh, newWorkspace, dropWorkspace, checkProvider, startAgent, testTree, publication, candidate, dockerRuntime, worktreeGit, sweepTemp } from './workspaces.js';
 import { agents, drive, rank } from './workflow.js';
 
 function requireThat(condition, message, status = 400) {
@@ -32,6 +32,7 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
   // Older node:sqlite has no isOpen, so the center keeps its own flag.
   let closed = false;
   const launching = new Set();
+  sweepTemp().catch(() => {});
   const gone = () => closed || db.isOpen === false;
   const runs = () => list('runs').map(r => active.has(r.id) || !['starting','running','pausing','stopping'].includes(r.status) ? r : { ...r, status: 'unknown' });
   async function pool(ids) {
@@ -57,6 +58,8 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
     return task;
   }
   function save(task) {
+    // A request that was still waiting (on a provider check, say) when the board shut down writes nothing.
+    requireThat(!gone(), 'Stopped because session-board shut down', 409);
     task.rev++;
     task.updated = now();
     db.prepare('INSERT OR REPLACE INTO deliveries VALUES (?,?)').run(task.id, JSON.stringify(task));
@@ -454,6 +457,7 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
       } else await providers.checkProvider(body.agent);
       current(body);
       ready();
+      requireThat(!gone(), 'Stopped because session-board shut down', 409);
       requireThat(active.size < maxActive, 'Eight launches already active', 409);
       if (auto) requireThat(!runs().some(r=>r.task===task.id && r.auto && (active.has(r.id) || r.status==='scheduled')), 'Workflow already active',409);
       const run = { id: randomUUID(), task: task.id, agent: body.agent, model, review: body.review === true, at: now(), status: 'starting', prompt, ...config };
@@ -472,6 +476,7 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
           const {tree,head,changes} = await candidate(run);
           requireThat(head===run.sha && !changes,'Workspace changed',409);
           run.initial = {tree,head};
+          requireThat(!abort.signal.aborted && !gone(), 'Stopped because session-board shut down', 409);
         }
         requireThat(read(task.id).rev === task.rev, 'Task changed during launch', 409);
         ready();
@@ -529,7 +534,7 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
   }
   function settled() {
     let timer;
-    const limit = new Promise(ok => { timer = setTimeout(ok, 10000); timer.unref?.(); });
+    const limit = new Promise(ok => { timer = setTimeout(ok, 8000); timer.unref?.(); });
     return Promise.race([Promise.allSettled([...launching]), limit]).finally(() => clearTimeout(timer));
   }
   return { snapshot, action, dispatch, resume, tick, close };

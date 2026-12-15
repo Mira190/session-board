@@ -167,7 +167,7 @@ export async function drive(r, ctx) {
       if (!before.changes) throw new Error('No changes to validate');
       if (r.rejected === before.tree) throw new Error('Repair did not change the failed candidate');
       save(r);
-      const result = await (ctx.test || (r.runner === 'docker' ? async () => testTree({ cwd:r.folder, tree:before.tree, pin:(await worktreeGit(r)).pin }) : () => localTests(r, before.tree)))(r);
+      const result = await (ctx.test || (r.runner === 'docker' ? async () => testTree({ cwd:r.folder, tree:before.tree, pin:(await worktreeGit(r)).pin, signal:ctx.signal }) : () => localTests(r, before.tree, ctx.signal)))(r);
       guard();
       const after = await check(r);
       if (after.tree !== before.tree || after.head !== before.head) throw new Error('Files changed during tests');

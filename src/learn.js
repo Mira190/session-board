@@ -88,6 +88,8 @@ export function decisions(events) {
         // The tool ran, so whatever asked about it was answered in the terminal.
         // Only the call it was about: a parallel call of the same tool says
         // nothing about this request.
+        // With neither the call's id nor its input there is no telling which request it was.
+        if (!d.use && d.input === undefined) break;
         const i = finishedRequest(list(k), d, (r) => summarizeToolInput(d.tool, d.input, r.kind === 'permission' ? Infinity : undefined));
         if (i >= 0) settle(k, i, list(k)[i].kind === 'question' ? 'answer' : 'allow', 'terminal', ev.ts);
         break;

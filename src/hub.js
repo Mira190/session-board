@@ -25,6 +25,13 @@ import { ruleMatches, ruleProblem, stemOf } from './rules.js';
 const BASH_KEYS = new Set(['command', 'description', 'timeout', 'run_in_background']);
 const plainCall = (tool, input) => !(input && typeof input === 'object' && (input.dangerouslyDisableSandbox ||
   (tool === 'Bash' && Object.keys(input).some((k) => !BASH_KEYS.has(k)))));
+// Claude's own tools: what a rule names (the file, the address) is what matters,
+// and the rest of their input is content. Any other tool (an MCP server's, say)
+// may take options a rule never sees, so a rule covers only a call with nothing
+// but the one field the card shows.
+const DETAIL_TOOLS = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'NotebookRead', 'WebFetch', 'WebSearch', 'Glob', 'Grep', 'LS']);
+const ruleCall = (tool, input) => plainCall(tool, input) && (typeof input !== 'object' || input === null ||
+  tool === 'Bash' || DETAIL_TOOLS.has(tool) || Object.keys(input).length <= 1);
 const DECISION_TYPE = /^(human\.|rule\.|request\.resolved$|reply\.|task\.assigned$|triage\.noted$)/;
 import { createNotifier, testPush } from './notify.js';
 import { createSettings } from './settings.js';
@@ -794,14 +801,17 @@ export function createHub({
     const s = ingest([event]);
     if (!s) return json(res, 200, {});
     const asked = s.requests.find((r) => r.id === id);
+    // Not on the board (it arrived out of order and was not applied): nobody
+    // could answer it there, so the agent asks in its own way at once.
+    if (!asked) return json(res, 200, {});
     // Rules are matched against the whole command, not the clipped summary the
     // card shows: otherwise anything past the cut would ride along unseen.
-    const detail = asked ? fullDetail(asked.tool, input, asked.detail) : null;
+    const detail = fullDetail(asked.tool, input, asked.detail);
     // A rule is about the command. A call that also asks for something the
     // command does not show (to run outside the sandbox, say) is decided by
     // the human each time.
     const plain = plainCall(event.data.tool, input);
-    const standing = plain && asked && rules.some((r) => ruleMatches(r, asked.tool, detail));
+    const standing = ruleCall(event.data.tool, input) && rules.some((r) => ruleMatches(r, asked.tool, detail));
     // "Allow this tool for this session" never covers a command that looks drastic.
     const perSession = plain && event.data.tool && s.auto_allow.includes(event.data.tool) && !isRisky(detail ?? summarizeToolInput(event.data.tool, input, Infinity));
     if (perSession || standing) {
@@ -1826,7 +1836,7 @@ export function createHub({
         // Requests already waiting that the new rule covers are answered now.
         for (const [id, h] of [...held]) {
           const r = store.get(h.key).requests.find((x) => x.id === id);
-          if (r && plainCall(r.tool, h.input) && ruleMatches({ tool, detail, mode }, r.tool, fullDetail(r.tool, h.input, r.detail))) {
+          if (r && ruleCall(r.tool, h.input) && ruleMatches({ tool, detail, mode }, r.tool, fullDetail(r.tool, h.input, r.detail))) {
             release(id, decisionBody('allow'));
             emit(store.get(h.key), 'request.resolved', { id, decision: 'allow', by: 'standing rule' });
           }
