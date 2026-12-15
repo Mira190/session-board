@@ -2058,7 +2058,7 @@ export function createHub({
         closing = true;
         clearInterval(tick);
         clearInterval(deliveryTimer);
-        delivery.close();
+        const deliveryStopped = delivery.close();
         clearInterval(reconciler);
         clearInterval(cloudScanner);
         clearInterval(codexScanner);
@@ -2070,7 +2070,9 @@ export function createHub({
         for (const res of clients) res.end();
         dropBox?.close();
         dropBox?.closeAllConnections?.();
-        server.close(() => {
+        // A launch that was making a worktree still writes its outcome and cleans up first.
+        const serverClosed = new Promise((done) => server.close(done));
+        Promise.all([serverClosed, deliveryStopped]).then(() => {
           store.close();
           ok();
         });

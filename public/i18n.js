@@ -113,6 +113,7 @@ const ZH = {
   'Invalid links': '关联项无效。',
   'Invalid model': '模型名称无效。',
   'Invalid thread': '会话编号无效。',
+  'Stopped because session-board shut down': 'session-board 已关闭，这次启动已停止。',
   'Invalid provider': '代理无效。',
   'Invalid quota wait': '额度等待时间无效。',
   'Invalid text': '文本无效或过长。',

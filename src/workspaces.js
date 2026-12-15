@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import { pipeline } from 'node:stream/promises';
 import { createInterface } from 'node:readline';
 import { isAbsolute, dirname, join, basename } from 'node:path';
-import { lstat, readlink, realpath, mkdtemp, unlink, rmdir, readFile, readdir } from 'node:fs/promises';
+import { lstat, readlink, realpath, mkdtemp, unlink, rmdir, readFile, readdir, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { agy, agentEnv, deliveryEnv, viaShell } from './connections.js';
@@ -117,16 +117,34 @@ export async function dockerRuntime() {
   return { docker, imageId };
 }
 
+// Run a command whose stdout is piped somewhere else. Only the tail of stderr is kept.
+function streamed(cmd, args, { cwd, env: childEnv, timeout }) {
+  const child = spawn(cmd, args, { cwd, env: childEnv, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', d => { stderr = (stderr + d).slice(-4000); });
+  const timer = setTimeout(() => child.kill(), timeout);
+  const done = new Promise((ok, fail) => {
+    child.on('error', err => { clearTimeout(timer); fail(err); });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) ok();
+      else fail(Object.assign(new Error(stderr.trim() || `${cmd} ${signal ? 'killed by ' + signal : 'exited ' + code}`), { code, signal }));
+    });
+  });
+  return { child, done };
+}
+
 // Stream a Git export into an ephemeral container. No host mount, credentials or dependency downloads.
 export async function testTree({ cwd, tree, pin = {} }) {
   const { docker, imageId } = await dockerRuntime();
   const opts = { timeout: 125000, windowsHide: true, maxBuffer: 4 << 20 };
-  const archive = exec('git', [...SAFE, 'archive', '--format=tar', tree], { ...opts, cwd, env: { ...env, ...pin }, maxBuffer: 64 << 20 });
+  // Streamed, never buffered: a repository's tar can be far bigger than any sane maxBuffer.
+  const archive = streamed('git', [...SAFE, 'archive', '--format=tar', tree], { cwd, env: { ...env, ...pin }, timeout: opts.timeout });
   const runner = exec('docker', [...docker, 'run', '--rm', '-i', '--pull=never', '--network=none', '--read-only',
     '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=128', '--memory=1g', '--cpus=2',
     '--tmpfs', '/tmp:rw,exec,size=512m', '--user=node', '--workdir=/tmp', imageId,
     'sh', '-c', 'mkdir repo && cd repo && tar -xf - && timeout 90 node --test --test-reporter=tap'], opts);
-  const [source, run, stream] = await Promise.allSettled([archive, runner, pipeline(archive.child.stdout, runner.child.stdin)]);
+  const [source, run, stream] = await Promise.allSettled([archive.done, runner, pipeline(archive.child.stdout, runner.child.stdin)]);
   if (source.status === 'rejected') throw source.reason;
   if (stream.status === 'rejected') throw stream.reason;
   const result = run.value || run.reason;
@@ -136,7 +154,7 @@ export async function testTree({ cwd, tree, pin = {} }) {
   return { status, output, imageId, tree };
 }
 
-export async function newWorkspace(path, branch, expected) {
+export async function newWorkspace(path, branch, expected, signal) {
   const cwd = await repository(path);
   const { branches, tips } = await inspect(cwd);
   if (!branches.includes(branch)) throw new Error('Select a base branch');
@@ -147,7 +165,7 @@ export async function newWorkspace(path, branch, expected) {
   const name = 'session-board/' + id;
   try {
     // Checking out a large repository can take minutes.
-    await exec('git', [...SAFE, 'worktree', 'add', '-b', name, folder, sha], { cwd, env, windowsHide: true, timeout: 600000, maxBuffer: 2 << 20 });
+    await exec('git', [...SAFE, 'worktree', 'add', '-b', name, folder, sha], { cwd, env, windowsHide: true, timeout: 600000, maxBuffer: 2 << 20, signal });
   } catch (err) {
     // Git may have made the branch before the checkout failed: leave nothing behind.
     await git(cwd, 'worktree', 'remove', '--force', folder).catch(() => {});
@@ -191,16 +209,36 @@ export async function candidate(run, includeDiff = false) {
   }
 }
 
-export async function localTests(cwd) {
-  const testEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
-    /^(path|systemroot|windir|pathext|comspec|temp|tmp|tmpdir|home|userprofile|localappdata|appdata|lang|tz)$/i.test(k)));
-  const result = await exec(process.execPath, ['--test','--test-reporter=tap'], {
-    cwd, env:testEnv, windowsHide:true, timeout:120000, maxBuffer:4 << 20,
-  }).catch(err => err);
-  const output = [result.stdout, result.stderr].join('\n');
-  const status = !(result instanceof Error) && /^# pass [1-9]/m.test(output) ? 'passed'
-    : result.code === 1 && /^# fail [1-9]/m.test(output) ? 'failed' : 'unknown';
-  return { status, output:output.slice(-6000) };
+// Run the project's tests on exactly the given tree, in a fresh copy outside the
+// worktree, so files the agent left there but Git ignores (build output, .env,
+// stray fixtures) can't make a candidate pass. Installed dependencies are the one
+// exception: the worktree's node_modules is linked in when the tree has none.
+export async function localTests(run, tree) {
+  const wt = await worktreeGit(run);
+  const dir = await mkdtemp(join(tmpdir(), 'sb-test-'));
+  const root = join(dir, 'repo');
+  const pin = { ...wt.pin, GIT_INDEX_FILE: join(dir, 'index') };
+  try {
+    await gitWith(pin, wt.folder, 'read-tree', tree);
+    await exec('git', [...SAFE, 'checkout-index', '-a', '--prefix=' + root.replaceAll('\\', '/') + '/'],
+      { cwd: wt.folder, env: { ...env, ...pin }, windowsHide: true, timeout: 600000, maxBuffer: 2 << 20 });
+    const deps = join(wt.folder, 'node_modules');
+    if ((await lstat(deps).catch(() => null))?.isDirectory() && !await lstat(join(root, 'node_modules')).catch(() => null))
+      await symlink(deps, join(root, 'node_modules'), 'junction');
+    const testEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
+      /^(path|systemroot|windir|pathext|comspec|temp|tmp|tmpdir|home|userprofile|localappdata|appdata|lang|tz)$/i.test(k)));
+    const result = await exec(process.execPath, ['--test','--test-reporter=tap'], {
+      cwd: root, env:testEnv, windowsHide:true, timeout:120000, maxBuffer:4 << 20,
+    }).catch(err => err);
+    const output = [result.stdout, result.stderr].join('\n');
+    const status = !(result instanceof Error) && /^# pass [1-9]/m.test(output) ? 'passed'
+      : result.code === 1 && /^# fail [1-9]/m.test(output) ? 'failed' : 'unknown';
+    return { status, output:output.slice(-6000) };
+  } finally {
+    // Take the link away first so removing the copy can never reach the real dependencies.
+    if ((await lstat(join(root, 'node_modules')).catch(() => null))?.isSymbolicLink()) await unlink(join(root, 'node_modules')).catch(() => {});
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+  }
 }
 
 // Only the generated branch of an exited run can be published. Never infer permission from task status.

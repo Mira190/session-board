@@ -31,6 +31,7 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
   const publishing = new Set();
   // Older node:sqlite has no isOpen, so the center keeps its own flag.
   let closed = false;
+  const launching = new Set();
   const gone = () => closed || db.isOpen === false;
   const runs = () => list('runs').map(r => active.has(r.id) || !['starting','running','pausing','stopping'].includes(r.status) ? r : { ...r, status: 'unknown' });
   async function pool(ids) {
@@ -459,8 +460,14 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
       acquire(run);
       saveRun(run);
       save(task);
+      const { abort } = active.get(run.id);
+      let started = false;
+      let settle;
+      const pending = new Promise(ok => { settle = ok; });
+      launching.add(pending);
       try {
-        Object.assign(run, await newWorkspace(task.cwd, body.base, body.sha));
+        Object.assign(run, await (providers.newWorkspace || newWorkspace)(task.cwd, body.base, body.sha, abort.signal));
+        requireThat(!abort.signal.aborted && !gone(), 'Stopped because session-board shut down', 409);
         if (queue) {
           const {tree,head,changes} = await candidate(run);
           requireThat(head===run.sha && !changes,'Workspace changed',409);
@@ -468,6 +475,7 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
         }
         requireThat(read(task.id).rev === task.rev, 'Task changed during launch', 409);
         ready();
+        started = true;
         if (queue) {
           active.delete(run.id);
           run.status = 'scheduled';
@@ -479,8 +487,9 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
         return run;
       } catch (err) {
         active.delete(run.id);
-        // Nothing ran in it yet, so leave no empty worktree or branch behind.
-        if (run.folder && run.status === 'starting') {
+        // Nothing ran in it yet, so leave no empty worktree or branch behind,
+        // also when shutting down marked the run failed while it was being made.
+        if (run.folder && !started) {
           try {
             await (providers.dropWorkspace || dropWorkspace)(task.cwd, run);
             delete run.folder;
@@ -491,13 +500,18 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
         run.output = err.message;
         saveRun(run);
         throw err;
+      } finally {
+        launching.delete(pending);
+        settle();
       }
     }
     throw new Error('Unknown action');
   }
   // Agents run in their own process group, so they outlive the hub unless stopped here.
+  // Resolves once launches that were under way have cleaned up after themselves
+  // (a worktree being made is stopped and removed), or after a few seconds.
   function close() {
-    if (closed) return;
+    if (closed) return settled();
     for (const ctl of active.values()) {
       ctl.run.status = 'failed';
       delete ctl.run.schedule;
@@ -511,6 +525,12 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
       ctl.abort.abort();
       try { ctl.stop?.(); } catch {}
     }
+    return settled();
+  }
+  function settled() {
+    let timer;
+    const limit = new Promise(ok => { timer = setTimeout(ok, 10000); timer.unref?.(); });
+    return Promise.race([Promise.allSettled([...launching]), limit]).finally(() => clearTimeout(timer));
   }
   return { snapshot, action, dispatch, resume, tick, close };
 }
