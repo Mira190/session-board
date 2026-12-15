@@ -6,7 +6,7 @@
 //
 // Pure: (events, context) -> { suggestions, insights }, so it is tested on
 // recorded sequences and recomputed from the event log at any time.
-import { summarizeToolInput, isRisky } from './reduce.js';
+import { summarizeToolInput, isRisky, finishedRequest } from './reduce.js';
 import { stemOf, ruleProblem, ruleMatches } from './rules.js';
 
 export const WINDOW_MS = 30 * 24 * 60 * 60 * 1000; // what counts as "how you work now"
@@ -59,15 +59,16 @@ export function decisions(events) {
         if (!d.tool) break; // a bare "needs permission" notice repeats a request already counted
         const kind = QUESTION_TOOLS.has(d.tool) ? 'question' : 'permission';
         const detail = summarizeToolInput(d.tool, d.input, Infinity);
-        const same = list(k).find((r) => r.tool === d.tool && r.detail === detail);
-        if (same) same.id ??= d.request_id ?? null;
-        else list(k).push({ id: d.request_id ?? null, agent: ev.agent, kind, tool: d.tool, detail, ts: ev.ts });
+        const same = list(k).find((r) => r.tool === d.tool && r.detail === detail
+          && !(d.request_id && r.id && r.id !== d.request_id) && !(d.use && r.use && r.use !== d.use));
+        if (same) { same.id ??= d.request_id ?? null; same.use ??= d.use ?? null; }
+        else list(k).push({ id: d.request_id ?? null, use: d.use ?? null, agent: ev.agent, kind, tool: d.tool, detail, ts: ev.ts });
         break;
       }
       case 'tool.started':
         // A question without a permission prompt is asked by starting the tool.
         if (QUESTION_TOOLS.has(d.tool) && !list(k).some((r) => r.tool === d.tool)) {
-          list(k).push({ id: null, agent: ev.agent, kind: 'question', tool: d.tool, detail: summarizeToolInput(d.tool, d.input), ts: ev.ts });
+          list(k).push({ id: null, use: d.use ?? null, agent: ev.agent, kind: 'question', tool: d.tool, detail: summarizeToolInput(d.tool, d.input), ts: ev.ts });
         }
         break;
       case 'request.resolved': {
@@ -85,7 +86,9 @@ export function decisions(events) {
       }
       case 'tool.finished': {
         // The tool ran, so whatever asked about it was answered in the terminal.
-        const i = list(k).findIndex((r) => r.tool === d.tool);
+        // Only the call it was about: a parallel call of the same tool says
+        // nothing about this request.
+        const i = finishedRequest(list(k), d, (r) => summarizeToolInput(d.tool, d.input, r.kind === 'permission' ? Infinity : undefined));
         if (i >= 0) settle(k, i, list(k)[i].kind === 'question' ? 'answer' : 'allow', 'terminal', ev.ts);
         break;
       }
@@ -106,6 +109,25 @@ export function decisions(events) {
     }
   }
   return { records: out, reviews, snoozes };
+}
+
+// Command-line tools whose second word is only a family of commands
+// ("aws s3", "gh pr", "kubectl get"): a kind of command needs a third word.
+const MULTI_LEVEL = new Set([
+  'aws', 'az', 'gcloud', 'gsutil', 'gh', 'glab', 'kubectl', 'oc', 'helm', 'docker', 'podman', 'terraform', 'tofu',
+  'pulumi', 'firebase', 'heroku', 'flyctl', 'fly', 'vercel', 'doctl', 'wrangler', 'supabase', 'stripe',
+]);
+// The longest run of leading words every approved variant shares, or null
+// when that is less than a kind of command.
+export function narrowStem(variants) {
+  if (variants.length < 2) return null;
+  const split = variants.map((v) => v.trim().split(/\s+/));
+  let n = 0;
+  while (split.every((w) => w[n] !== undefined && w[n] === split[0][n])) n += 1;
+  if (split[0][n - 1] === '--') n -= 1; // "npm test -- a", "npm test -- b": a kind of "npm test"
+  if (n < (MULTI_LEVEL.has(split[0][0]) ? 3 : 2)) return null;
+  const stem = split[0].slice(0, n).join(' ');
+  return variants.every((v) => v === stem || v.startsWith(`${stem} `)) && !ruleProblem({ tool: 'Bash', detail: stem, mode: 'prefix' }) ? stem : null;
 }
 
 // The rule we would propose for a group of approvals, or null.
@@ -154,7 +176,11 @@ export function learn(events, { now = Date.now(), rules = [], dismissed = new Se
   const proposed = [];
   for (const g of byStem.values()) {
     if (new Set(g.items.map((r) => r.detail)).size < 2) continue; // one variant only: the exact rule says it better
-    const p = proposeRule(g, rules);
+    // The narrowest kind of command that covers what was approved: approving
+    // "aws s3 ls" twice is not approving "aws s3 rm".
+    const stem = narrowStem([...new Set(g.items.filter((r) => r.decision === 'allow').map((r) => r.detail))]);
+    if (!stem) continue;
+    const p = proposeRule({ ...g, stem }, rules);
     if (p) proposed.push(p);
   }
   for (const g of byExact.values()) {
