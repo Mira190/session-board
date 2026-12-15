@@ -28,7 +28,9 @@ const call = async (path, body) => {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
   const out = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(out.error || t('Request failed ({status})', { status: res.status }));
+  // The hub's fixed error messages have translations: every place that shows
+  // one (a note, a button, a dialog) then speaks the page's language.
+  if (!res.ok) throw new Error(typeof out.error === 'string' && out.error ? t(out.error) : t('Request failed ({status})', { status: res.status }));
   return out;
 };
 
@@ -269,8 +271,16 @@ async function act(s, fn, { thenNext = true } = {}) {
   }
 }
 
-const decide = (s, decision, remember = false) =>
-  act(s, () => call(`/api/requests/${s.waiting.id}`, { decision, remember }), { thenNext: decision !== 'terminal' });
+// One answer per request: a double click, or a key pressed while the click is
+// still on its way, must not send a second decision.
+const deciding = new Set();
+const once = (id, fn) => {
+  if (deciding.has(id)) return;
+  deciding.add(id);
+  return Promise.resolve().then(fn).finally(() => deciding.delete(id));
+};
+const decide = (s, decision, remember = false) => once(s.waiting.id,
+  () => act(s, () => call(`/api/requests/${s.waiting.id}`, { decision, remember }), { thenNext: decision !== 'terminal' }));
 // Multiple-choice questions are answered here with the same choices the
 // agent's own terminal offers; free text stands in for "type something".
 function answersFor(s) {
@@ -288,11 +298,12 @@ function answersFor(s) {
 const answer = (s) => {
   const answers = answersFor(s);
   if (Object.keys(answers).length < s.waiting.questions.length) return say(s.key, t('Pick or type an answer for every question.'));
-  return act(s, async () => {
-    await call(`/api/requests/${s.waiting.id}`, { decision: 'answer', answers });
-    picks.delete(s.waiting.id);
-    draft('question:' + s.waiting.id, '');
-  });
+  const id = s.waiting.id;
+  return once(id, () => act(s, async () => {
+    await call(`/api/requests/${id}`, { decision: 'answer', answers });
+    picks.delete(id);
+    draft('question:' + id, '');
+  }));
 };
 // Every filing action can be taken back for a few seconds.
 // It stays while the pointer or the focus is on it, and Z takes the last
@@ -1692,10 +1703,12 @@ async function loadExtra(s) {
   const scope = scopeOf(s);
   const sig = `${s.state}:${s.last_event_ts}:${s.tip}:${scope}:${reviewTick}`;
   const have = extra.get(s.key);
-  if (have?.sig === sig) return;
+  // A load that failed (the hub restarting, a dropped connection) is tried
+  // again a few seconds later instead of standing for good.
+  if (have?.sig === sig && !(have.failed && Date.now() - have.failed > 5000)) return;
   // Keep showing what was loaded until the new data arrives, so a working
   // session's diff and log do not vanish and come back on every event.
-  const request = { ...have, sig };
+  const request = { ...have, sig, failed: 0 };
   keepExtra(s.key, request);
   if (!openedAt.has(s.key)) openedAt.set(s.key, s.seen_ts || 0);
   const key = encodeURIComponent(s.key);
@@ -1705,8 +1718,10 @@ async function loadExtra(s) {
     call(`/api/sessions/${key}/detail?since=${openedAt.get(s.key)}`).catch(() => null),
   ]);
   if (extra.get(s.key) !== request || (diff?.tip && diff.tip !== byKey(s.key)?.tip)) return;
-  keepExtra(s.key, { sig, diff, events, full });
+  const failed = !diff || !events || !full ? Date.now() : 0;
+  keepExtra(s.key, { sig, diff: diff ?? have?.diff ?? null, events: events ?? have?.events ?? null, full: full ?? have?.full ?? null, failed });
   if (selected === s.key) render();
+  if (failed && selected === s.key) setTimeout(() => selected === s.key && render(), 5200);
 }
 // Loaded detail (diffs, logs) is kept for the sessions looked at most
 // recently, so a page left open for days does not grow without end.
@@ -2099,7 +2114,7 @@ $('#filter').oninput = (e) => { filter = e.target.value.trim().toLowerCase(); re
 $('#rules').onclick = async () => {
   const dialog = $('#rules-dialog');
   const show = (rules) => $('article', dialog).replaceChildren(
-    el('h3', { textContent: t('Auto rules') }),
+    el('h3', { id: 'rules-title', textContent: t('Auto rules') }),
     el('p', { className: 'note', textContent: t('Commands that match are allowed automatically whenever any session asks. A rule is either one exact command or a kind of command with any arguments. Commands joined with ; | && never match a “kind” rule, and anything that looks risky is always confirmed one by one.') }),
     rules.length ? el('ul', { className: 'rules' }, rules.map((r) => el('li', {},
       el('code', { textContent: `${r.tool}: ${r.detail}${r.mode === 'prefix' ? t(' … (any arguments)') : ''}` }),
@@ -2304,7 +2319,7 @@ function suggestionItem(sg, show) {
 $('#learn').onclick = async () => {
   const dialog = $('#learn-dialog');
   const show = ({ suggestions, insights: i }) => $('article', dialog).replaceChildren(
-    el('h3', { textContent: t('Learned from how you work') }),
+    el('h3', { id: 'learn-title', textContent: t('Learned from how you work') }),
     el('p', { className: 'note', textContent: t('The board watches what you decide and proposes changes when a pattern is clear. Nothing changes until you accept it, and rules can be undone.') }),
     suggestions.length ? el('ul', { className: 'suggestions' }, suggestions.map((sg) => suggestionItem(sg, show)))
       : el('p', { className: 'empty', textContent: t('No suggestions right now. They appear once a pattern repeats across sessions.') }),
@@ -2482,7 +2497,7 @@ $('#settings').onclick = () => {
     command(`claude mcp add session-board -- ${cli()} mcp`));
   let advancedBox = advanced();
   article.replaceChildren(
-    el('h3', { textContent: t('Settings') }),
+    el('h3', { id: 'settings-title', textContent: t('Settings') }),
     healthBox,
     notifyBox,
     el('section', { className: 'settings-part' },
@@ -2515,16 +2530,19 @@ for (const id of ['notify', 'sound']) {
   };
 }
 // Tell the hub whether anyone is looking, so it knows when to push to a phone.
+const pageId = Math.random().toString(36).slice(2, 12);
 const presence = () => fetch(api('/api/presence'), {
-  method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ visible: !document.hidden }), keepalive: true,
+  method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ visible: !document.hidden, page: pageId }), keepalive: true,
 }).catch(() => {});
 document.addEventListener('visibilitychange', presence);
 setInterval(() => !document.hidden && presence(), 30_000);
 presence();
 
 // A link from a notification opens that session: /#<session key>
-let wanted = decodeURIComponent(location.hash.slice(1)) || null;
-addEventListener('hashchange', () => { wanted = decodeURIComponent(location.hash.slice(1)) || null; render(); });
+// A link cut short ("#abc%") must not take the whole page down.
+const hashKey = () => { try { return decodeURIComponent(location.hash.slice(1)) || null; } catch { return null; } };
+let wanted = hashKey();
+addEventListener('hashchange', () => { wanted = hashKey(); render(); });
 
 translatePage();
 if (localBoard && !wanted && !prefs.get('connections-seen')) $('#connections').click();
