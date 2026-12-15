@@ -19,6 +19,8 @@ export const SNAPSHOT_VERSION = (() => {
 // crash) replays at most about this many.
 export const SNAPSHOT_EVERY = 5000;
 
+const SLIM_INPUT = 16384;
+
 export class Store {
   constructor(path = ':memory:', { snapshotEvery = SNAPSHOT_EVERY, version = SNAPSHOT_VERSION } = {}) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
@@ -283,8 +285,13 @@ export class Store {
     const plain = types.filter((t) => !only[t]);
     const kept = Object.entries(only).filter(([t]) => types.includes(t));
     const where = [`type IN (${marks(plain)})`, ...kept.map(([, tools]) => `(type = ? AND json_extract(body, '$.data.tool') IN (${marks(tools)}))`)].join(' OR ');
+    // A slim event keeps the tool, the call's id and its input (unless the input is
+    // large, then only a mark), so it still says which request it answered.
+    const base = `json_object('agent', json_extract(body, '$.agent'), 'session_id', json_extract(body, '$.session_id'), 'ts', json_extract(body, '$.ts'), 'type', type, 'data', json_object('tool', json_extract(body, '$.data.tool'), 'use', json_extract(body, '$.data.use')))`;
     const body = slim.length
-      ? `CASE WHEN type IN (${marks(slim)}) THEN json_object('agent', json_extract(body, '$.agent'), 'session_id', json_extract(body, '$.session_id'), 'ts', json_extract(body, '$.ts'), 'type', type, 'data', json_object('tool', json_extract(body, '$.data.tool'))) ELSE body END`
+      ? `CASE WHEN type NOT IN (${marks(slim)}) THEN body WHEN json_type(body, '$.data.input') IS NULL THEN ${base}
+          WHEN length(json_extract(body, '$.data.input')) <= ${SLIM_INPUT} THEN json_set(${base}, '$.data.input', json_extract(body, '$.data.input'))
+          ELSE json_set(${base}, '$.data.large', json('true')) END`
       : 'body';
     return this.db.prepare(`SELECT ${body} AS body FROM events WHERE ts > ? AND (${where}) ORDER BY id`)
       .all(...slim, since, ...plain, ...kept.flatMap(([t, tools]) => [t, ...tools]))

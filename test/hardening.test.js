@@ -256,7 +256,7 @@ test('archived sessions are not sent again as removed whenever the whole board i
   assert.deepEqual(removed, []);
 });
 
-test('the learner reads only the tool runs it needs, and tool finishes without their inputs', () => {
+test('the learner reads only the tool runs it needs, and tool finishes without large inputs', () => {
   const hub = createHub({ localHost: 'laptop' });
   const base = { agent: 'claude', session_id: 's', host: 'laptop' };
   let ts = Date.now() - 10_000;
@@ -268,7 +268,11 @@ test('the learner reads only the tool runs it needs, and tool finishes without t
   const got = hub.store.eventsOfTypes(LEARN_TYPES, 0, LEARN_READ);
   assert.deepEqual(got.map((e) => e.type), ['tool.started', 'tool.finished', 'turn.completed']);
   assert.equal(got[0].data.tool, 'AskUserQuestion');
-  assert.deepEqual(got[1], { agent: 'claude', session_id: 's', ts: got[1].ts, type: 'tool.finished', data: { tool: 'Bash' } });
+  // The input still says which request it answered; only a large one is left out.
+  assert.deepEqual(got[1], { agent: 'claude', session_id: 's', ts: got[1].ts, type: 'tool.finished', data: { tool: 'Bash', use: null, input: { command: 'x'.repeat(5000) } } });
+  add('tool.finished', { tool: 'Bash', input: { command: 'y'.repeat(20000) }, use: 'u9', ok: true });
+  const large = hub.store.eventsOfTypes(['tool.finished'], 0, LEARN_READ).at(-1);
+  assert.deepEqual(large.data, { tool: 'Bash', use: 'u9', large: true });
   assert.equal(typeof got[1].ts, 'number');
   assert.deepEqual(hub.store.eventsOfTypes(['turn.completed'], 0).map((e) => e.type), ['turn.completed'], 'plain reads unchanged');
 });

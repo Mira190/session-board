@@ -2,8 +2,8 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pipeline } from 'node:stream/promises';
 import { createInterface } from 'node:readline';
-import { isAbsolute, dirname, join, basename } from 'node:path';
-import { lstat, readlink, realpath, mkdtemp, unlink, rmdir, readFile, readdir } from 'node:fs/promises';
+import { isAbsolute, dirname, join, basename, relative, sep } from 'node:path';
+import { lstat, readlink, realpath, mkdtemp, unlink, rmdir, readFile, readdir, rm, symlink, mkdir, copyFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { agy, agentEnv, deliveryEnv, viaShell } from './connections.js';
@@ -117,26 +117,89 @@ export async function dockerRuntime() {
   return { docker, imageId };
 }
 
+// Run a command in its own process group and stop the whole group, children
+// included, on timeout or when the signal fires. Output is capped, never fatal.
+function grouped(cmd, args, { cwd, env: childEnv, timeout, signal, cap = 4 << 20, input = false }) {
+  const child = spawn(cmd, args, { cwd, env: childEnv, windowsHide: true, detached: process.platform !== 'win32', stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+  const out = { stdout: '', stderr: '' };
+  for (const key of ['stdout', 'stderr']) child[key].on('data', d => { out[key] = (out[key] + d).slice(-cap); });
+  const alive = () => child.exitCode === null && child.signalCode === null;
+  const send = (sig) => { try { process.kill(-child.pid, sig); } catch { child.kill(sig); } };
+  let force;
+  const kill = () => {
+    if (!alive() || force) return;
+    if (process.platform === 'win32') { force = true; spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => {}); return; }
+    // Ask first, so git can undo what it started; then make sure.
+    send('SIGTERM');
+    force = setTimeout(() => alive() && send('SIGKILL'), 2000);
+    force.unref();
+  };
+  const timer = setTimeout(kill, timeout);
+  signal?.addEventListener('abort', kill, { once: true });
+  if (signal?.aborted) kill();
+  const done = new Promise(ok => {
+    child.on('error', err => { out.stderr += '\n' + err.message; });
+    child.on('close', (code, sig) => {
+      clearTimeout(timer);
+      if (force && force !== true) {
+        clearTimeout(force);
+        // The leader is gone; whatever it started may not be.
+        try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+      }
+      signal?.removeEventListener('abort', kill);
+      ok({ ...out, code, signal: sig, aborted: !!signal?.aborted });
+    });
+  });
+  return { child, done, kill };
+}
+
+// Run a command whose stdout is piped somewhere else. Only the tail of stderr is kept.
+function streamed(cmd, args, { cwd, env: childEnv, timeout }) {
+  const child = spawn(cmd, args, { cwd, env: childEnv, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', d => { stderr = (stderr + d).slice(-4000); });
+  const timer = setTimeout(() => child.kill(), timeout);
+  const done = new Promise((ok, fail) => {
+    child.on('error', err => { clearTimeout(timer); fail(err); });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) ok();
+      else fail(Object.assign(new Error(stderr.trim() || `${cmd} ${signal ? 'killed by ' + signal : 'exited ' + code}`), { code, signal }));
+    });
+  });
+  return { child, done };
+}
+
 // Stream a Git export into an ephemeral container. No host mount, credentials or dependency downloads.
-export async function testTree({ cwd, tree, pin = {} }) {
+export async function testTree({ cwd, tree, pin = {}, signal }) {
   const { docker, imageId } = await dockerRuntime();
-  const opts = { timeout: 125000, windowsHide: true, maxBuffer: 4 << 20 };
-  const archive = exec('git', [...SAFE, 'archive', '--format=tar', tree], { ...opts, cwd, env: { ...env, ...pin }, maxBuffer: 64 << 20 });
-  const runner = exec('docker', [...docker, 'run', '--rm', '-i', '--pull=never', '--network=none', '--read-only',
+  const timeout = 125000;
+  const name = 'session-board-test-' + randomUUID().slice(0, 12);
+  // Streamed, never buffered: a repository's tar can be far bigger than any sane maxBuffer.
+  const archive = streamed('git', [...SAFE, 'archive', '--format=tar', tree], { cwd, env: { ...env, ...pin }, timeout });
+  const runner = grouped('docker', [...docker, 'run', '--rm', '-i', '--name', name, '--pull=never', '--network=none', '--read-only',
     '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=128', '--memory=1g', '--cpus=2',
     '--tmpfs', '/tmp:rw,exec,size=512m', '--user=node', '--workdir=/tmp', imageId,
-    'sh', '-c', 'mkdir repo && cd repo && tar -xf - && timeout 90 node --test --test-reporter=tap'], opts);
-  const [source, run, stream] = await Promise.allSettled([archive, runner, pipeline(archive.child.stdout, runner.child.stdin)]);
-  if (source.status === 'rejected') throw source.reason;
-  if (stream.status === 'rejected') throw stream.reason;
-  const result = run.value || run.reason;
+    'sh', '-c', 'mkdir repo && cd repo && tar -xf - && timeout 90 node --test --test-reporter=tap'], { env: process.env, timeout, signal, input: true });
+  // Stopping the docker client does not stop the container, so remove it by name.
+  const removeContainer = () => { exec('docker', [...docker, 'rm', '-f', name], { timeout: 15000, windowsHide: true }).catch(() => {}); };
+  signal?.addEventListener('abort', removeContainer, { once: true });
+  const [source, run, stream] = await Promise.allSettled([archive.done, runner.done, pipeline(archive.child.stdout, runner.child.stdin)]);
+  signal?.removeEventListener('abort', removeContainer);
+  const result = run.value;
+  if (result.aborted) throw Object.assign(new Error('Tests stopped'), { name: 'AbortError' });
+  // A container that failed first breaks the pipe: report the container, not the broken pipe.
+  if (result.code === 0) {
+    if (source.status === 'rejected') throw source.reason;
+    if (stream.status === 'rejected') throw stream.reason;
+  }
   const output = (result.stdout + '\n' + result.stderr).slice(-12000);
-  const status = run.value && /^# pass [1-9]/m.test(output) ? 'passed'
+  const status = result.code === 0 && /^# pass [1-9]/m.test(output) ? 'passed'
     : result.code === 1 && /^# fail [1-9]/m.test(output) ? 'failed' : 'unknown';
   return { status, output, imageId, tree };
 }
 
-export async function newWorkspace(path, branch, expected) {
+export async function newWorkspace(path, branch, expected, signal) {
   const cwd = await repository(path);
   const { branches, tips } = await inspect(cwd);
   if (!branches.includes(branch)) throw new Error('Select a base branch');
@@ -145,14 +208,22 @@ export async function newWorkspace(path, branch, expected) {
   const id = randomUUID();
   const folder = join(dirname(cwd), basename(cwd) + '-sb-' + id.slice(0, 12));
   const name = 'session-board/' + id;
+  if (await lstat(folder).catch(() => null)) throw new Error('Workspace folder already exists');
   try {
-    // Checking out a large repository can take minutes.
-    await exec('git', [...SAFE, 'worktree', 'add', '-b', name, folder, sha], { cwd, env, windowsHide: true, timeout: 600000, maxBuffer: 2 << 20 });
+    // Checking out a large repository can take minutes. In a group of its own,
+    // so Ctrl-C in the terminal reaches the board, which then stops it cleanly.
+    const add = grouped('git', [...SAFE, 'worktree', 'add', '-b', name, folder, sha], { cwd, env, timeout: 600000, signal, cap: 64 << 10 });
+    const result = await add.done;
+    if (result.aborted) throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+    if (result.code !== 0) throw new Error(result.stderr.trim() || 'git worktree add failed');
   } catch (err) {
-    // Git may have made the branch before the checkout failed: leave nothing behind.
-    await git(cwd, 'worktree', 'remove', '--force', folder).catch(() => {});
+    // Git may have made the branch, and written files, before it stopped: leave nothing behind.
+    // Twice forced: a checkout stopped part way is still marked locked.
+    await git(cwd, 'worktree', 'remove', '--force', '--force', folder).catch(() => {});
     await git(cwd, 'worktree', 'prune').catch(() => {});
     await git(cwd, 'update-ref', '-d', 'refs/heads/' + name, sha).catch(() => {});
+    // The folder is new (checked above) and named by us, so what is left is the half-done checkout.
+    await rm(folder, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
     throw err;
   }
   return { folder, name, sha, base: branch, repo: cwd };
@@ -191,16 +262,63 @@ export async function candidate(run, includeDiff = false) {
   }
 }
 
-export async function localTests(cwd) {
-  const testEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
-    /^(path|systemroot|windir|pathext|comspec|temp|tmp|tmpdir|home|userprofile|localappdata|appdata|lang|tz)$/i.test(k)));
-  const result = await exec(process.execPath, ['--test','--test-reporter=tap'], {
-    cwd, env:testEnv, windowsHide:true, timeout:120000, maxBuffer:4 << 20,
-  }).catch(err => err);
-  const output = [result.stdout, result.stderr].join('\n');
-  const status = !(result instanceof Error) && /^# pass [1-9]/m.test(output) ? 'passed'
-    : result.code === 1 && /^# fail [1-9]/m.test(output) ? 'failed' : 'unknown';
-  return { status, output:output.slice(-6000) };
+// Run the project's tests on exactly the given tree, in a fresh copy outside the
+// worktree, so files the agent left there but Git ignores (build output, .env,
+// stray fixtures) can't make a candidate pass. Installed dependencies are the one
+// exception: the worktree's node_modules is linked in when the tree has none.
+export async function localTests(run, tree, signal) {
+  const wt = await worktreeGit(run);
+  const dir = await mkdtemp(join(tmpdir(), 'sb-test-'));
+  const root = join(dir, 'repo');
+  const pin = { ...wt.pin, GIT_INDEX_FILE: join(dir, 'index') };
+  try {
+    await gitWith(pin, wt.folder, 'read-tree', tree);
+    await exec('git', [...SAFE, 'checkout-index', '-a', '--prefix=' + root.replaceAll('\\', '/') + '/'],
+      { cwd: wt.folder, env: { ...env, ...pin }, windowsHide: true, timeout: 600000, maxBuffer: 2 << 20, signal });
+    if (!await lstat(join(root, 'node_modules')).catch(() => null)) await linkDeps(join(wt.folder, 'node_modules'), join(root, 'node_modules'), wt.folder, root);
+    const testEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
+      /^(path|systemroot|windir|pathext|comspec|temp|tmp|tmpdir|home|userprofile|localappdata|appdata|lang|tz)$/i.test(k)));
+    const result = await grouped(process.execPath, ['--test','--test-reporter=tap'], { cwd: root, env: testEnv, timeout: 120000, signal }).done;
+    if (result.aborted) throw Object.assign(new Error('Tests stopped'), { name: 'AbortError' });
+    const output = [result.stdout, result.stderr].join('\n');
+    const status = result.code === 0 && /^# pass [1-9]/m.test(output) ? 'passed'
+      : result.code === 1 && /^# fail [1-9]/m.test(output) ? 'failed' : 'unknown';
+    return { status, output:output.slice(-6000) };
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+  }
+}
+
+// Copies left by a board that was killed while testing. Only old ones: another
+// board on this machine may be using a fresh one.
+export async function sweepTemp(age = 3600000, dir = tmpdir()) {
+  for (const name of await readdir(dir).catch(() => [])) {
+    if (!/^sb-(test|index)-/.test(name)) continue;
+    const path = join(dir, name);
+    const info = await lstat(path).catch(() => null);
+    if (info?.isDirectory() && Date.now() - info.mtimeMs > age) await rm(path, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+// Give the copy the worktree's installed dependencies, one link per package.
+// A package that is itself a folder of the worktree (an npm workspace, say)
+// points at that folder in the copy, so files Git ignores there stay out too.
+async function linkDeps(from, to, folder, root, depth = 0) {
+  if (!(await lstat(from).catch(() => null))?.isDirectory()) return;
+  await mkdir(to, { recursive: true });
+  for (const entry of await readdir(from, { withFileTypes: true })) {
+    const source = join(from, entry.name), target = join(to, entry.name);
+    if (entry.isDirectory() && entry.name.startsWith('@') && depth === 0) { await linkDeps(source, target, folder, root, 1); continue; }
+    const real = await realpath(source).catch(() => null);
+    if (!real) continue;
+    const inside = relative(folder, real);
+    const own = !inside.startsWith('..') && !isAbsolute(inside) && !inside.startsWith('node_modules' + sep) && inside !== 'node_modules';
+    const dest = own ? join(root, inside) : real;
+    const info = await stat(dest).catch(() => null);
+    if (!info) continue;
+    if (info.isDirectory()) await symlink(dest, target, 'junction');
+    else await copyFile(dest, target);
+  }
 }
 
 // Only the generated branch of an exited run can be published. Never infer permission from task status.

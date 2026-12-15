@@ -222,7 +222,8 @@ async function main() {
     // A clean stop hands held requests back and saves a snapshot of the state,
     // so the next start replays only what came after it.
     for (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, () => {
-      setTimeout(() => process.exit(0), 3000).unref();
+      // Longer than delivery waits for a launch to clean up (8 s); a second Ctrl-C quits at once.
+      setTimeout(() => process.exit(0), 12000).unref();
       hub.close().finally(() => process.exit(0));
     });
     writeEndpoint({ url, token });

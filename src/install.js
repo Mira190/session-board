@@ -1,6 +1,6 @@
 // Adds / removes session-board's hooks in the agents' own config files.
 // Existing hooks are left untouched; ours are recognised by a marker.
-import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync, renameSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync, renameSync, statSync, realpathSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -114,9 +114,13 @@ export function statuslineStatus(path = configPath('claude')) {
 // over it, so a crash or a full disk never leaves it cut short. The backup is
 // taken once, before the board first changes the file, and then kept: a later
 // write must not replace the user's original with the board's own version.
-export function writeConfig(path, config) {
-  mkdirSync(dirname(path), { recursive: true });
-  const bak = `${path}.session-board.bak`;
+export function writeConfig(link, config) {
+  mkdirSync(dirname(link), { recursive: true });
+  // A config kept elsewhere and linked here (by a dotfiles manager, say) is
+  // written where it really lives, so the link stays a link.
+  let path = link;
+  try { path = realpathSync(link); } catch { /* not there yet */ }
+  const bak = `${link}.session-board.bak`;
   let mode;
   if (existsSync(path)) {
     mode = statSync(path).mode & 0o777;
