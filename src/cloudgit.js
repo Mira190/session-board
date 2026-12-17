@@ -18,7 +18,7 @@
 // needs are fetched when someone actually opens that diff.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -40,9 +40,38 @@ async function gitEnv() {
   ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...(ssh ? { GIT_SSH_COMMAND: ssh } : {}) };
   return ENV;
 }
+// A remote URL can carry a token (https://user:token@host/…). On a command
+// line every user of the machine can read it in the process list, and in the
+// cache's config it would sit on disk a second time. So the token is taken out
+// of the URL and handed to git through the environment, by a credential helper
+// that only echoes it back.
+export function splitAuth(url) {
+  const m = /^(https?:\/\/)([^@/]*)@(.*)$/i.exec(url || '');
+  if (!m || !m[2].includes(':')) return { url, auth: null };
+  const at = m[2].indexOf(':');
+  const dec = (v) => { try { return decodeURIComponent(v); } catch { return v; } };
+  return { url: m[1] + m[3], auth: { user: dec(m[2].slice(0, at)), pass: dec(m[2].slice(at + 1)) } };
+}
+const HELPER = '!f() { test "$1" = get && printf "username=%s\\npassword=%s\\n" "$SESSION_BOARD_GIT_USER" "$SESSION_BOARD_GIT_PASS"; }; f';
+export function authEnv(auth, env = process.env) {
+  if (!auth) return {};
+  const n = Number(env.GIT_CONFIG_COUNT) || 0;
+  return {
+    GIT_CONFIG_COUNT: String(n + 2),
+    // An empty helper first: only this one answers for this remote.
+    [`GIT_CONFIG_KEY_${n}`]: 'credential.helper', [`GIT_CONFIG_VALUE_${n}`]: '',
+    [`GIT_CONFIG_KEY_${n + 1}`]: 'credential.helper', [`GIT_CONFIG_VALUE_${n + 1}`]: HELPER,
+    SESSION_BOARD_GIT_USER: auth.user, SESSION_BOARD_GIT_PASS: auth.pass,
+  };
+}
+// A cache's credentials, for the fetches git makes later on its own (a diff's
+// trees and file contents are fetched when someone opens it).
+const authOf = new Map();
+
 // -> stdout, or null on failure. `okCodes` are exit codes that are answers, not errors.
-const git = async (args, cwd, { okCodes = [], timeout = 90_000 } = {}) => {
-  const env = await gitEnv();
+const git = async (args, cwd, { okCodes = [], timeout = 90_000, auth = cwd && authOf.get(cwd) } = {}) => {
+  const base = await gitEnv();
+  const env = auth ? { ...base, ...authEnv(auth, base) } : base;
   return new Promise((resolve) =>
     execFile('git', args, { cwd, env, timeout, maxBuffer: 32 << 20 }, (err, out) => resolve(err && !okCodes.includes(err.code) ? null : out)));
 };
@@ -59,11 +88,17 @@ const cacheDir = (url, cacheRoot) => join(cacheRoot, `${createHash('sha1').updat
 async function ensureCache(url, cacheRoot) {
   if (!url || url.startsWith('-')) return null;
   const dir = cacheDir(url, cacheRoot);
-  if (existsSync(join(dir, 'HEAD'))) return dir;
+  const { url: bare, auth } = splitAuth(url);
+  if (auth) authOf.set(dir, auth); else authOf.delete(dir);
+  if (existsSync(join(dir, 'HEAD'))) {
+    // A cache made by an earlier version kept the token in its config.
+    if (auth) await git(['config', 'remote.origin.url', bare], dir);
+    return dir;
+  }
   mkdirSync(cacheRoot, { recursive: true });
   if ((await git(['init', '--bare', '--quiet', dir])) == null) return null;
   // A partial clone of `origin`: missing trees and blobs are fetched on demand.
-  for (const [k, v] of [['remote.origin.url', url], ['remote.origin.promisor', 'true'], ['remote.origin.partialclonefilter', 'tree:0'], ['extensions.partialClone', 'origin']]) {
+  for (const [k, v] of [['remote.origin.url', bare], ['remote.origin.promisor', 'true'], ['remote.origin.partialclonefilter', 'tree:0'], ['extensions.partialClone', 'origin']]) {
     await git(['config', k, v], dir);
   }
   return dir;
@@ -75,7 +110,8 @@ export async function lsRemote(url) {
   // A URL that starts with "-" would be read as an option (--upload-pack runs a
   // command), so it is refused here and the URL is passed after `--`.
   if (!url || url.startsWith('-')) return null;
-  const out = await git(['ls-remote', '--symref', '--', url, 'HEAD', `refs/heads/${PREFIX}*`], undefined, { timeout: 30_000 });
+  const { url: bare, auth } = splitAuth(url);
+  const out = await git(['ls-remote', '--symref', '--', bare, 'HEAD', `refs/heads/${PREFIX}*`], undefined, { timeout: 30_000, auth });
   if (out == null) return null;
   let base = null;
   let baseSha = null;
@@ -159,7 +195,7 @@ export async function branchFiles(dir, ref) {
 // Would the branch merge cleanly into `other` (default: the default branch)?
 // A dry run. -> [] clean, [files] conflicting, null could not tell.
 export async function branchConflicts(dir, ref, other = 'refs/base') {
-  const res = await new Promise((resolve) => execFile('git', ['merge-tree', '--write-tree', '--name-only', other, ref], { cwd: dir, env: ENV, timeout: 60_000, maxBuffer: 8 << 20 },
+  const res = await new Promise((resolve) => execFile('git', ['merge-tree', '--write-tree', '--name-only', other, ref], { cwd: dir, env: authOf.has(dir) ? { ...ENV, ...authEnv(authOf.get(dir), ENV) } : ENV, timeout: 60_000, maxBuffer: 8 << 20 },
     (err, out) => resolve({ code: err ? err.code : 0, out: out || '' })));
   if (res.code === 0) return [];
   if (res.code !== 1) return null;
@@ -183,6 +219,17 @@ export async function branchDiff(dir, ref) {
   return { stat: (stat || '').trim(), diff: diff.slice(0, MAX_DIFF), truncated: diff.length > MAX_DIFF, files };
 }
 
+// The start of a file. A session's transcript can be hundreds of megabytes,
+// and this runs every minute: only the first lines are needed.
+function readHead(file, bytes) {
+  const fd = openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(bytes);
+    const n = readSync(fd, buf, 0, bytes, 0);
+    return buf.subarray(0, n).toString('utf8');
+  } finally { closeSync(fd); }
+}
+
 // Directories Claude Code has been used in on this machine, newest first.
 // Read from the first lines of each project's most recent session file.
 export function claudeProjectDirs(root = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'projects'), limit = 40) {
@@ -193,7 +240,7 @@ export function claudeProjectDirs(root = join(process.env.CLAUDE_CONFIG_DIR || j
     try {
       const files = readdirSync(join(root, p.name)).filter((f) => f.endsWith('.jsonl')).map((f) => ({ f, m: statSync(join(root, p.name, f)).mtimeMs })).sort((a, b) => b.m - a.m);
       if (!files.length) continue;
-      const head = readFileSync(join(root, p.name, files[0].f), 'utf8').slice(0, 20_000);
+      const head = readHead(join(root, p.name, files[0].f), 20_000);
       const m = /"cwd":"((?:[^"\\]|\\.)*)"/.exec(head);
       if (m) found.push({ dir: JSON.parse(`"${m[1]}"`), at: files[0].m });
     } catch { /* unreadable project: skip */ }

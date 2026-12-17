@@ -25,9 +25,18 @@ result closed several ways around the board's own promises.
 - Codex: live state from its app server; verified against Codex 0.172.
 - `npx session-board up` and a one-step uninstall.
 - CI on Linux, macOS and Windows, and on old Node versions that must refuse.
+- `session-board demo --clear` takes the demo's sessions off the board again,
+  and `--version` prints the version.
 
 ### Security
 
+- "Open in tmux" passes the folder and window name to tmux as literal text.
+  A folder named with a tmux format such as `#(command)` no longer runs that
+  command when its session is opened.
+- A token in a repository's remote address (`https://user:token@host/…`) is
+  no longer put on git's command line, where every user of the machine can
+  read it in the process list, nor written into the board's own git cache. It
+  is handed to git through the environment by a credential helper.
 - The board's git calls in a delivery worktree go through the git directory
   that worktree was made with, found from the original repository. An agent
   that swaps the worktree's `.git` for its own can no longer make the board
@@ -101,6 +110,32 @@ result closed several ways around the board's own promises.
 
 ### Fixed
 
+- An archived Codex thread or cloud session was written to the log again
+  every minute, for as long as Codex or the cloud kept listing it.
+- Cloud branch scans and Codex polls no longer overlap: a slow one could have
+  a second fetch into the same cache (and delete it mid-read), or close the
+  first poll's connection.
+- A Codex thread whose name had a character split across two reads (Chinese
+  or an emoji) came through garbled.
+- Finding the folders Claude Code is used in reads only the start of each
+  transcript, not the whole file every minute.
+- `serve` or `up` on a port in use, or an address that is not this
+  machine's, says so in a sentence instead of crashing with a stack trace;
+  `up` checks the port before it writes any hooks.
+- `--port`, `--drop-port`, `--days`, `--sessions` and `--interval` are
+  checked before anything else happens; `up --port abc` used to write hooks
+  pointing nowhere.
+- `demo`, `backfill` and `triage --once` with no hub running say so and exit
+  with an error, instead of "fetch failed" or reporting success. An unknown
+  command or agent name says what it was.
+- `install codex` (or `claude`) refuses when that agent is not on the
+  machine, instead of creating its config folder.
+- A config file that is not valid JSON is named in the error.
+- The backup of a config that did not exist before is an empty `{}`, not
+  the board's own hooks; `uninstall` lists the backups it leaves, and
+  `uninstall --dry-run` includes the status line.
+- The help lists every command and option; the board has an icon; a GET on
+  the accounts endpoint gets a plain "POST only".
 - A tool call finishing closes only the request it was about: matched by
   the call's own id where the agent sends it, else by tool and input. A
   parallel Bash call finishing no longer clears another call's waiting
