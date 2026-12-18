@@ -185,22 +185,29 @@ export function claudeTail(lines) {
 // has run. -> { mtime, pending, ended } or null (unreadable, or a format this
 // does not know: only Claude Code's has been checked against real files).
 const PEEK = 64 << 10;
-export async function transcriptTail(agent, path, { bytes = PEEK } = {}) {
+const PEEK_MAX = 8 << 20;
+const counts = (l) => !l.isSidechain && (l.type === 'assistant' || l.type === 'user');
+export async function transcriptTail(agent, path, { bytes = PEEK, maxBytes = PEEK_MAX } = {}) {
   if (agent !== 'claude' || !path) return null;
   const fh = await open(path, 'r');
   try {
     const { size, mtimeMs } = await fh.stat();
-    const start = Math.max(0, size - bytes);
-    const buf = Buffer.alloc(size - start);
-    await fh.read(buf, 0, buf.length, start);
-    const lines = [];
-    const raw = buf.toString('utf8').split('\n');
-    if (start > 0) raw.shift(); // partial first line
-    for (const line of raw) {
-      if (!line) continue;
-      try { lines.push(JSON.parse(line)); } catch { /* torn write */ }
+    // One tool call can be a single line far longer than the window (a Write
+    // of a big file). Cut off at the front, it would be dropped and the call
+    // never seen as waiting, so the window grows until it holds a whole line.
+    for (let n = bytes; ; n *= 4) {
+      const start = Math.max(0, size - n);
+      const buf = Buffer.alloc(size - start);
+      await fh.read(buf, 0, buf.length, start);
+      const lines = [];
+      const raw = buf.toString('utf8').split('\n');
+      if (start > 0) raw.shift(); // partial first line
+      for (const line of raw) {
+        if (!line) continue;
+        try { lines.push(JSON.parse(line)); } catch { /* torn write */ }
+      }
+      if (start === 0 || n >= maxBytes || lines.some(counts)) return { mtime: Math.round(mtimeMs), ...claudeTail(lines) };
     }
-    return { mtime: Math.round(mtimeMs), ...claudeTail(lines) };
   } finally {
     await fh.close();
   }

@@ -7,13 +7,13 @@
 // status line: the user's own, if they had one (it is run with the same
 // input), or a plain one otherwise.
 import { spawn } from 'node:child_process';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { readFileSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { home } from './endpoint.js';
+import { home, privateDir, writePrivate } from './endpoint.js';
 
 const saved = () => join(home(), 'statusline.json');
 export const originalCommand = () => { try { return JSON.parse(readFileSync(saved(), 'utf8')).command || null; } catch { return null; } };
-export const rememberOriginal = (command) => { mkdirSync(home(), { recursive: true }); writeFileSync(saved(), JSON.stringify({ command }) + '\n'); };
+export const rememberOriginal = (command) => { privateDir(); writePrivate(saved(), JSON.stringify({ command }) + '\n'); };
 export const forgetOriginal = () => { if (existsSync(saved())) rmSync(saved()); };
 
 const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -26,6 +26,7 @@ export function plainLine(p) {
   ].filter(Boolean).join(' · ');
 }
 
+const ORIGINAL_MS = 3000;
 export async function statusline({ url, token, stdin = process.stdin, out = process.stdout } = {}) {
   let raw = '';
   for await (const chunk of stdin) raw += chunk;
@@ -44,8 +45,15 @@ export async function statusline({ url, token, stdin = process.stdin, out = proc
   if (original) {
     await new Promise((resolve) => {
       const child = spawn(original, { shell: true, stdio: ['pipe', 'inherit', 'ignore'] });
-      child.on('close', resolve);
-      child.on('error', resolve);
+      // A status line that never reads its input (`echo …`) exits before the
+      // input is written: the write fails with EPIPE, which crashed the bridge
+      // before it had told the hub anything. Its output is what matters.
+      child.stdin.on('error', () => {});
+      // Nor may one that hangs hold Claude Code's status line.
+      const stop = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } resolve(); }, ORIGINAL_MS);
+      const done = () => { clearTimeout(stop); resolve(); };
+      child.on('close', done);
+      child.on('error', done);
       child.stdin.end(raw);
     });
   } else {

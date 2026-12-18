@@ -4,7 +4,7 @@
 // without leaving the page.
 import { t, lang, langPref, setLangPref, translatePage } from '/i18n.js';
 import { deliveryView, quotaDetails } from '/delivery.js';
-import { numberLines, anchorOf, quoteOf, reanchor, formatReview, loadPending, savePending } from '/review.js';
+import { numberLines, anchorOf, quoteOf, reanchor, formatReview, loadPending, savePending, diffPath } from '/review.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const el = (tag, { dataset, ...props } = {}, ...kids) => {
@@ -545,6 +545,8 @@ const cardSig = (s) => JSON.stringify([
   s.current_tool, s.background, s.trust, s.doubt, s.pr, s.error, s.exited, s.settled, s.imported, s.rate_limited,
   s.state === 'working' ? s.last_prompt?.slice(0, 90) : s.last_message?.slice(0, 90), s.key === selected,
   s.unseen, s.snoozed && s.snoozed_until, column(s), s.triage, s.overlap, s.checks, s.last_edit_ts, s.activity, s.hooked, s.listed, s.base_conflicts?.length, s.ahead, s.behind, s.context_pct >= 85 && s.context_pct, s.task?.why, s.task?.role, multiAccount.has(s.agent) && accountName(s.account),
+  // Muting and the permission mode change what the card says too.
+  s.muted, s.muted_by, s.permission_mode,
 ]);
 
 function card(s) {
@@ -1055,8 +1057,8 @@ function reviewPanel(s, diff, scope) {
   // Split the unified diff into one block per file.
   const blocks = new Map();
   for (const part of (diff.diff || '').split(/^(?=diff --git )/m)) {
-    const m = /^diff --git a\/.* b\/(.*)$/m.exec(part);
-    if (m) blocks.set(m[1], part);
+    const path = diffPath(part);
+    if (path != null) blocks.set(path, part);
   }
   const SCOPES = [
     ['turn', t('Latest turn'), t('What changed in the working tree during its latest turn, from the moment the prompt was submitted. Other sessions in the same folder show up too.')],
@@ -1336,8 +1338,8 @@ const SBS_LINES = 160;
 function fileBlocks(text) {
   const blocks = new Map();
   for (const part of (text || '').split(/^(?=diff --git )/m)) {
-    const m = /^diff --git a\/.* b\/(.*)$/m.exec(part);
-    if (m) blocks.set(m[1], part);
+    const path = diffPath(part);
+    if (path != null) blocks.set(path, part);
   }
   return blocks;
 }
@@ -1562,9 +1564,27 @@ function nowBlock(s, d, history) {
   return el('div', { className: 'now', dataset: { tone: d.tone } }, kids);
 }
 
+// When the drawer last moved on to another session. Single-key decisions
+// wait a moment after that: a second A pressed while the first one's answer
+// was coming back would otherwise approve the next request, unread.
+let shownSince = -Infinity;
+const SETTLE_MS = 700;
+// Mid-composition in an input method (pinyin, kana), rebuilding the drawer
+// would end the composition and drop what was being typed: the drawer waits
+// for it to finish and is drawn then.
+let composing = false;
+let benchOwed = false;
+document.addEventListener('compositionstart', () => { composing = true; }, true);
+const composed = () => { composing = false; if (benchOwed) { benchOwed = false; render(); } };
+document.addEventListener('compositionend', composed, true);
+document.addEventListener('focusout', () => composing && composed(), true);
 function renderBench() {
   const bench = $('#bench');
+  if (composing && bench.contains(document.activeElement)) { benchOwed = true; return; }
   let s = byKey(selected);
+  const before = bench.dataset.key || '';
+  if ((s?.key || '') !== before) shownSince = performance.now();
+  bench.dataset.key = s?.key || '';
   if (!s) {
     bench.replaceChildren(el('div', { className: 'blank' },
       el('b', { textContent: snap.sessions.length ? t('Nobody is waiting for you') : t('No sessions yet') }),
@@ -1584,7 +1604,7 @@ function renderBench() {
   const active = document.activeElement;
   const typing = active?.id && active.matches('input[type="text"], textarea')
     ? { id: active.id, start: active.selectionStart, end: active.selectionEnd } : null;
-  const pressing = !typing && active && active !== bench && bench.contains(active) && active.matches('button, a, summary, select, input') ? { ...focusMark(bench, active), key: s.key } : null;
+  const pressing = !typing && active && active !== bench && bench.contains(active) && active.matches('button, a, summary, select, input') ? { ...focusMark(bench, active), key: before } : null;
   // <details> the reader opened stay open when the drawer is drawn again.
   const opened = new Set([...bench.querySelectorAll('details[open] > summary')].map((x) => x.textContent));
   const scope = scopeOf(s);
@@ -2028,23 +2048,38 @@ function setView(view, seed) {
   render();
 }
 
+// The hub pings the stream every 20 s. A stream that stays silent much longer
+// than that died without closing (a laptop that slept, a proxy that dropped it),
+// and the board would show old requests as live: it is reopened.
+const STREAM_QUIET_MS = 65_000;
 function connect() {
   const es = new EventSource(api('/api/stream'));
+  let heard = Date.now();
+  const watchdog = setInterval(() => {
+    if (Date.now() - heard < STREAM_QUIET_MS) return;
+    clearInterval(watchdog);
+    es.close();
+    $('#conn').textContent = t('Disconnected, reconnecting…'); $('#conn').className = 'conn bad';
+    connect();
+  }, 5000);
+  const alive = () => { heard = Date.now(); };
+  es.addEventListener('ping', alive);
   // A running workflow saves often; one refetch per quarter second is enough.
   let deliveryTimer;
   es.addEventListener('delivery', () => {
     deliveryTimer ??= setTimeout(() => { deliveryTimer = null; delivery.refresh(); }, 250);
   });
   const conn = $('#conn');
-  es.onopen = () => { conn.textContent = t('Live'); conn.className = 'conn ok'; };
+  es.onopen = () => { alive(); conn.textContent = t('Live'); conn.className = 'conn ok'; };
   es.onerror = () => {
     conn.textContent = t('Disconnected, reconnecting…'); conn.className = 'conn bad';
     // The browser retries by itself only while the stream is "connecting". An
     // answer such as 502 from a proxy while the hub restarts closes it for
     // good, so the page opens a new one itself.
-    if (es.readyState === EventSource.CLOSED) { es.close(); setTimeout(connect, 3000); }
+    if (es.readyState === EventSource.CLOSED) { clearInterval(watchdog); es.close(); setTimeout(connect, 3000); }
   };
   es.onmessage = (m) => {
+    alive();
     const msg = JSON.parse(m.data);
     if (msg.sessions) { // full picture, on (re)connect
       delivery.refresh();
@@ -2101,6 +2136,8 @@ document.addEventListener('keydown', (e) => {
     const i = snap.queue.indexOf(selected);
     select(snap.queue[(i + 1) % snap.queue.length], true);
   } else if (!s) {
+    return;
+  } else if (['a', 'd', 'e'].includes(k) && (deciding.size || performance.now() - shownSince < SETTLE_MS)) {
     return;
   } else if (k === 'a' && s.waiting?.decidable) decide(s, 'allow');
   else if (k === 'd' && s.waiting?.decidable) decide(s, 'deny');

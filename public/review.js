@@ -2,6 +2,27 @@
 // and the tests. A pending review is a per-viewer draft, like unsent reply
 // text, so it lives in this browser until it is sent as one reply.
 
+// The file a `diff --git` header names (the new side). Git quotes a path
+// with a quote, backslash or control character in it ("b/a\"b"), and, unless
+// core.quotePath is off, any byte outside ASCII too ("b/\344\270\255.txt");
+// both are decoded here, so a file named in Chinese is found under its name.
+const ESC = { n: 10, t: 9, r: 13, '"': 34, '\\': 92, a: 7, b: 8, f: 12, v: 11 };
+function unquoteC(q) {
+  const enc = new TextEncoder();
+  const bytes = [];
+  for (let i = 0; i < q.length; i++) {
+    if (q[i] !== '\\') { bytes.push(...enc.encode(q[i])); continue; }
+    const n = q[++i];
+    if (/[0-7]/.test(n || '')) { bytes.push(parseInt(q.slice(i, i + 3), 8) & 255); i += 2; } else bytes.push(ESC[n] ?? n.charCodeAt(0));
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
+export function diffPath(part) {
+  const quoted = /^diff --git .* "b\/((?:[^"\\]|\\.)*)"$/m.exec(part);
+  if (quoted) return unquoteC(quoted[1]);
+  return /^diff --git a\/.* b\/(.*)$/m.exec(part)?.[1] ?? null;
+}
+
 const fill = (s, vars = {}) => s.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? String(vars[k]) : m));
 
 // One file's unified diff, line by line, with the line number each line has

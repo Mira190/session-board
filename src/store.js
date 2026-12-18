@@ -1,7 +1,8 @@
 // Append-only event log + in-memory projection, persisted in SQLite, with a
 // snapshot of the projection so a start does not have to replay everything.
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { privateDir, privateFile } from './endpoint.js';
 import { dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 import { reduce, sessionKey } from './reduce.js';
@@ -23,7 +24,13 @@ const SLIM_INPUT = 16384;
 
 export class Store {
   constructor(path = ':memory:', { snapshotEvery = SNAPSHOT_EVERY, version = SNAPSHOT_VERSION } = {}) {
-    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
+    if (path !== ':memory:') {
+      privateDir(dirname(path));
+      // Created 0600 before SQLite opens it; SQLite gives the -wal and -shm
+      // files the database's own mode. Ones left by an older version are tightened.
+      writeFileSync(path, '', { flag: 'a', mode: 0o600 });
+      for (const f of [path, `${path}-wal`, `${path}-shm`]) privateFile(f);
+    }
     this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA journal_mode = WAL;

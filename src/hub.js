@@ -38,6 +38,7 @@ import { createSettings } from './settings.js';
 import { localChecks } from './doctor.js';
 import { install as installHooks, installStatusline } from './install.js';
 import { rememberOriginal, forgetOriginal, originalCommand } from './statusline.js';
+import { diffPath } from '../public/review.js';
 import { createAccounts } from './accounts.js';
 import { groupTasks } from './tasks.js';
 import { learn, LEARN_TYPES, LEARN_READ, WINDOW_MS } from './learn.js';
@@ -185,6 +186,7 @@ export function createHub({
   queueCodex = execFile,
   cloudClaude = execFile,
   deliveryProviders,
+  heartbeatMs = 20_000, // a ping on the event stream: proxies keep it open, and the page notices one that died quietly
 } = {}) {
   const store = new Store(dbPath);
   const clients = new Set();
@@ -596,6 +598,8 @@ export function createHub({
   // Re-send periodically so "quiet" flags and timers stay honest without events.
   const tick = setInterval(() => clients.size && broadcast(), 30_000); // rechecks "quiet" flags
   tick.unref();
+  const beat = setInterval(() => { for (const res of clients) send(res, 'event: ping\ndata: {}\n\n'); }, heartbeatMs);
+  beat.unref();
 
   const emit = (s, type, data = {}) =>
     store.append({ ts: now(), agent: s.agent, session_id: s.session_id, type, data });
@@ -682,9 +686,9 @@ export function createHub({
   async function treeState(cwd) {
     const [tree, untracked] = await Promise.all([
       stashCreate(cwd, 'session-board attribution'),
-      git(cwd, ['ls-files', '--others', '--exclude-standard']),
+      run('git', ['-C', cwd, '-c', 'core.quotePath=false', 'ls-files', '--others', '--exclude-standard', '-z']),
     ]);
-    return { tree, untracked: new Set((untracked || '').split('\n').filter(Boolean)) };
+    return { tree, untracked: new Set((untracked || '').split('\0').filter(Boolean)) };
   }
   const before = new Map(); // tool_use_id -> tree state when the command began
   async function noteShellStart(s, id) {
@@ -981,14 +985,24 @@ export function createHub({
     const turnOk = !!turn && (await exists(turn.tree));
     const base = turnOk ? turn.tree : sinceOk ? s.baseline : 'HEAD';
     const own = scope === 'session' && s.files.length ? ['--', ...s.files] : [];
+    // Names as they are (core.quotePath=false, status -z): a file named in
+    // Chinese would otherwise come back as "\344\270\255…" and never match a
+    // file on disk, so it was left out of the review.
+    const Q = ['-c', 'core.quotePath=false'];
     const [status, stat, tracked] = await Promise.all([
-      git(s.cwd, ['status', '--porcelain', '-uall', ...own]),
-      git(s.cwd, ['diff', base, '--stat', ...own]),
-      run('git', ['-C', s.cwd, 'diff', base, ...own]),
+      run('git', ['-C', s.cwd, ...Q, 'status', '--porcelain', '-z', '-uall', ...own]),
+      git(s.cwd, [...Q, 'diff', base, '--stat', ...own]),
+      run('git', ['-C', s.cwd, ...Q, 'diff', base, ...own]),
     ]);
     if (status == null && tracked == null) return { available: false };
     // New files are not in `git diff HEAD`; show them as additions too.
-    let fresh = (status || '').split('\n').filter((l) => l.startsWith('?? ')).map((l) => l.slice(3));
+    let fresh = [];
+    const entries = (status || '').split('\0');
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (e.startsWith('?? ')) fresh.push(e.slice(3));
+      else if (/^[RC]/.test(e)) i++; // a rename is followed by its old name
+    }
     if (turnOk) {
       // Leave out untracked files that were already there, unchanged, when the turn began.
       const known = fresh.filter((f) => turn.untracked[f]);
@@ -998,12 +1012,12 @@ export function createHub({
     }
     fresh = fresh.slice(0, 30);
     const added = await Promise.all(
-      fresh.map((f) => run('git', ['-C', s.cwd, 'diff', '--no-index', '--', '/dev/null', f], { okCodes: [1] })),
+      fresh.map((f) => run('git', ['-C', s.cwd, ...Q, 'diff', '--no-index', '--', '/dev/null', f], { okCodes: [1] })),
     );
     const diff = [tracked, ...added].filter(Boolean).join('\n');
     // Per file: its current content hash, and whether the human has reviewed
     // exactly this content (a later change makes it unreviewed again).
-    const paths = [...new Set([...diff.matchAll(/^diff --git a\/.* b\/(.*)$/gm)].map((m) => m[1]))].slice(0, 200);
+    const paths = [...new Set(diff.split(/^(?=diff --git )/m).map(diffPath).filter((p) => p != null))].slice(0, 200);
     const present = paths.filter((p) => existsSync(join(s.cwd, p)));
     const hashes = present.length ? ((await git(s.cwd, ['hash-object', '--', ...present])) || '').split('\n') : [];
     const hashOf = new Map(present.map((p, i) => [p, hashes[i] || null]));
@@ -1509,6 +1523,13 @@ export function createHub({
       return u.origin===origin && ['http:','https:'].includes(u.protocol) && u.host===req.headers.host;
     } catch { return false; }
   };
+  // Settings decide where phone notifications go, and a fix rewrites an agent's
+  // config. Any program on this machine can reach the hub, so these take a
+  // browser's own request from the board page (it sends Origin, and JSON
+  // needs CORS from anywhere else) or the token, never a bare local POST.
+  const pageOrToken = (req) =>
+    req.headers['content-type']?.split(';')[0] === 'application/json' &&
+    ((req.headers.origin && sameOrigin(req)) || (token && sameToken(String(req.headers.authorization || ''), 'Bearer ' + token)));
   function guard(req) {
     if (token) {
       const header = String(req.headers.authorization || '');
@@ -1525,6 +1546,7 @@ export function createHub({
   async function handle(req, res, { admitted = false, dropBox: viaDrop = false } = {}) {
     res.setHeader('X-Content-Type-Options','nosniff');
     res.setHeader('Referrer-Policy','no-referrer');
+    res.setHeader('X-Session-Board', '1');
     res.setHeader('Content-Security-Policy',"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     const url = new URL(req.url, 'http://localhost');
     const path = url.pathname;
@@ -1774,6 +1796,8 @@ export function createHub({
       return json(res, 200, await backfill({ days: Number(days) > 0 ? Number(days) : 7 }));
     }
     if (path === '/api/health' && req.method === 'GET') return json(res, 200, await healthReport({ fresh: url.searchParams.has('fresh') }));
+    if ((path === '/api/health/fix' || path === '/api/health/push-test' || path === '/api/settings') && req.method === 'POST' && !pageOrToken(req))
+      return json(res, 403, { error: 'Change settings from the board page' });
     if (path === '/api/health/fix' && req.method === 'POST') {
       const { action } = await body();
       if (!Object.hasOwn(doFix, action)) return json(res, 400, { error: 'unknown fix' });
@@ -2106,6 +2130,7 @@ export function createHub({
       new Promise((ok) => {
         closing = true;
         clearInterval(tick);
+        clearInterval(beat);
         clearInterval(deliveryTimer);
         const deliveryStopped = delivery.close();
         clearInterval(reconciler);

@@ -5,14 +5,15 @@
 //     logged in. That covers people who work almost only in the cloud and
 //     have no local clones. (Not verified against a real GitHub login.)
 import { execFile } from 'node:child_process';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { privateDir, writePrivate } from './endpoint.js';
 
 const file = (home) => join(home, 'watch.json');
 export const watched = (home) => { try { return JSON.parse(readFileSync(file(home), 'utf8')).filter((u) => typeof u === 'string'); } catch { return []; } };
 export function setWatched(home, list) {
-  mkdirSync(home, { recursive: true });
-  writeFileSync(file(home), JSON.stringify([...new Set(list)], null, 2) + '\n');
+  privateDir(home);
+  writePrivate(file(home), JSON.stringify([...new Set(list)], null, 2) + '\n');
 }
 
 const sh = (cmd, args) => new Promise((resolve) => execFile(cmd, args, { timeout: 20_000, maxBuffer: 4 << 20 }, (err, out) => resolve(err ? null : out)));

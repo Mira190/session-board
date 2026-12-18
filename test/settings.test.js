@@ -1,3 +1,4 @@
+const rfc2047 = (t) => { const m = /^=\?UTF-8\?B\?(.*)\?=$/.exec(t); return m ? Buffer.from(m[1], 'base64').toString('utf8') : t; };
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, statSync, mkdirSync } from 'node:fs';
@@ -61,7 +62,7 @@ test('settings: an edit to the file by hand is picked up without a restart', asy
 
 test('phone push follows settings changed while it runs', async () => {
   const sent = [];
-  const fetcher = async (url, init) => { sent.push([url, decodeURIComponent(init.headers?.Title || '')]); return { ok: true }; };
+  const fetcher = async (url, init) => { sent.push([url, rfc2047(init.headers&&init.headers.Title || '')]); return { ok: true }; };
   let env = { SESSION_BOARD_LANG: 'en' };
   const n = createNotifier({ env: () => env, fetcher, delayMs: 0 });
   const s = (key, over = {}) => ({ key, session_id: key, title: key, state: 'review', since: 1, ...over });
@@ -107,7 +108,7 @@ async function start(opts) {
   const hub = createHub(opts);
   const { port } = await hub.listen(0, '127.0.0.1');
   const base = `http://127.0.0.1:${port}`;
-  const post = (path, body, headers = {}) => fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+  const post = (path, body, headers = {}) => fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', origin: base, ...headers }, body: JSON.stringify(body) });
   return { hub, base, post };
 }
 
