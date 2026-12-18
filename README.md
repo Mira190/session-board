@@ -104,12 +104,12 @@ It checks the Node version, whether the hub can detect crashed sessions on this 
 
 The checks that only look are also on the board, under Settings (⚙) → Health: each with its status, a button for the fixes that are safe to do from there (installing an agent's hooks, the status line bridge), and the command to copy for the rest. Nothing in an agent's config changes until you click. The ⚙ button carries a red dot while a check fails. Until the first session arrives, the empty Workbench shows the same checks as a short getting-started list (hooks installed, agents found, past sessions imported; optional extras folded), and the list goes away by itself.
 
-- To see it in action first: run `npx session-board demo` while the hub is running.
+- To see it in action first: run `npx session-board demo` while the hub is running, and `npx session-board demo --clear` to take the demo sessions off the board afterwards.
 - Sessions from before the hooks were installed: the first time the hub starts with an empty board it imports the last 7 days by itself. To import again: Settings → Advanced → Import history, or `npx session-board backfill`.
 - Check the installation: `npx session-board status`.
 - **Start agents inside tmux** if you want to send messages from the board straight into their terminals.
 
-`install` only appends hooks to the agent's own config files (`~/.claude/settings.json`, `~/.codex/hooks.json`). It leaves existing entries alone, keeps a `.session-board.bak` copy before writing, and does not rewrite a file whose content would not change. `uninstall claude` or `uninstall codex` removes them from one agent exactly, and `--dry-run` shows what would happen without writing. Review new hooks in Connections or through `/hooks` in Codex.
+`install` only appends hooks to the agent's own config files (`~/.claude/settings.json`, `~/.codex/hooks.json`). It leaves existing entries alone, keeps a `.session-board.bak` copy of what was there before its first write (`{}` when there was no file), and does not rewrite a file whose content would not change. `uninstall claude` or `uninstall codex` removes them from one agent exactly, and `--dry-run` shows what would happen without writing. Review new hooks in Connections or through `/hooks` in Codex.
 
 ## Platforms
 

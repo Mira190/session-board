@@ -23,6 +23,7 @@
 // readStates, the login-required answer for usage, and hooks/list.
 import { spawn } from 'node:child_process';
 import { randomBytes, createHash } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import { configPath, plan } from './install.js';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -38,8 +39,11 @@ export const daemonSocket = (env = process.env) =>
 // `codex app-server`: one JSON message per line.
 function lines(child, receive) {
   let buf = '';
+  // A character can be split across two reads (a thread named in Chinese or
+  // with an emoji): decode across reads, never one read at a time.
+  const text = new StringDecoder('utf8');
   child.stdout.on('data', (c) => {
-    buf += c;
+    buf += typeof c === 'string' ? c : text.write(c);
     for (let i; (i = buf.indexOf('\n')) >= 0;) { receive(buf.slice(0, i)); buf = buf.slice(i + 1); }
   });
   return (text) => child.stdin.write(`${text}\n`);
@@ -180,26 +184,33 @@ function client({ command = 'codex', daemon = false, launch = spawn, platform = 
 export function poller({ open = connect, socket = daemonSocket(), exists = existsSync, now = Date.now, retryMs = 60_000 } = {}) {
   let conn = null;
   let failedAt = -Infinity;
+  // Polls never overlap: a second one started while the first waited closed
+  // the first one's connection (or opened a second server beside it).
+  let polling = null;
   return {
-    async poll() {
-      const daemon = exists(socket) && now() - failedAt >= retryMs;
-      if (conn && !conn.closed && !conn.daemon && daemon) { conn.close(); conn = null; }
-      if (!conn || conn.closed) {
-        if (daemon) {
-          conn = open({ daemon: true });
-          const snap = await snapshot(conn);
-          if (snap) return snap;
-          conn.close();
-          failedAt = now();
-        }
-        conn = open({ daemon: false });
-      }
-      const snap = await snapshot(conn);
-      if (!snap) { conn.close(); conn = null; }
-      return snap;
+    poll() {
+      polling ||= pollOnce().finally(() => { polling = null; });
+      return polling;
     },
     close() { conn?.close(); conn = null; },
   };
+  async function pollOnce() {
+    const daemon = exists(socket) && now() - failedAt >= retryMs;
+    if (conn && !conn.closed && !conn.daemon && daemon) { conn.close(); conn = null; }
+    if (!conn || conn.closed) {
+      if (daemon) {
+        conn = open({ daemon: true });
+        const snap = await snapshot(conn);
+        if (snap) return snap;
+        conn.close();
+        failedAt = now();
+      }
+      conn = open({ daemon: false });
+    }
+    const snap = await snapshot(conn);
+    if (!snap) { conn.close(); conn = null; }
+    return snap;
+  }
 }
 
 const ms = (t) => (Number.isFinite(t) ? (t < 1e12 ? t * 1000 : t) : null);

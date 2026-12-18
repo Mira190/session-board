@@ -35,13 +35,16 @@ export function resumeCommand(s) {
 // without a shell). `socket` targets the tmux server the session last ran in.
 // tmux prints where the window opened ("session:index").
 const PRINT = ['-P', '-F', '#{session_name}:#{window_index}'];
-const windowName = (argv) => `${argv[0]} ${argv[argv.length - 1].slice(0, 8)}`;
+// tmux expands formats in -c and -n: "#(cmd)" in a folder name would run cmd,
+// and "#S" would be replaced. "##" is a literal "#".
+const literal = (text) => String(text).replace(/#/g, '##');
+const windowName = (argv) => literal(`${argv[0]} ${argv[argv.length - 1].slice(0, 8)}`);
 export function tmuxWindowArgs({ socket = null, cwd, argv, target = null }) {
-  return [...(socket ? ['-S', socket] : []), 'new-window', ...PRINT, ...(target ? ['-t', target] : []), '-c', cwd, '-n', windowName(argv), '--', ...argv];
+  return [...(socket ? ['-S', socket] : []), 'new-window', ...PRINT, ...(target ? ['-t', target] : []), '-c', literal(cwd), '-n', windowName(argv), '--', ...argv];
 }
 // With no tmux server running there is no window to add to: start a detached
 // session instead, which the person attaches to with `tmux attach -t <name>`.
 export const TMUX_SESSION = 'session-board';
 export function tmuxSessionArgs({ cwd, argv }) {
-  return ['new-session', '-d', ...PRINT, '-s', TMUX_SESSION, '-c', cwd, '-n', windowName(argv), '--', ...argv];
+  return ['new-session', '-d', ...PRINT, '-s', TMUX_SESSION, '-c', literal(cwd), '-n', windowName(argv), '--', ...argv];
 }

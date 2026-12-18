@@ -1085,7 +1085,16 @@ export function createHub({
     }
     return [...urls].slice(0, 40);
   }
-  async function scanCloudBranches() {
+  // One scan at a time. A scan of many remotes can take longer than the minute
+  // between scans (or someone asks for one meanwhile): a second one alongside
+  // it fetched into the same caches and could delete a cache the first was
+  // still reading. A caller that asks during a scan gets that scan's answer.
+  let cloudScanning = null;
+  function scanCloudBranches() {
+    cloudScanning ||= scanCloudOnce().finally(() => { cloudScanning = null; });
+    return cloudScanning;
+  }
+  async function scanCloudOnce() {
     if (!cloudGit) return { remotes: 0, sessions: 0 };
     const urls = await knownRemotes();
     let found = 0;
@@ -1182,7 +1191,14 @@ export function createHub({
   // from any client, plus the account's usage windows.
   const codexSeen = new Map();
   const cloudSnap = new Map(); // cloud id -> its last vendor snapshot, as sent
-  async function scanCodex() {
+  // One poll at a time: Codex's server can be slow to answer, and a second
+  // poll started meanwhile closed the first one's connection.
+  let codexPolling = null;
+  function scanCodex() {
+    codexPolling ||= scanCodexOnce().finally(() => { codexPolling = null; });
+    return codexPolling;
+  }
+  async function scanCodexOnce() {
     if (!codexApp) return null;
     const snap = await codexApp.poll().catch(() => null);
     if (!snap) return null;
@@ -1384,12 +1400,15 @@ export function createHub({
   function prune() {
     const live = (key) => { const x = store.get(key); return !!x && !x.archived; };
     for (const m of [contextPct, looked, prAsked, prGeneration, cloudRef]) for (const key of m.keys()) if (!live(key)) m.delete(key);
-    for (const id of codexSeen.keys()) if (!live(`codex:${id}`)) codexSeen.delete(id);
+    // Keep what was last sent for a session that is archived but still in the
+    // store: forgetting it made the next scan append the same snapshot again,
+    // every minute, for as long as Codex or the cloud kept listing it.
+    for (const id of codexSeen.keys()) if (!store.get(`codex:${id}`)) codexSeen.delete(id);
     const clouds = new Set();
     const open = new Set(held.keys());
     for (const x of store.list()) {
-      if (x.archived) continue;
       if (x.cloud_id) clouds.add(x.cloud_id);
+      if (x.archived) continue;
       for (const r of x.requests || []) if (r.id) open.add(r.id);
     }
     for (const id of cloudSnap.keys()) if (!clouds.has(id)) cloudSnap.delete(id);
@@ -1603,6 +1622,9 @@ export function createHub({
 
     // --- api ------------------------------------------------------------
     if (path === '/api/connections') {
+      // Only POST exists here: a GET was told to "open the board on localhost"
+      // even when it came from there.
+      if (!viaDrop && req.method !== 'POST') { res.setHeader('Allow', 'POST'); return json(res, 405, { error: 'POST only' }); }
       if (viaDrop || !['::1','127.0.0.1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress) ||
           !LOCAL_NAMES.has(req.headers.host?.replace(/:\d+$/, '')) || req.method !== 'POST' ||
           !req.headers.origin || !sameOrigin(req) || req.headers['content-type']?.split(';')[0] !== 'application/json')
@@ -2035,7 +2057,24 @@ export function createHub({
       });
     });
     dropBox.requestTimeout = 0;
-    return new Promise((ok) => dropBox.listen(port, host, () => ok(dropBox.address())));
+    return listenOn(dropBox, port, host);
+  }
+  // Listening fails with an error event (the port is taken, the address is
+  // not this machine's). Without a listener for it that was an uncaught
+  // exception and a stack trace; now the caller is told, in words.
+  function listenOn(srv, port, host) {
+    return new Promise((ok, fail) => {
+      const failed = (err) => {
+        const where = `${host}:${port}`;
+        fail(Object.assign(new Error(
+          err.code === 'EADDRINUSE' ? `Port ${port} on ${host} is already in use. Is session-board already running? (session-board status) Or choose another port with --port.`
+            : err.code === 'EADDRNOTAVAIL' ? `${host} is not an address of this machine, so nothing can listen on ${where}. Check --bind.`
+              : err.code === 'EACCES' ? `Not allowed to listen on ${where}. Ports below 1024 need extra rights; choose another with --port.`
+                : `Could not listen on ${where}: ${err.message}`), { code: err.code }));
+      };
+      srv.once('error', failed);
+      srv.listen(port, host, () => { srv.off('error', failed); ok(srv.address()); });
+    });
   }
 
   return {
@@ -2056,12 +2095,12 @@ export function createHub({
     importIfEmpty,
     healthReport,
     decide,
-    listen: (port, host) => new Promise((ok) => server.listen(port, host, () => {
+    listen: (port, host) => listenOn(server, port, host).then((address) => {
       deliveryTimer = setInterval(() => {
         try { delivery.tick(); } catch (err) { console.error('Delivery scheduler',err.message); }
       },1000);
-      ok(server.address());
-    })),
+      return address;
+    }),
     listenDropBox,
     close: () =>
       new Promise((ok) => {

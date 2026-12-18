@@ -79,8 +79,20 @@ export function remoteHooks({ port, host, token = false }) {
 function load(path) {
   if (!existsSync(path)) return {};
   const raw = readFileSync(path, 'utf8').trim();
-  return raw ? JSON.parse(raw) : {};
+  try {
+    return raw ? JSON.parse(raw) : {};
+  } catch (err) {
+    // Say which file: "Unexpected token } in JSON at position 812" alone
+    // leaves the user guessing between three config files.
+    throw new Error(`${path} is not valid JSON (${err.message}). Fix that file, or move it aside, then run this again. session-board has not changed it.`);
+  }
 }
+
+// The copies taken before session-board first changed each config, that still exist.
+export function backups() {
+  return ['claude', 'codex'].map((a) => `${configPath(a)}${BAK}`).filter((p) => existsSync(p));
+}
+const BAK = '.session-board.bak';
 
 // What is installed right now: { installed, url } (url only for Claude's HTTP hooks).
 export function status(agent, path = configPath(agent)) {
@@ -120,11 +132,15 @@ export function writeConfig(link, config) {
   // written where it really lives, so the link stays a link.
   let path = link;
   try { path = realpathSync(link); } catch { /* not there yet */ }
-  const bak = `${link}.session-board.bak`;
+  const bak = `${link}${BAK}`;
   let mode;
   if (existsSync(path)) {
     mode = statSync(path).mode & 0o777;
     if (!existsSync(bak)) copyFileSync(path, bak);
+  } else if (!existsSync(bak)) {
+    // There was no config before the board's: say so in the backup. Taken on
+    // a later write instead, the "original" would be the board's own hooks.
+    writeFileSync(bak, '{}\n');
   }
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(config, null, 2) + '\n', mode == null ? undefined : { mode });
@@ -133,7 +149,10 @@ export function writeConfig(link, config) {
 
 // Opt-in: route Claude Code's status line through the bridge so the board can
 // show the usage-limit windows. The user's own status line keeps working.
-export function installStatusline({ path = configPath('claude'), remove = false, remember, forget, original } = {}) {
+export function installStatusline({ path = configPath('claude'), remove = false, remember, forget, original, dryRun = false } = {}) {
+  // A dry run says what would change and changes nothing, the remembered
+  // original status line included.
+  if (dryRun) { remember = () => {}; forget = () => {}; }
   const config = load(path);
   const ours = statuslineOurs;
   const before = JSON.stringify(config);
@@ -149,7 +168,7 @@ export function installStatusline({ path = configPath('claude'), remove = false,
     config.statusLine = { ...config.statusLine, type: 'command', command: `node ${JSON.stringify(BIN)} statusline` };
   }
   const changed = JSON.stringify(config) !== before;
-  if (changed) {
+  if (changed && !dryRun) {
     writeConfig(path, config);
   }
   return { path, changed, wrapped: !remove && !!original() };

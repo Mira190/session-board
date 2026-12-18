@@ -92,3 +92,20 @@ export async function demoFleet(url, n, { headers = { 'content-type': 'applicati
   }
   await Promise.all(jobs.map((j) => Promise.race([j, sleep(1500)]))); // held requests never resolve
 }
+
+// The sessions `demo` and `demo --sessions` made, as their ids name them.
+export const DEMO_ID = /^(demo-(auth|flaky|docs|migrate|perf|csv-a|csv-b)|fleet)-[0-9a-z]{6,12}(-\d+)?$/;
+
+// Takes the demo's sessions off the board: archived, the way a person would,
+// so a real session is never touched. -> how many.
+export async function clearDemo(url, { headers = { 'content-type': 'application/json' } } = {}) {
+  const res = await fetch(`${url}/api/sessions`, { headers });
+  if (!res.ok) throw new Error(`the hub answered ${res.status}${res.status === 401 ? ' (set SESSION_BOARD_TOKEN)' : ''}`);
+  const { sessions = [] } = await res.json();
+  const demo = sessions.filter((s) => DEMO_ID.test(s.session_id || ''));
+  for (const s of demo) {
+    const r = await fetch(`${url}/api/sessions/${encodeURIComponent(s.key)}/archive`, { method: 'POST', headers, body: '{}' });
+    if (!r.ok) throw new Error(`could not archive ${s.key}: the hub answered ${r.status}`);
+  }
+  return demo.length;
+}

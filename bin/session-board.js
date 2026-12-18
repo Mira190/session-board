@@ -49,7 +49,9 @@ try {
       model: { type: 'string' },
       interval: { type: 'string', default: '20' },
       'dry-run': { type: 'boolean', default: false },
+      clear: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
+      version: { type: 'boolean', short: 'v', default: false },
     },
   });
 } catch (err) {
@@ -59,29 +61,50 @@ try {
 const { values: opt, positionals } = parsed;
 const [cmd, arg] = positionals;
 
+// Numbers are checked before anything is done with them: \`up --port abc\`
+// used to write hooks pointing at "http://127.0.0.1:abc" and only then fail.
+if (!quiet) {
+  const bad = (name, what) => {
+    const env = name === 'port' && !process.argv.some((a) => a === '--port' || a.startsWith('--port=')) ? ' (from SESSION_BOARD_PORT)' : '';
+    console.error(`--${name} ${JSON.stringify(opt[name])}${env} is not ${what}.\nsession-board --help lists the commands and options.`);
+    process.exit(1);
+  };
+  const whole = (v) => /^\d+$/.test(String(v));
+  for (const name of ['port', 'drop-port']) {
+    if (opt[name] !== undefined && !(whole(opt[name]) && Number(opt[name]) >= 1 && Number(opt[name]) <= 65535)) bad(name, 'a port (1 to 65535)');
+  }
+  if (!(whole(opt.days) && Number(opt.days) >= 1)) bad('days', 'a number of days (1 or more)');
+  if (opt.sessions !== undefined && !(whole(opt.sessions) && Number(opt.sessions) >= 1 && Number(opt.sessions) <= 5000)) bad('sessions', 'a number of sessions (1 to 5000)');
+  if (!(whole(opt.interval) && Number(opt.interval) >= 1)) bad('interval', 'a number of seconds (1 or more)');
+}
+
 const HELP = `session-board — one place for all your coding-agent sessions
 
   session-board up                        install hooks for the agents found here, then serve
   session-board serve                     start the hub and the board UI
   session-board install <claude|codex>    add hooks to the agent's config
   session-board install claude --statusline   also report usage-limit windows to the board (subscribers)
+  session-board install claude --http-only    Claude Code posts straight to the hub, with no command bridge
   session-board remote <ssh-host>         bring sessions on another machine onto this board
   session-board watch <git url|folder>    also look for cloud sessions in a repository this machine has not used
+  session-board unwatch <git url|folder>  stop looking there; \`watch\` alone lists what is watched
   session-board cloud-setup --url https://…   make this repository's Claude cloud sessions report to your hub
-  session-board cloud-reporter            how to list all your Claude cloud sessions on the board
+  session-board cloud-reporter [--local]  how to list all your Claude cloud sessions on the board
   session-board codex-cloud               show how Codex cloud tasks are read (enable with SESSION_BOARD_CODEX_CLOUD=1)
-  session-board uninstall <claude|codex>  remove them again
+  session-board uninstall <claude|codex>  remove them again (add --statusline for the status line bridge)
   session-board uninstall                 remove everything it added to Claude Code and Codex
   session-board doctor [--push-test]      check on this machine that every piece actually works
   session-board status                    is the hub up, are the hooks in place
   session-board backfill [--days 7]       import sessions that predate the hooks
   session-board mcp                       MCP server (stdio) so agents can read the board
-  session-board triage [--once] [--model m]   have an agent pre-read the queue and write a note on each item
+  session-board triage [--once] [--model m] [--interval 20]   have an agent pre-read the queue and write a note on each item
   session-board demo [--sessions 150]     play scripted sessions into a running hub
+  session-board demo --clear              take the demo sessions off the board again
   session-board hook <claude|codex>       (used by hooks) forward stdin to the hub
 
 Options: --port 4590  --bind 127.0.0.1  --db <file>  --url <hub url>
-         --host <label for this machine>  --dry-run
+         --host <label for this machine>  --dry-run  --version
+         serve --drop-port 4591 [--drop-bind 127.0.0.1]   a write-only door for cloud sessions (see cloud-setup)
 Env:     SESSION_BOARD_TOKEN  require this bearer token on every request
          SESSION_BOARD_NTFY   push to this ntfy topic URL when a session needs you and you are away
          SESSION_BOARD_WEBHOOK  ...or POST JSON here; SESSION_BOARD_NOTIFY_DETAIL=1 includes the command text
@@ -143,8 +166,27 @@ async function hook(agent) {
   }
 }
 
+// What a command that needs the hub says when nothing answers there, in place
+// of fetch's own "fetch failed".
+const noHub = (url) => new Error(`No session-board hub answers at ${url}. Start one with \`session-board up\` (or \`serve\`), or point at it with --url.`);
+async function hubUp(url) {
+  // Any answer at all means something listens there; a missing token is
+  // reported by the request that follows.
+  return fetch(`${url}/`, { signal: AbortSignal.timeout(3000) }).then(() => true, () => false);
+}
+const COMMANDS = new Set(['up', 'serve', 'install', 'uninstall', 'remote', 'watch', 'unwatch', 'cloud-setup', 'cloud-reporter', 'codex-cloud',
+  'doctor', 'status', 'backfill', 'mcp', 'triage', 'demo', 'hook', 'statusline']);
+
 async function main() {
+  if (opt.version) {
+    const { readFileSync } = await import('node:fs');
+    return console.log(JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
+  }
   if (opt.help || !cmd) return console.log(HELP);
+  if (!COMMANDS.has(cmd)) {
+    console.error(`session-board: unknown command "${cmd}".\n\n${HELP}`);
+    process.exit(1);
+  }
   if (cmd === 'hook') return hook(arg);
   if (cmd === 'statusline') {
     const { statusline } = await import('../src/statusline.js');
@@ -164,6 +206,15 @@ async function main() {
     const { dirname } = await import('node:path');
     const { selfAddress } = await import('../src/endpoint.js');
     const url = `http://${selfAddress(opt.bind)}:${opt.port}`;
+    // Hooks are written only once it is clear the hub can listen where they point.
+    const { createServer } = await import('node:net');
+    await new Promise((ok, fail) => {
+      const probe = createServer();
+      probe.once('error', (err) => fail(new Error(err.code === 'EADDRINUSE'
+        ? `Port ${opt.port} on ${opt.bind} is already in use. Is session-board already running? (session-board status) Or choose another port with --port.`
+        : `Could not listen on ${opt.bind}:${opt.port}: ${err.message}`)));
+      probe.listen(Number(opt.port), opt.bind, () => probe.close(ok));
+    });
     for (const agent of ['claude', 'codex']) {
       if (!existsSync(dirname(configPath(agent)))) { console.log(`${agent}: not found on this machine, skipped`); continue; }
       const { changed, path } = install(agent, { url, host: opt.host, token: process.env.SESSION_BOARD_TOKEN || null });
@@ -287,16 +338,25 @@ async function main() {
       const { path, changed } = install(agent, { remove: true, dryRun: dry });
       console.log(`${agent}: ${changed ? `${dry ? 'would remove' : 'removed'} the hooks from ${path}` : 'nothing of ours installed'}`);
     }
-    if (!dry) {
-      const out = installStatusline({ remove: true, forget: forgetOriginal, original: originalCommand });
-      if (out.changed) console.log(`claude: status line restored in ${out.path}`);
-    }
+    const out = installStatusline({ remove: true, forget: forgetOriginal, original: originalCommand, dryRun: dry });
+    if (out.changed) console.log(`claude: ${dry ? 'would restore' : 'restored'} the status line in ${out.path}`);
+    const { backups } = await import('../src/install.js');
+    const left = backups();
+    if (left.length) console.log(`Copies of your configs from before session-board first changed them are kept beside them; delete them once you no longer need them:\n  ${left.join('\n  ')}`);
     console.log(`The board's own data (database, settings) is in ${home()}; delete that folder to remove it as well.`);
     return;
   }
   if (cmd === 'install' || cmd === 'uninstall') {
-    if (arg !== 'claude' && arg !== 'codex') throw new Error('specify claude or codex');
-    const { install } = await import('../src/install.js');
+    if (arg !== 'claude' && arg !== 'codex') throw new Error(`usage: session-board ${cmd} <claude|codex>${arg ? ` ("${arg}" is not one of them)` : ''}`);
+    const { install, configPath } = await import('../src/install.js');
+    // Installing for an agent that is not on this machine would create its
+    // config folder, and later tools take that folder to mean it is installed.
+    if (cmd === 'install' && !opt['dry-run']) {
+      const { existsSync } = await import('node:fs');
+      const { dirname } = await import('node:path');
+      const folder = dirname(configPath(arg));
+      if (!existsSync(folder)) throw new Error(`${arg === 'claude' ? 'Claude Code' : 'Codex'} does not look installed here (${folder} does not exist). Run it once, then install the hooks again.`);
+    }
     const { url, token } = await endpoint();
     if (opt.statusline) {
       if (arg !== 'claude') throw new Error('the status line bridge is for Claude Code');
@@ -329,7 +389,10 @@ async function main() {
     console.log(`triage: watching ${url}${opt.model ? ` with model ${opt.model}` : ''}. It writes notes; it cannot approve anything.`);
     for (;;) {
       const items = await pending();
-      if (items === null) console.log('triage: hub not reachable');
+      if (items === null) {
+        if (opt.once) throw noHub(url);
+        console.log('triage: hub not reachable');
+      }
       else if (items.length) {
         const t0 = Date.now();
         const { ok, out } = await runOnce({ home: home(), model: opt.model });
@@ -383,7 +446,10 @@ async function main() {
     const publicUrl = (opt.url || process.env.SESSION_BOARD_PUBLIC_URL || '').replace(/\/$/, '');
     if (!/^https:\/\//.test(publicUrl)) throw new Error('give the address the cloud can reach your hub at: session-board cloud-setup --url https://board.example.com');
     const file = join(process.cwd(), '.claude', 'settings.json');
-    const before = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8') || '{}') : {};
+    let before = {};
+    try { before = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8') || '{}') : {}; } catch (err) {
+      throw new Error(`${file} is not valid JSON (${err.message}). Fix that file, then run this again; it has not been changed.`);
+    }
     const after = plan('claude', strip(structuredClone(before)), { url: publicUrl, host: 'claude-cloud', token: true, httpOnly: true, cloudOnly: true });
     if (opt['dry-run']) console.log(JSON.stringify(after, null, 2));
     else { mkdirSync(join(process.cwd(), '.claude'), { recursive: true }); writeFileSync(file, JSON.stringify(after, null, 2) + '\n'); }
@@ -478,13 +544,19 @@ and each run costs that session a turn, so use it on demand or on a slow schedul
 
   if (cmd === 'backfill' || cmd === 'demo') {
     const { url, token } = await endpoint();
+    if (!(await hubUp(url))) throw noHub(url);
+    if (cmd === 'demo' && opt.clear) {
+      const { clearDemo } = await import('../src/demo.js');
+      const n = await clearDemo(url, { headers: authHeaders(token) });
+      return console.log(n ? `took ${n} demo session(s) off the board (archived; nothing else was touched)` : 'no demo sessions on the board');
+    }
     if (cmd === 'demo') {
       const { demo, demoFleet } = await import('../src/demo.js');
       if (opt.sessions) await demoFleet(url, Number(opt.sessions), { headers: authHeaders(token) });
       else await demo(url, { headers: authHeaders(token) });
-      return console.log('demo events sent. Its permission requests stay open until you answer them in the board (Ctrl+C to stop).');
+      return console.log('demo events sent. Its permission requests stay open until you answer them in the board (Ctrl+C to stop).\nTake the demo sessions off the board again with `session-board demo --clear`.');
     }
-    const res = await fetch(`${url}/api/backfill`, { method: 'POST', headers: authHeaders(token), body: JSON.stringify({ days: Number(opt.days) }) });
+    const res = await fetch(`${url}/api/backfill`, { method: 'POST', headers: authHeaders(token), body: JSON.stringify({ days: Number(opt.days) }) }).catch(() => { throw noHub(url); });
     const out = await res.json();
     if (!res.ok) throw new Error(out.error);
     return console.log(`found ${out.scanned} sessions in the last ${opt.days} days, imported ${out.imported} new`);
