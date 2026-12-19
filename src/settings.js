@@ -3,9 +3,9 @@
 // variable that is set always wins, so a value pinned in a service file or a
 // shell profile is never silently overridden from the page. The file is read
 // again whenever it changes, so edits apply without a restart.
-import { readFileSync, writeFileSync, mkdirSync, statSync, renameSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { home } from './endpoint.js';
+import { home, privateDir, writePrivate } from './endpoint.js';
 
 export const NOTIFY_KINDS = ['permission', 'question', 'failed', 'unknown', 'pr', 'review'];
 export const DEFAULT_NOTIFY_ON = ['permission', 'question', 'failed', 'unknown', 'pr'];
@@ -112,7 +112,20 @@ export function createSettings({ file = join(home(), 'config.json'), env = proce
     // A partial update. null clears a value (back to the default); a field
     // the environment sets cannot be changed here. Throws on a bad value.
     update(patch = {}) {
-      const next = { ...notify() };
+      // Read now, not from the cache: an edit by hand a moment ago is kept.
+      // A file that is there but does not parse is not overwritten, since the
+      // rest of what is in it would be lost with it.
+      let disk = {};
+      if (file) {
+        let text = null;
+        try { text = readFileSync(file, 'utf8'); } catch { /* not written yet */ }
+        if (text != null && text.trim()) {
+          try { disk = JSON.parse(text); } catch { disk = null; }
+          if (!disk || typeof disk !== 'object' || Array.isArray(disk))
+            throw Object.assign(new Error(`${file} is not valid JSON; fix or remove it, then save again`), { status: 409 });
+        }
+      } else disk = cache.data;
+      const next = { ...(disk.notify || {}) };
       for (const [name, raw] of Object.entries(patch || {})) {
         const f = FIELDS[name];
         if (!f) throw Object.assign(new Error(`unknown setting: ${name}`), { status: 400 });
@@ -122,12 +135,12 @@ export function createSettings({ file = join(home(), 'config.json'), env = proce
         if (value === null) delete next[name];
         else next[name] = value;
       }
-      const data = { ...read(), notify: next };
+      const data = { ...disk, notify: next };
       if (file) {
-        mkdirSync(dirname(file), { recursive: true });
-        // Written whole and then moved into place, so a reader never sees half a file.
-        writeFileSync(`${file}.tmp`, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
-        renameSync(`${file}.tmp`, file);
+        privateDir(dirname(file));
+        // Written whole and then moved into place, so a reader never sees half
+        // a file; two saves at once each use their own temporary file.
+        writePrivate(file, JSON.stringify(data, null, 2) + '\n');
         cache = { mtime: -1, data: {} };
       } else cache = { mtime: -1, data };
       return this.view();

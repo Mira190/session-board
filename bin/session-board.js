@@ -239,6 +239,19 @@ async function main() {
       process.exit(1);
     }
     const db = opt.db || process.env.SESSION_BOARD_DB || join(home(), 'board.db');
+    // A second hub with the same home would take over the address the hooks
+    // use and write to the same database. One that answers on another port
+    // is said and left running; a stale address is just replaced.
+    {
+      const { readEndpoint } = await import('../src/endpoint.js');
+      const { existsSync } = await import('node:fs');
+      const before = existsSync(join(home(), 'endpoint.json')) ? readEndpoint().url : null;
+      const there = before && await fetch(`${before}/`, { signal: AbortSignal.timeout(1500) }).then((r) => r.headers.get('x-session-board') === '1', () => false);
+      if (there && before !== `http://${selfAddress(opt.bind)}:${opt.port}`) {
+        console.error(`A session-board hub is already running at ${before} (${home()}). Stop it first, or set SESSION_BOARD_HOME for a separate board.`);
+        process.exit(1);
+      }
+    }
     // Where this machine's hooks and CLI reach the hub. Bound to one address
     // (a tailnet or LAN IP), nothing listens on 127.0.0.1, so use that one.
     const url = `http://${selfAddress(opt.bind)}:${opt.port}`;

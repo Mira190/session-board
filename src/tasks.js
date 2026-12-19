@@ -52,7 +52,11 @@ export function groupTasks(sessions) {
     }
     return k;
   };
+  // Pulled out of its task by hand: nothing joins it back, from either side
+  // (another session naming it as its task, or sharing its branch or prompt).
+  const solo = new Set(sessions.filter((s) => s.task_manual === 'solo').map((s) => s.key));
   const union = (a, b, reason) => {
+    if (solo.has(a) || solo.has(b)) return;
     parent.set(find(a), find(b));
     for (const k of [a, b]) (why.get(k) || why.set(k, new Set()).get(k)).add(reason);
   };
@@ -62,7 +66,7 @@ export function groupTasks(sessions) {
     // Asked about the pull request by number is evidence enough for one that edited nothing.
     const reads = (x) => (reason ? !wrote(x) : reviewerWhy(x));
     const [author, reviewer] = authorWhy(a) && reads(b) ? [a, b] : authorWhy(b) && reads(a) ? [b, a] : [];
-    if (!author) return false;
+    if (!author || solo.has(author.key) || solo.has(reviewer.key)) return false;
     union(author.key, reviewer.key, 'review');
     roles.set(author.key, { role: 'author', why: authorWhy(author) });
     roles.set(reviewer.key, { role: 'reviewer', why: reason || reviewerWhy(reviewer) });

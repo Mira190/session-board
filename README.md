@@ -56,7 +56,7 @@ After you handle one, the board jumps to the next one waiting. Keyboard: `N` nex
 
 ## What leaves your machine
 
-No telemetry or board account. The hub uses `~/.session-board` by default (override with `SESSION_BOARD_HOME`). Git objects and worktrees stay with your local repositories. The server listens on `127.0.0.1` by default.
+No telemetry or board account. The hub uses `~/.session-board` by default (override with `SESSION_BOARD_HOME`). That folder holds prompts, commands and push targets, so it is kept readable by you alone (0700, files 0600), on every start. A second hub started with the same folder refuses to start while the first one answers. Git objects and worktrees stay with your local repositories. The server listens on `127.0.0.1` by default.
 
 | What | To where | When | Turn off |
 |---|---|---|---|
@@ -443,7 +443,9 @@ SESSION_BOARD_NTFY=https://ntfy.sh/your-topic node bin/session-board.js up
 - **Or set it all in the board**: Settings (⚙) → Phone notifications has the target, which kinds to push, quiet hours, the delays and whether to include the text, plus a button that sends one test notification. It is saved in `~/.session-board/config.json` (readable only by you) and applies without a restart. An environment variable that is set always wins: the dialog shows that field as "set by SESSION_BOARD_…" and does not change it. A saved push URL is never shown back in full, only its host and last two characters. `doctor` reads the same file.
 - Quiet hours (`SESSION_BOARD_QUIET=22:00-08:00`): nothing is pushed in that window; it all stays on the board.
 - By default only permissions, questions, errors, Lost sessions and PR problems are pushed; finished work awaiting review is not. Change this with `SESSION_BOARD_NOTIFY_ON`.
-- **The command text is not included by default**: it only says which session and what it needs. Commands and questions may contain code or secrets, and the push service is someone else's machine. If you really want it included, set `SESSION_BOARD_NOTIFY_DETAIL=1`.
+- **The command text is not included by default**: it only says which session and what it needs. Commands and questions may contain code or secrets, and the push service is someone else's machine. The same goes for the session's name: unless you named the session yourself or it has a PR title, the push names it by repository and branch, not by its first prompt. If you really want the text included, set `SESSION_BOARD_NOTIFY_DETAIL=1`.
+- **A protected ntfy topic**: put the user and password in the URL (`https://me:password@ntfy.example.com/topic`); they are sent as a Basic Authorization header. Titles in Chinese or with emoji arrive as written.
+- **Only the board page changes these settings**: a request to change them, send a test push or apply a fix has to come from the board page in a browser, or carry the token. Another program on the computer cannot quietly point your pushes somewhere else.
 - Many arriving at the same time are merged into one. Each waits a moment first (`SESSION_BOARD_NOTIFY_DELAY`, 4 seconds; permission requests `SESSION_BOARD_NOTIFY_DELAY_PERMISSION`, 10 seconds) and is checked against the session again just before sending: anything answered, resumed, snoozed or archived in the meantime is not pushed.
 - A session you just used in its own terminal (typed a prompt, answered a request there) is not pushed about for two minutes, since you are probably still in front of it; if the thing is still open after that, it is pushed then.
 - The link in the notification points to that session on the board. Your phone must be able to reach the board to open it; see [Your board on your phone](#your-board-on-your-phone-over-your-own-network) (or set `SESSION_BOARD_PUBLIC_URL` to an address reachable from the phone).

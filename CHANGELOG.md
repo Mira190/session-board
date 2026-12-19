@@ -30,6 +30,17 @@ result closed several ways around the board's own promises.
 
 ### Security
 
+- Push settings, the test push and the fixes in Settings take a request from
+  the board page itself (same origin, JSON) or the token. Before, any program
+  on the computer could point the phone pushes at an address of its own.
+- `~/.session-board` is kept at 0700 and the database, its WAL files and the
+  config at 0600, tightened on every start. They were 0755 and 0644, so other
+  users of the machine could read every prompt and command.
+- Without "include the text", a push no longer carries the first line of the
+  prompt as its title; it names the session by repository and branch unless
+  you named it or it has a PR title.
+- A failed push no longer reports the push address, which can hold a password.
+
 - "Open in tmux" passes the folder and window name to tmux as literal text.
   A folder named with a tmux format such as `#(command)` no longer runs that
   command when its session is opened.
@@ -109,6 +120,34 @@ result closed several ways around the board's own promises.
   answered at once instead of being held for minutes where nobody could see it.
 
 ### Fixed
+
+- Pressing A (or D, E) twice quickly no longer decides the next request, which
+  the board had just moved to and you had not seen. Keys wait a moment after
+  the drawer moves on, and while a decision is on its way.
+- After a decision, focus no longer lands on the next session's Allow button.
+- "Open session" in the delivery view opens that session.
+- Files named in Chinese (or anything outside ASCII) appear in Review.
+- The reply field is not rebuilt mid-composition, so typing with an input
+  method (pinyin, kana) is no longer cut off by live updates.
+- Muting, unmuting and a permission-mode change redraw the card.
+- The event stream is pinged every 20 seconds and the page reopens one that has
+  gone silent, so a laptop waking from sleep does not show old requests as live.
+- Error messages from the hub are shown in Chinese when the page is.
+- ntfy titles in Chinese arrived as `%E9%9C%80…`; they are sent as RFC 2047
+  encoded words, which ntfy decodes. A push URL with a user and password works.
+- A status line set before session-board that ignores its input no longer
+  crashes the bridge (EPIPE), and one that hangs is stopped after 3 seconds.
+- A save in Settings no longer wipes a config.json that does not parse, keeps
+  an edit made by hand a moment before, and two saves at once no longer share
+  a temporary file.
+- A tool call written as one line longer than 64 KB (a big Write) is still seen
+  as waiting.
+- A session pulled out of its task stays out when another session names it.
+- Triage runs with a turn limit and stops after 10 minutes, and its MCP server
+  runs on the same Node as the board.
+- `endpoint.json` is written whole, so the hook bridge never reads half of it.
+- A second hub started with the same home folder refuses to start while the
+  first one answers, instead of taking over the address the hooks use.
 
 - An archived Codex thread or cloud session was written to the log again
   every minute, for as long as Codex or the cloud kept listing it.

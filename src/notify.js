@@ -118,19 +118,21 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
   }
 
   const post = ({ ntfy, webhook }, title, body, priority, click) => Promise.all([
-    ntfy && fetcher(ntfy, {
-      method: 'POST',
-      headers: { Title: encodeURIComponent(title), Priority: priority, ...(click ? { Click: click } : {}), 'X-Title-Encoding': 'url' },
+    ntfy && send(fetcher, ntfy, {
+      headers: { Title: headerText(title), Priority: priority, ...(click ? { Click: click } : {}) },
       body,
-      signal: AbortSignal.timeout(POST_TIMEOUT_MS),
-    }),
-    webhook && fetcher(webhook, {
-      method: 'POST',
+    }, POST_TIMEOUT_MS),
+    webhook && send(fetcher, webhook, {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ title, body, priority, url: click || null }),
-      signal: AbortSignal.timeout(POST_TIMEOUT_MS),
-    }),
-  ]).catch(() => {});
+    }, POST_TIMEOUT_MS),
+  ]).then((res) => {
+    // Said once in the hub's output, so a push that never arrives is not a mystery.
+    const bad = res.find((r) => r && !r.ok);
+    if (bad && !warned) { warned = true; console.error(`Phone notification failed: ${bad.status}. Settings → Phone notifications has a test button.`); }
+    if (!bad) warned = false;
+  });
+  let warned = false;
 
   function flush() {
     clearTimeout(timer);
@@ -190,7 +192,7 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
       const [label, priority] = KIND[o.lang][kind] || KIND[o.lang].question;
       const where = [s.repo, s.host].filter(Boolean).join(' · ');
       batch.push({
-        key: s.key, kind, sig, wid: s.waiting?.id ?? null, queued: nowMs(), label, priority, title: s.title || s.session_id,
+        key: s.key, kind, sig, wid: s.waiting?.id ?? null, queued: nowMs(), label, priority, title: pushTitle(s, o.detail),
         body: [where, o.detail ? s.waiting?.detail || s.error || s.last_message : null].filter(Boolean).join('\n') || where || label,
       });
       latest.set(s.key, s);
@@ -201,15 +203,55 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
   };
 }
 
+// A session's name, as a push may show it. Most names are the first line of
+// the first prompt, which can hold code or a secret just as a command can, so
+// without "include the text" only a name the person gave it (or its PR's
+// title) is used; otherwise where it runs.
+export function pushTitle(s, detail) {
+  if (detail || s.title_manual || (s.title && s.title === s.pr?.title)) return s.title || s.session_id;
+  return [s.repo, s.branch].filter(Boolean).join(' · ') || String(s.session_id);
+}
+
+// ntfy reads headers as UTF-8 only where the client sends them so; Node's
+// fetch refuses anything outside Latin-1. A title in Chinese, or with an
+// emoji, goes as an RFC 2047 encoded word, which ntfy decodes. (Percent
+// encoding, sent before, showed on the phone as "%E9%9C%80…".)
+export function headerText(text) {
+  const t = String(text).replace(/[\r\n]+/g, ' ');
+  return /^[\x20-\x7e]*$/.test(t) ? t : `=?UTF-8?B?${Buffer.from(t, 'utf8').toString('base64')}?=`;
+}
+
+// A push address with a user and password in it (https://me:pw@ntfy.example/t)
+// is a normal way to reach a self-hosted ntfy, but fetch refuses such a URL. The
+// credentials go in an Authorization header instead. An error never repeats the
+// address, which may carry them.
+async function send(fetcher, target, { headers, body }, ms) {
+  let url = target;
+  const extra = {};
+  try {
+    const u = new URL(target);
+    if (u.username || u.password) {
+      extra.authorization = `Basic ${Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString('base64')}`;
+      u.username = ''; u.password = '';
+      url = u.href;
+    }
+  } catch { /* checked when it was saved */ }
+  try {
+    const res = await fetcher(url, { method: 'POST', headers: { ...headers, ...extra }, body, signal: AbortSignal.timeout(ms) });
+    return { ok: !!res.ok, status: res.status };
+  } catch (err) {
+    const code = err?.cause?.code || err?.code || (err?.name === 'TimeoutError' ? 'timed out' : null);
+    return { ok: false, status: code ? `could not reach the push service (${code})` : 'could not reach the push service' };
+  }
+}
+
 // One test notification, sent only when the human asks for it (`doctor
 // --push-test`, or the button in Settings). Resolves to { ok, status }.
 export async function testPush(env, { fetcher = fetch, text = 'Test notification from session-board' } = {}) {
   const ntfy = env.SESSION_BOARD_NTFY;
   const target = ntfy || env.SESSION_BOARD_WEBHOOK;
   if (!target) return { ok: false, status: 'not configured' };
-  const res = await fetcher(target, ntfy
-    ? { method: 'POST', headers: { Title: 'session-board' }, body: text, signal: AbortSignal.timeout(8000) }
-    : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'session-board', body: text }), signal: AbortSignal.timeout(8000) })
-    .catch((e) => ({ ok: false, status: e.message }));
-  return { ok: !!res.ok, status: res.status };
+  return send(fetcher, target, ntfy
+    ? { headers: { Title: headerText('session-board ✓') }, body: text }
+    : { headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'session-board', body: text }) }, 8000);
 }

@@ -1,3 +1,4 @@
+const rfc2047 = (t) => { const m = /^=\?UTF-8\?B\?(.*)\?=$/.exec(t); return m ? Buffer.from(m[1], 'base64').toString('utf8') : t; };
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { stemOf, ruleMatches, ruleProblem } from '../src/rules.js';
@@ -60,10 +61,10 @@ test('a kind-of-command rule answers waiting requests at once and future ones si
 
 test('phone push: only when away, once per thing, merged when many, without the command text by default', async () => {
   const sent = [];
-  const fetcher = async (url, init) => { sent.push({ url, title: decodeURIComponent(init.headers.Title || ''), priority: init.headers.Priority, click: init.headers.Click, body: init.body }); return { ok: true }; };
+  const fetcher = async (url, init) => { sent.push({ url, title: rfc2047(init.headers&&init.headers.Title || ''), priority: init.headers.Priority, click: init.headers.Click, body: init.body }); return { ok: true }; };
   let present = false;
   const mk = (env) => createNotifier({ env: { SESSION_BOARD_NTFY: 'https://ntfy.example/t', SESSION_BOARD_LANG: 'zh', ...env }, fetcher, boardUrl: 'http://board', isPresent: () => present, delayMs: 0 });
-  const s = (key, over = {}) => ({ key, session_id: key, title: `task ${key}`, repo: 'api', host: 'mac', state: 'needs_input', since: 1, waiting: { kind: 'permission', detail: 'cat .env' }, ...over });
+  const s = (key, over = {}) => ({ key, session_id: key, title: `task ${key}`, title_manual: true, repo: 'api', host: 'mac', state: 'needs_input', since: 1, waiting: { kind: 'permission', detail: 'cat .env' }, ...over });
   const settle = () => new Promise((r) => setTimeout(r, 15));
 
   let n = mk({});
@@ -99,7 +100,7 @@ test('phone push: only when away, once per thing, merged when many, without the 
 
 test('phone push: nothing already handled, and nothing the human is sitting in front of', async () => {
   const sent = [];
-  const fetcher = async (url, init) => { sent.push(decodeURIComponent(init.headers.Title || '')); return { ok: true }; };
+  const fetcher = async (url, init) => { sent.push(rfc2047(init.headers&&init.headers.Title || '')); return { ok: true }; };
   const env = { SESSION_BOARD_NTFY: 'https://ntfy.example/t', SESSION_BOARD_LANG: 'en' };
   const s = (key, over = {}) => ({ key, session_id: key, title: key, state: 'needs_input', since: 1, waiting: { id: 'r1', kind: 'permission' }, terminal_ts: 0, ...over });
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));

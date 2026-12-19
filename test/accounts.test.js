@@ -1,3 +1,4 @@
+const rfc2047 = (t) => { const m = /^=\?UTF-8\?B\?(.*)\?=$/.exec(t); return m ? Buffer.from(m[1], 'base64').toString('utf8') : t; };
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -101,7 +102,7 @@ test('per-account windows; an exhausted account\'s sessions leave the queue unti
 test('phone push holds back sessions whose account is at its limit', async () => {
   const sent = [];
   const env = { SESSION_BOARD_NTFY: 'https://ntfy.example/t', SESSION_BOARD_LANG: 'en' };
-  const fetcher = async (url, init) => { sent.push(decodeURIComponent(init.headers.Title || '')); return { ok: true }; };
+  const fetcher = async (url, init) => { sent.push(rfc2047(init.headers&&init.headers.Title || '')); return { ok: true }; };
   let out = new Set(['a']);
   const n = createNotifier({ env, fetcher, delayMs: 20, held: (s) => out.has(s.key) });
   const s = (key) => ({ key, session_id: key, title: key, state: 'needs_input', since: 1, waiting: { kind: 'question' }, terminal_ts: 0 });
