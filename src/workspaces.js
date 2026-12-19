@@ -220,10 +220,14 @@ export async function newWorkspace(path, branch, expected, signal) {
     // Git may have made the branch, and written files, before it stopped: leave nothing behind.
     // Twice forced: a checkout stopped part way is still marked locked.
     await git(cwd, 'worktree', 'remove', '--force', '--force', folder).catch(() => {});
+    // The folder is new (checked above) and named by us, so what is left is the half-done checkout.
+    await rm(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
+    // Where the remove failed (on Windows the stopped checkout can still hold
+    // its files for a moment), git keeps the worktree listed as locked, and
+    // prune leaves a locked one alone even after its folder is gone.
+    await git(cwd, 'worktree', 'unlock', folder).catch(() => {});
     await git(cwd, 'worktree', 'prune').catch(() => {});
     await git(cwd, 'update-ref', '-d', 'refs/heads/' + name, sha).catch(() => {});
-    // The folder is new (checked above) and named by us, so what is left is the half-done checkout.
-    await rm(folder, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
     throw err;
   }
   return { folder, name, sha, base: branch, repo: cwd };
