@@ -2,7 +2,7 @@
 // carries the human's decisions back to the agents.
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, statSync, copyFileSync, rmSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID, timingSafeEqual, createHash } from 'node:crypto';
 import { basename, extname, isAbsolute, join, normalize } from 'node:path';
@@ -117,6 +117,8 @@ function readBody(req) {
 // codes that still mean success (git diff --no-index exits 1 on a difference).
 // With a hundred sessions the hub would otherwise start a git process per
 // event; a small pool keeps it from starving the agents it is watching.
+// Requests from the drop box (cloud sessions, other machines) held open at once.
+export const DROP_HELD_MAX = 50;
 const MAX_PROCS = 4;
 let procs = 0;
 const waiting = [];
@@ -124,26 +126,51 @@ const slot = () => (procs < MAX_PROCS ? (procs += 1, Promise.resolve()) : new Pr
 const free = () => { const next = waiting.shift(); if (next) next(); else procs -= 1; };
 const run = async (cmd, args, { okCodes = [], ...opts } = {}) => {
   await slot();
+  // The board only looks: git must not take the index lock to refresh it
+  // (`git status` does by default), or the agent's own `git add` fails.
+  const env = cmd === 'git' ? { ...(opts.env || process.env), GIT_OPTIONAL_LOCKS: '0' } : opts.env;
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout: 5000, maxBuffer: 16 << 20, ...opts }, (err, out) => {
+    execFile(cmd, args, { timeout: 5000, maxBuffer: 16 << 20, ...opts, ...(env && { env }) }, (err, out) => {
       free();
       resolve(err && !okCodes.includes(err.code) ? null : out);
     });
   });
 };
 const git = async (cwd, args) => (await run('git', ['-C', cwd, ...args]))?.trim() || null;
-// `git stash create` refreshes the index and so takes its lock: two at once
-// in one repository and one of them fails. One at a time per folder, then.
+// A snapshot of the working tree (tracked files, as `git stash create` takes
+// it) written as a commit on HEAD. `git stash create` refreshes the real index
+// and so takes its lock, and an agent's own `git add` or `git commit` at that
+// moment failed with "index.lock: File exists". This builds the snapshot in a
+// copy of the index instead (beside the real one, so a split index still finds
+// its shared part), and never touches the real index. One at a time per folder.
 // Answers the snapshot's ref, the HEAD it stands for when nothing has
 // changed, or null when git failed (never HEAD: that would claim the
 // uncommitted changes were not there).
 const stashing = new Map();
+let indexCopies = 0;
+async function snapshotTree(cwd, message) {
+  const [index, head] = await Promise.all([
+    git(cwd, ['rev-parse', '--path-format=absolute', '--git-path', 'index']),
+    git(cwd, ['rev-parse', '--verify', '-q', 'HEAD^{commit}']),
+  ]);
+  if (!index || !head) return null;
+  const copy = `${index}.session-board-${process.pid}-${(indexCopies += 1)}`;
+  try {
+    try { copyFileSync(index, copy); } catch { /* no index yet: built from nothing */ }
+    const env = { ...process.env, GIT_INDEX_FILE: copy };
+    if ((await run('git', ['-C', cwd, 'add', '-u'], { env })) == null) return null;
+    const tree = (await run('git', ['-C', cwd, 'write-tree'], { env }))?.trim();
+    if (!tree) return null;
+    if (tree === (await git(cwd, ['rev-parse', 'HEAD^{tree}']))) return head;
+    const id = ['-c', 'user.name=session-board', '-c', 'user.email=session-board@localhost'];
+    return (await run('git', ['-C', cwd, ...id, 'commit-tree', tree, '-p', head, '-m', message], { env }))?.trim() || null;
+  } finally {
+    rmSync(copy, { force: true });
+    rmSync(`${copy}.lock`, { force: true });
+  }
+}
 const stashCreate = (cwd, message) => {
-  const turn = (stashing.get(cwd) || Promise.resolve()).then(async () => {
-    const out = await run('git', ['-C', cwd, 'stash', 'create', message]);
-    if (out == null) return null;
-    return out.trim() || git(cwd, ['rev-parse', 'HEAD']);
-  });
+  const turn = (stashing.get(cwd) || Promise.resolve()).then(() => snapshotTree(cwd, message));
   const settled = turn.catch(() => null);
   stashing.set(cwd, settled);
   settled.then(() => { if (stashing.get(cwd) === settled) stashing.delete(cwd); });
@@ -774,7 +801,7 @@ export function createHub({
     broadcast({ key: h.key });
     return true;
   }
-  function decide(id, decision, { message, remember, answers } = {}) {
+  function decide(id, decision, { message, remember, answers, by = 'human' } = {}) {
     const h = held.get(id);
     if (!h) return false;
     const s = store.get(h.key);
@@ -793,12 +820,12 @@ export function createHub({
     }
     if (remember && decision === 'allow' && h.tool) emit(s, 'rule.added', { tool: h.tool });
     release(id, decisionBody(decision, message));
-    emit(s, 'request.resolved', { id, decision, by: 'human' });
+    emit(s, 'request.resolved', { id, decision, by });
     return true;
   }
   // The whole text of a waiting request, as rules must see it.
   const fullDetail = (tool, input, fallback) => (input ? summarizeToolInput(tool, input, Infinity) : null) ?? fallback;
-  function holdPermission(req, res, event, input) {
+  function holdPermission(req, res, event, input, { drop = false } = {}) {
     const id = randomUUID().slice(0, 8);
     issued.add(id);
     event.data.request_id = id;
@@ -830,7 +857,7 @@ export function createHub({
     if (!parallel && !clients.size) return json(res, 200, {});
     const timer = setTimeout(() => release(id), holdMs);
     timer.unref();
-    held.set(id, { res, key: s.key, tool: event.data.tool || null, input: input || {}, timer, parallel });
+    held.set(id, { res, key: s.key, tool: event.data.tool || null, input: input || {}, timer, parallel, drop });
     // The agent gave up on the hook (answered in its own UI, interrupted, died).
     res.on('close', () => held.delete(id) && (clearTimeout(timer), broadcast({ key: s.key })));
     broadcast({ key: s.key });
@@ -1054,8 +1081,9 @@ export function createHub({
       failed_commands: count('tool.finished', (e) => e.data?.ok === false),
       requests: count('permission.requested') + count('question.asked'),
       allowed: decisions.filter((d) => d.decision === 'allow' || d.decision === 'answer').length,
-      denied: decisions.filter((d) => d.decision === 'deny').length,
-      by_rule: decisions.filter((d) => d.by && d.by !== 'human').length,
+      // Stopping a session declines what it was asking, but that was no answer to the request.
+      denied: decisions.filter((d) => d.decision === 'deny' && d.by !== 'stop').length,
+      by_rule: decisions.filter((d) => d.by && d.by !== 'human' && d.by !== 'stop').length,
       compactions: count('context.compacted'),
       total_compactions: s.compactions,
     };
@@ -1255,7 +1283,11 @@ export function createHub({
       (s) => !s.archived && isLocal(s) && (s.state === 'working' || s.state === 'needs_input') &&
         now() - s.last_event_ts > SETTLE_MS &&
         // A hook we are still holding open is the agent waiting on us, alive.
-        ![...held.values()].some((h) => h.key === s.key),
+        ![...held.values()].some((h) => h.key === s.key) &&
+        // A Codex thread known only from Codex's own server: that server says
+        // when it stops. Its state is re-sent only when it changes, so a thread
+        // marked lost here would stay lost while Codex still runs it.
+        !(codexApp && s.agent === 'codex' && s.listed && !s.hooked),
     );
     // The first run always looks, so the board can say what this check can see.
     if (!suspects.length && liveness) return 0;
@@ -1596,7 +1628,11 @@ export function createHub({
       const events = viaDrop ? raw.map(dropped).filter(dropMayTouch) : raw;
       if (viaDrop && raw.length && !events.length) return json(res, 200, {});
       if (payload.hook_event_name === 'PermissionRequest' && events.length) {
-        return holdPermission(req, res, events[0], payload.tool_input);
+        // Each request held open is a socket kept for minutes. The drop box's
+        // token sits in every cloud session's environment, so one sender could
+        // otherwise hold thousands. Past the cap the agent asks in its own UI.
+        if (viaDrop && [...held.values()].filter((h) => h.drop).length >= DROP_HELD_MAX) return json(res, 200, {});
+        return holdPermission(req, res, events[0], payload.tool_input, { drop: viaDrop });
       }
       const s = ingest(events);
       // Snapshot the working tree at both edges of a turn (see snapTurn). The
@@ -1904,7 +1940,7 @@ export function createHub({
         : json(res, 410, { error: 'this request is no longer waiting on the board' });
     }
 
-    const act = path.match(/^\/api\/sessions\/([^/]+)\/(ack|unack|archive|unarchive|seen|unseen|snooze|unsnooze|mute|unmute|events|message|checked|diff|rule|detail|task|rename|viewed|stop|terminal)$/);
+    const act = path.match(/^\/api\/sessions\/([^/]+)\/(ack|unack|archive|unarchive|seen|unseen|snooze|unsnooze|mute|unmute|events|message|checked|diff|rule|detail|state|task|rename|viewed|stop|terminal)$/);
     if (act) {
       const key = decodeURIComponent(act[1]);
       const s = store.get(key);
@@ -1912,6 +1948,9 @@ export function createHub({
       const verb = act[2];
       if (req.method === 'GET') {
         if (verb === 'events') return json(res, 200, store.events(key));
+        // One session in full, and nothing else: what a client waiting on it
+        // polls, instead of the whole board each second.
+        if (verb === 'state') return json(res, 200, full(s));
         if (verb === 'detail') {
           const since = Number(url.searchParams.get('since')) || 0;
           const coverage = { checked: [], unknown: [], skipped: [] };
@@ -1945,7 +1984,7 @@ export function createHub({
         if (verb === 'stop') {
           emit(s, 'human.stop_requested');
           // A request it is blocked on would keep it from ever reaching its next hook.
-          for (const r of store.get(key).requests) if (r.id && held.has(r.id)) decide(r.id, 'deny', { message: 'Stopped from session-board by the user.' });
+          for (const r of store.get(key).requests) if (r.id && held.has(r.id)) decide(r.id, 'deny', { message: 'Stopped from session-board by the user.', by: 'stop' });
           return json(res, 200, view(store.get(key)));
         }
         if (verb === 'terminal') {

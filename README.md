@@ -422,10 +422,11 @@ Verified with Codex 0.172.0 (`npm i -g @openai/codex`, linux x64), run for real 
 ## Sessions on another machine
 
 ```bash
+SESSION_BOARD_TOKEN=a-long-random-secret node bin/session-board.js up   # the hub, with a token
 node bin/session-board.js remote that-machines-ssh-name
 ```
 
-It prints a hooks snippet (HTTP only, so that machine does not need session-board) and opens an SSH reverse tunnel: the agents there post to their own `localhost`, and the tunnel carries it to your hub. No relay service, no port exposed.
+It prints a hooks snippet (HTTP only, so that machine does not need session-board) and opens an SSH reverse tunnel: the agents there post to their own `localhost`, and the tunnel carries it to your hub. No relay service. The tunnel does put the hub on that machine's `localhost`, where every user and program there can reach it, so `remote` refuses to run unless the hub has a token; set the same `SESSION_BOARD_TOKEN` in the environment Claude Code starts in over there.
 
 - Works: seeing those sessions, approving and answering their requests.
 - Does not: replying, diffs, PR status, which need the files locally.

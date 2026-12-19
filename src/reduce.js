@@ -310,9 +310,22 @@ export function reduce(prev, ev) {
   if (!ev.type.startsWith('human.') && !['session.ended', 'session.lost', 'session.imported', 'session.settled', 'meta.updated', 'usage.updated', 'pr.updated', 'rule.added', 'rule.removed', 'request.resolved', 'reply.sent', 'task.assigned', 'triage.noted', 'cloud.snapshot', 'cloud.branch', 'cloud.branch.gone', 'codex.thread', 'files.attributed', 'context.compacted', 'base.checked'].includes(ev.type)) s.archived = false;
 
   const working = () => enter(s, 'working', ts);
+  // A reply waiting for the turn to end is handed over by the Stop hook of the
+  // process it was written for. Once that process is gone it must not wait for
+  // the next one: a session resumed a day later would get it as a fresh order.
+  const dropQueued = () => {
+    const fail = (r) => r.via === 'hook' && r.state === 'submitted' ? { ...r, state: 'failed', reason: 'The session ended before the reply was handed over', confirmed: ts } : r;
+    if (s.dispatchHistory) s.dispatchHistory = s.dispatchHistory.map(fail);
+    if (s.dispatch) s.dispatch = fail(s.dispatch);
+    s.queued = [];
+    if (s.outgoing?.via === 'hook') s.outgoing = null;
+  };
 
   switch (ev.type) {
     case 'session.started':
+      // A new process for this session (resumed, or started again): what was
+      // queued for the old one is not handed to it.
+      if (prev && (d.source === 'resume' || d.source === 'startup')) dropQueued();
       if (d.title && !s.title) s.title = clip(d.title, 120);
       s.tmux = d.tmux || null;
       // A resumed/forked session waits for a prompt; compaction happens mid-turn.
@@ -508,6 +521,7 @@ export function reduce(prev, ev) {
       break;
 
     case 'session.ended':
+      dropQueued();
       s.helpers_pending = false;
       s.subagents = 0;
       s.background = 0;
@@ -522,6 +536,7 @@ export function reduce(prev, ev) {
     case 'session.lost':
       // Reconciliation found no live agent process behind a session we showed
       // as active. Say so rather than keep claiming it is working.
+      dropQueued();
       s.requests = [];
       s.subagents = 0;
       s.background = 0;

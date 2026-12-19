@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, realpathSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, realpathSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { createHub } from '../src/hub.js';
@@ -225,18 +225,19 @@ test('usage-limit windows and context fill arrive through the status line bridge
   await hub.close();
 });
 
-test('a snapshot git could not take is not recorded as "nothing had changed"', async (t) => {
+test('a snapshot is taken while another git command holds the index, and keeps the uncommitted changes', async (t) => {
   const dir = repo();
   writeFileSync(join(dir, 'wip.txt'), 'the human was mid-edit before the session began\n');
   const head = git(dir, 'rev-parse', 'HEAD');
-  // Another git command holds the index (an editor, a hook, a second snapshot).
+  // Another git command holds the index (an editor, a hook, the agent's own git add).
   writeFileSync(join(dir, '.git', 'index.lock'), '');
   const { hub, hook } = await start();
   t.after(() => hub.close());
   await hook('s', dir, 'UserPromptSubmit', { prompt: 'go' });
-  await new Promise((r) => setTimeout(r, 400));
-  assert.notEqual(hub.store.get('claude:s').baseline, head);
-  assert.equal(hub.store.get('claude:s').turn_trees?.[1]?.start?.tree ?? null, null);
+  const baseline = await until(() => hub.store.get('claude:s').baseline);
+  assert.notEqual(baseline, head, 'never "nothing had changed"');
+  assert.match(git(dir, 'diff', '--name-only', head, baseline), /wip\.txt/);
+  assert.equal(readFileSync(join(dir, '.git', 'index.lock'), 'utf8'), '', 'the lock it did not take is left as it was');
 });
 
 test('snapshots taken at the same moment in one folder all keep the uncommitted changes', async (t) => {

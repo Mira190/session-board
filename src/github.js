@@ -91,9 +91,23 @@ export function createGitHub({
     const hit = lists.get(key);
     if (hit && Date.now() - hit.at < LIST_TTL) return hit.promise;
     const promise = load().catch(() => null);
+    lists.delete(key);
     lists.set(key, { at: Date.now(), promise });
+    // One entry per repository or worktree ever seen: keep the recent ones.
+    while (lists.size > 200) lists.delete(lists.keys().next().value);
     return promise;
   }
+  // A branch with no PR is asked about on every turn end. The answer "none"
+  // is kept as long as a list is, so a busy session does not ask each time.
+  const none = new Map(); // repo|branch -> when "no PR" was heard
+  const knownNone = (key) => { const at = none.get(key); return at != null && Date.now() - at < LIST_TTL; };
+  const noteNone = (key, prs) => {
+    if (prs.length) { none.delete(key); return; }
+    none.set(key, Date.now());
+    while (none.size > 1000) none.delete(none.keys().next().value);
+  };
+  // Rate limited (403/429): no REST calls until GitHub says to try again.
+  let coolUntil = 0;
   const byBranch = (prs, branchOf) => {
     const map = new Map();
     for (const p of prs) (map.get(branchOf(p)) || map.set(branchOf(p), []).get(branchOf(p))).push(p);
@@ -109,9 +123,12 @@ export function createGitHub({
     });
     if (all == null) return undefined; // gh failed: let the caller try REST
     if (all.has(branch)) return pick(all.get(branch).map(fromGh));
+    if (knownNone(`gh:${cwd}|${branch}`)) return null;
     const out = await exec('gh', ['pr', 'list', '--head', branch, '--state', 'all', '--limit', '5', '--json', GH_FIELDS], cwd);
     if (out == null) return undefined;
-    return pick(JSON.parse(out).map(fromGh));
+    const prs = JSON.parse(out);
+    noteNone(`gh:${cwd}|${branch}`, prs);
+    return pick(prs.map(fromGh));
   }
 
   async function rest(path) {
@@ -124,6 +141,11 @@ export function createGitHub({
       },
       signal: AbortSignal.timeout(15_000),
     });
+    if (res.status === 403 || res.status === 429) {
+      const after = Number(res.headers?.get?.('retry-after'));
+      const reset = Number(res.headers?.get?.('x-ratelimit-reset'));
+      coolUntil = Date.now() + (after > 0 ? after * 1000 : reset > 0 ? Math.max(0, reset * 1000 - Date.now()) : 5 * 60_000);
+    }
     if (!res.ok) throw new Error(`GitHub answered ${res.status}`);
     return res.json();
   }
@@ -134,8 +156,10 @@ export function createGitHub({
         (p) => (p.head?.repo?.owner?.login === owner || !p.head?.repo ? p.head?.ref : null)));
     let found = all?.get(branch);
     if (!found) {
+      if (knownNone(`rest:${owner}/${repo}|${branch}`)) return null;
       const q = new URLSearchParams({ head: `${owner}:${branch}`, state: 'all', per_page: '5', sort: 'updated', direction: 'desc' });
       found = await rest(`/repos/${owner}/${repo}/pulls?${q}`);
+      noteNone(`rest:${owner}/${repo}|${branch}`, found);
     }
     const pr = pick(found.map(fromRest));
     if (pr?.state === 'open' && pr.head_sha) {
@@ -155,7 +179,7 @@ export function createGitHub({
         if (pr !== undefined) return pr;
       }
       const target = slug || (cwd ? parseRemote(await exec('git', ['-C', cwd, 'remote', 'get-url', 'origin'])) : null);
-      if (!target) return undefined;
+      if (!target || Date.now() < coolUntil) return undefined;
       return await viaRest(target, branch);
     } catch {
       return undefined;
