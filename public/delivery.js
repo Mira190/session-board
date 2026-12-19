@@ -29,7 +29,7 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
   const input = (value = '', placeholder = '') => el('input', { value, placeholder });
   const area = (value = '', rows = 4) => el('textarea', { value, rows });
   const check = checked => el('input', { type: 'checkbox', checked });
-  const select = options => el('select', {}, options.map(o => el('option', { value: o, textContent: o })));
+  const select = options => el('select', {}, options.map(o => el('option', { value: o, textContent: t(o) })));
   const pre = textContent => el('pre', { textContent });
   const date = at => new Date(at).toLocaleString();
   const btn = (textContent, fn, primary = false, disabled = false) => el('button', {
@@ -485,7 +485,7 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
         : el('div', {}, small((result.test ? t('Git merge clean') : t('Git merge clean · no tests run')) + ' · ' + result.tree),
           result.test && el('details', {}, el('summary', {}, (result.test.stale ? t('Stale') : t('Historical preview only')) + ' · node --test · ' + result.test.status + ' · ' + date(result.test.at)),
             pre(result.test.imageId + '\n' + result.test.output)),
-          result.review && pre(t('Manual verdict') + ' · ' + result.review.verdict + ' · ' + date(result.review.at) + '\n' + result.review.note),
+          result.review && pre(t('Manual verdict') + ' · ' + t(result.review.verdict) + ' · ' + date(result.review.at) + '\n' + result.review.note),
           el('details', {}, el('summary', {}, t('Combined changes')), pre(result.stat || '—')),
           result.delta != null && el('details', {}, el('summary', {}, t('Since previous preview')), pre(result.delta || '—')),
           el('details', {}, el('summary', {}, t('Committed instruction fingerprints')), pre(files))));

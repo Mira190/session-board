@@ -83,7 +83,7 @@ const HELP = `session-board — one place for all your coding-agent sessions
   session-board up                        install hooks for the agents found here, then serve
   session-board serve                     start the hub and the board UI
   session-board install <claude|codex>    add hooks to the agent's config
-  session-board install claude --statusline   also report usage-limit windows to the board (subscribers)
+  session-board install claude --statusline   only the status line bridge: usage-limit windows for the board (subscribers; install the hooks first)
   session-board install claude --http-only    Claude Code posts straight to the hub, with no command bridge
   session-board remote <ssh-host>         bring sessions on another machine onto this board
   session-board watch <git url|folder>    also look for cloud sessions in a repository this machine has not used
@@ -91,7 +91,7 @@ const HELP = `session-board — one place for all your coding-agent sessions
   session-board cloud-setup --url https://…   make this repository's Claude cloud sessions report to your hub
   session-board cloud-reporter [--local]  how to list all your Claude cloud sessions on the board
   session-board codex-cloud               show how Codex cloud tasks are read (enable with SESSION_BOARD_CODEX_CLOUD=1)
-  session-board uninstall <claude|codex>  remove them again (add --statusline for the status line bridge)
+  session-board uninstall <claude|codex>  remove them again (with --statusline: only the status line bridge)
   session-board uninstall                 remove everything it added to Claude Code and Codex
   session-board doctor [--push-test]      check on this machine that every piece actually works
   session-board status                    is the hub up, are the hooks in place
@@ -438,9 +438,13 @@ async function main() {
     const asked = process.argv.some((a) => a === '--port' || a.startsWith('--port=')) || process.env.SESSION_BOARD_PORT;
     const port = String((!asked && (() => { try { return new URL(url).port; } catch { return ''; } })()) || opt.port);
     if (!/^\d{1,5}$/.test(port)) throw new Error(`not a port: ${port}`);
+    // The tunnel opens this hub, the whole board, on the other machine's
+    // localhost. Without a token anyone on that machine (another user, any
+    // process) could read every session there and approve commands here.
+    if (!token) throw new Error(`remote needs SESSION_BOARD_TOKEN: the tunnel puts this hub on ${arg}'s localhost, where every user and program there could otherwise read the board and approve requests. Start the hub with SESSION_BOARD_TOKEN set (16+ characters), then run this again.`);
     const snippet = JSON.stringify(remoteHooks({ port, host: arg, token }));
     console.log(`On ${arg}, merge this into ~/.claude/settings.json under "hooks" (it only posts to its own localhost:${port}):\n\n${snippet}\n`);
-    if (token) console.log(`This hub requires a token: on ${arg}, set SESSION_BOARD_TOKEN to the same value in the environment Claude Code starts in.\n`);
+    console.log(`This hub requires a token: on ${arg}, set SESSION_BOARD_TOKEN to the same value in the environment Claude Code starts in.\n`);
     console.log(`Opening the tunnel: ${arg}:${port} -> this hub. Leave this running; Ctrl+C to stop.`);
     console.log('From here you can see those sessions and approve or answer their requests. Replying, diffs and PR status need the files, so they stay on that machine.\n');
     for (;;) {

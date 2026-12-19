@@ -30,6 +30,12 @@ result closed several ways around the board's own promises.
 
 ### Security
 
+- `session-board remote` refuses to run without `SESSION_BOARD_TOKEN`. Its SSH
+  tunnel puts the hub on the other machine's localhost, where without a token
+  every user and program there could read the board and approve requests.
+- The drop box holds at most 50 requests open at once; past that the agent asks
+  in its own UI, so a leaked drop token cannot tie up the hub's sockets.
+
 - Push settings, the test push and the fixes in Settings take a request from
   the board page itself (same origin, JSON) or the token. Before, any program
   on the computer could point the phone pushes at an address of its own.
@@ -120,6 +126,39 @@ result closed several ways around the board's own promises.
   answered at once instead of being held for minutes where nobody could see it.
 
 ### Fixed
+
+- A quick second A no longer approves the next request in the same session:
+  the pause after the drawer changes also covers a new request in one session.
+- A command over several lines is never offered in a batch card, which showed
+  only its first line.
+- A, D and E do nothing in Board view or on the phone's list, where the request
+  they would decide is not on the screen.
+- On a phone, the session at the top of the list is no longer marked read
+  without being opened, and "Mark unread" no longer undoes itself.
+- Writing a line comment or an answer of your own keeps the drawer on that
+  session when a new request arrives elsewhere.
+- Folds stay as you left them when the drawer redraws: one whose count grows
+  ("Event log (latest 11)") no longer closes, a collapsed file no longer opens.
+- "Mark as reviewed" shows ticked at once instead of flipping back.
+- "Tell N to continue" on the usage-limit card works the second time, and says
+  why when some were not sent. "Allow all" cannot be sent twice.
+- The wait time in the drawer counts up; event log lines and review verdicts
+  are translated.
+- A reply queued for the end of a turn is dropped, and shown as not handed over,
+  when the session ends or is lost. It was handed to the session as a new order
+  whenever it was resumed, even a day later.
+- The board's snapshots of the working tree no longer take the git index lock,
+  and its read-only git commands set `GIT_OPTIONAL_LOCKS=0`: an agent's own
+  `git add` or `git commit` failed with "index.lock: File exists".
+- A Codex thread known only from Codex's own server is no longer marked lost
+  (and left lost) while Codex still runs it.
+- Stopping a session is no longer counted as denying the command it was asking
+  about, so it does not lead to a suggested deny rule.
+- MCP `get_session` returns the files edited and the whole last prompt and
+  message; `wait_for_session` polls that one session, not the whole board.
+- "No pull request for this branch" is remembered for 45 seconds, a GitHub rate
+  limit pauses REST lookups until it resets, and the list cache is bounded.
+- `install claude --statusline` help says it installs only the status line.
 
 - Pressing A (or D, E) twice quickly no longer decides the next request, which
   the board had just moved to and you had not seen. Keys wait a moment after
