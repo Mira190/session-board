@@ -149,11 +149,9 @@ const git = async (cwd, args) => (await run('git', ['-C', cwd, ...args]))?.trim(
 const stashing = new Map();
 let indexCopies = 0;
 async function snapshotTree(cwd, message) {
-  const [index, head] = await Promise.all([
-    git(cwd, ['rev-parse', '--path-format=absolute', '--git-path', 'index']),
-    git(cwd, ['rev-parse', '--verify', '-q', 'HEAD^{commit}']),
-  ]);
-  if (!index || !head) return null;
+  // One call for the index's path, HEAD and its tree (fails with no commit yet).
+  const [index, head, headTree] = ((await git(cwd, ['rev-parse', '--path-format=absolute', '--git-path', 'index', 'HEAD^{commit}', 'HEAD^{tree}'])) || '').split('\n');
+  if (!index || !head || !headTree) return null;
   const copy = `${index}.session-board-${process.pid}-${(indexCopies += 1)}`;
   try {
     try { copyFileSync(index, copy); } catch { /* no index yet: built from nothing */ }
@@ -161,7 +159,7 @@ async function snapshotTree(cwd, message) {
     if ((await run('git', ['-C', cwd, 'add', '-u'], { env })) == null) return null;
     const tree = (await run('git', ['-C', cwd, 'write-tree'], { env }))?.trim();
     if (!tree) return null;
-    if (tree === (await git(cwd, ['rev-parse', 'HEAD^{tree}']))) return head;
+    if (tree === headTree) return head;
     const id = ['-c', 'user.name=session-board', '-c', 'user.email=session-board@localhost'];
     return (await run('git', ['-C', cwd, ...id, 'commit-tree', tree, '-p', head, '-m', message], { env }))?.trim() || null;
   } finally {

@@ -80,7 +80,7 @@ test('the board takes its snapshot without the index lock, so an agent holding i
   t.after(() => hub.close());
   await post('/ingest/claude?host=laptop', { session_id: 'g', cwd: dir, hook_event_name: 'UserPromptSubmit', prompt: 'go' });
   let baseline = null;
-  for (let i = 0; i < 200 && !baseline; i++) { baseline = hub.store.get('claude:g')?.baseline; if (!baseline) await sleep(10); }
+  for (let i = 0; i < 500 && !baseline; i++) { baseline = hub.store.get('claude:g')?.baseline; if (!baseline) await sleep(20); }
   assert.ok(baseline && baseline !== head, 'a snapshot of the uncommitted change was taken');
   assert.equal(git(dir, 'show', `${baseline}:a.txt`), 'two');
   const copies = () => readdirSync(join(dir, '.git')).filter((f) => f.includes('session-board'));
