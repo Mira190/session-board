@@ -50,6 +50,7 @@ try {
       interval: { type: 'string', default: '20' },
       'dry-run': { type: 'boolean', default: false },
       clear: { type: 'boolean', default: false },
+      short: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
       version: { type: 'boolean', short: 'v', default: false },
     },
@@ -95,6 +96,7 @@ const HELP = `session-board — one place for all your coding-agent sessions
   session-board uninstall                 remove everything it added to Claude Code and Codex
   session-board doctor [--push-test]      check on this machine that every piece actually works
   session-board status                    is the hub up, are the hooks in place
+  session-board status --short            just how many wait on you (for a tmux or menu bar status line; - when the hub is down)
   session-board backfill [--days 7]       import sessions that predate the hooks
   session-board mcp                       MCP server (stdio) so agents can read the board
   session-board triage [--once] [--model m] [--interval 20]   have an agent pre-read the queue and write a note on each item
@@ -554,6 +556,12 @@ and each run costs that session a turn, so use it on demand or on a slow schedul
     const { url, token } = await endpoint();
     const up = await fetch(`${url}/api/sessions`, { headers: authHeaders(token), signal: AbortSignal.timeout(1500) })
       .then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    // One short line for a status bar, refreshed every few seconds: the count
+    // of what waits on you, nothing when nothing does, - when the hub is down.
+    if (opt.short) {
+      console.log(!Array.isArray(up?.queue) ? '-' : up.queue.length ? String(up.queue.length) : '');
+      return;
+    }
     console.log(`hub     ${url}  ${up ? `up, ${up.sessions.length} sessions, ${up.queue.length} waiting on you` : 'not reachable'}`);
     for (const agent of ['claude', 'codex']) {
       const s = status(agent);

@@ -22,6 +22,23 @@ export const setLangPref = (v) => store.set(LANGS.includes(v) ? v : 'auto');
 export const lang = () => (langPref() === 'auto' ? systemLang() : langPref());
 
 const ZH = {
+  'Presenting': '演示',
+  'Presenting: text is hidden. Press P to show it again.': '演示模式：文字已遮住，再按 P 显示。',
+  'Text shown again.': '文字已重新显示。',
+  'Subagents: {n} running': '子代理：{n} 个在运行',
+  'Subagents ({n})': '子代理（{n}）',
+  'finished': '已结束',
+  'running {age}': '已运行 {age}',
+  'subagent': '子代理',
+  'Searching for “{q}”…': '正在搜索“{q}”…',
+  'Search': '搜索',
+  'Restore and open': '恢复并打开',
+  '{n} sessions mention “{q}”': '{n} 个会话提到“{q}”',
+  'No conversation mentions “{q}”': '没有对话提到“{q}”',
+  'Prompts, replies and requests the board has seen, newest first. All the words must be in one message.': '看板见过的提示词、回复和请求，最新的在前。所有词需要出现在同一条消息里。',
+  'archived': '已归档',
+  'search needs at least 2 characters': '搜索至少要 2 个字符',
+  'Filter sessions… (/) · Enter searches history': '筛选会话…（/）· 回车搜索历史',
   'The changes in this worktree are too large to review here (over 64 MB of diff). Review and commit them in Git.': '这个工作区的改动太大（差异超过 64 MB），没法在这里审阅。请在 Git 里审阅并提交。',
   'The session ended before the reply was handed over': '回复还没交给它，会话就结束了',
   'Not sent to {n}: {why}': '{n} 个没发出：{why}',

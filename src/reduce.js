@@ -92,6 +92,7 @@ function blank(ev) {
     transcript: null,
     background: 0,
     subagents: 0,
+    helpers: [], // the latest subagents: { id, type, since, ended, tool, message }, running ones first to stay
     current_tool: null,
     open_tool: null, // { tool, ts } a tool call whose start was reported and whose end was not yet
     last_prompt: null,
@@ -271,6 +272,7 @@ export const checkKind = (command) => (typeof command === 'string' ? (CHECKS.fin
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const MAX_FILES = 300;
+const MAX_HELPERS = 12;
 
 // `limit` is how much a card shows. Rules are matched with no limit (Infinity),
 // so nothing past the cut can ride along on a rule meant for its first part.
@@ -310,6 +312,8 @@ export function reduce(prev, ev) {
   if (!ev.type.startsWith('human.') && !['session.ended', 'session.lost', 'session.imported', 'session.settled', 'meta.updated', 'usage.updated', 'pr.updated', 'rule.added', 'rule.removed', 'request.resolved', 'reply.sent', 'task.assigned', 'triage.noted', 'cloud.snapshot', 'cloud.branch', 'cloud.branch.gone', 'codex.thread', 'files.attributed', 'context.compacted', 'base.checked'].includes(ev.type)) s.archived = false;
 
   const working = () => enter(s, 'working', ts);
+  // The turn or the session ended: no helper of it runs on.
+  const stopHelpers = () => { if (s.helpers?.some((h) => !h.ended)) s.helpers = s.helpers.map((h) => (h.ended ? h : { ...h, ended: ts })); };
   // A reply waiting for the turn to end is handed over by the Stop hook of the
   // process it was written for. Once that process is gone it must not wait for
   // the next one: a session resumed a day later would get it as a fresh order.
@@ -369,6 +373,7 @@ export function reduce(prev, ev) {
       // A SubagentStop that never came would otherwise keep every later turn
       // from reaching review; whatever helpers really run report again.
       s.subagents = 0;
+      stopHelpers();
       s.last_prompt = clip(d.prompt, 600);
       if (!s.title && d.prompt) s.title = clip(String(d.prompt).split('\n')[0], 120);
       if (!s.first_prompt && d.prompt) s.first_prompt = clip(d.prompt, 600);
@@ -386,6 +391,9 @@ export function reduce(prev, ev) {
         open(s, ts, 'question', d.tool, summarizeToolInput(d.tool, d.input), null, questionsOf(d.input), undefined, d.use);
       } else {
         s.current_tool = { tool: d.tool, detail: summarizeToolInput(d.tool, d.input) };
+        if (d.helper && s.helpers?.some((h) => h.id === d.helper)) {
+          s.helpers = s.helpers.map((h) => (h.id === d.helper ? { ...h, tool: clip(`${d.tool || ''} ${s.current_tool.detail || ''}`.trim(), 160) } : h));
+        }
         s.open_tool = { tool: d.tool ?? null, ts };
       }
       // Remember which files this session set out to change, so review can
@@ -491,6 +499,7 @@ export function reduce(prev, ev) {
       // Helpers do not outlive a failed or interrupted turn; a count left over
       // (a missed SubagentStop) would keep every later turn out of review.
       s.subagents = 0;
+      stopHelpers();
       s.helpers_pending = false;
       enter(s, 'failed', ts);
       s.error = clip(d.error || 'unknown error', 300);
@@ -502,28 +511,39 @@ export function reduce(prev, ev) {
       s.terminal_ts = ts;
       s.requests = [];
       s.subagents = 0;
+      stopHelpers();
       s.helpers_pending = false;
       enter(s, 'idle', ts);
       break;
 
     case 'subagent.started':
       s.subagents += 1;
+      // Each helper on its own, so the drawer can say which one is still
+      // running and what it is doing, not only "+3 helpers".
+      s.helpers = [...(s.helpers || []), { id: d.helper || null, type: clip(d.agent_type || '', 60) || null, since: ts, ended: null, tool: null, message: null }].slice(-MAX_HELPERS);
       working();
       break;
 
-    case 'subagent.stopped':
+    case 'subagent.stopped': {
       s.subagents = Math.max(0, s.subagents - 1);
+      const list = [...(s.helpers || [])];
+      // The one named, else the oldest still running of that type, else the oldest still running.
+      const i = [(h) => d.helper && h.id === d.helper, (h) => !h.ended && d.agent_type && h.type === d.agent_type, (h) => !h.ended]
+        .map((f) => list.findIndex((h) => !h.ended && f(h))).find((n) => n >= 0) ?? -1;
+      if (i >= 0) { list[i] = { ...list[i], ended: ts, message: d.message ? clip(d.message, 400) : list[i].message }; s.helpers = list; }
       // The turn already ended and the last helper just finished: now it is done.
       if (s.helpers_pending && s.subagents === 0 && s.phase === 'working') {
         s.helpers_pending = false;
         enter(s, 'review', ts);
       }
       break;
+    }
 
     case 'session.ended':
       dropQueued();
       s.helpers_pending = false;
       s.subagents = 0;
+      stopHelpers();
       s.background = 0;
       s.requests = [];
       s.stop_requested = false;
@@ -539,6 +559,7 @@ export function reduce(prev, ev) {
       dropQueued();
       s.requests = [];
       s.subagents = 0;
+      stopHelpers();
       s.background = 0;
       s.helpers_pending = false;
       enter(s, 'unknown', ts);

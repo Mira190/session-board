@@ -219,6 +219,10 @@ A person can closely watch only a handful of sessions, so once the scale goes up
 
   *The end of the queue with 150 sessions: the 56 working ones are folded into one line per project.*
 - **Filter**: press `/` and type a project, title, machine, branch, PR number, or words from the last prompt, the last reply or the pending command; all three views are filtered at the same time.
+- **Search history**: type in the filter and press Enter to search every conversation the board has seen, archived sessions included: prompts, replies, the commands and questions they asked about, your own replies. All the words must be in one message; one hit per session, newest first, and "Restore and open" brings an archived one back.
+- **Subagents one by one**: a session that runs subagents lists each of them in its drawer: which are still running and on what tool, and what the finished ones said. MCP `get_session` returns the same list.
+- **The count outside the tab**: the tab's icon carries the number waiting on you, and so does the app icon where the board is installed as an app. `session-board status --short` prints just that number (nothing when none, `-` when the hub is down), for a tmux, xbar or waybar status line.
+- **Presenting** (`P`): commands, prompts, replies, paths and diffs are blurred so the board can be shown on a shared screen, and browser notifications carry no text. Press `P` again to show them.
 - **The Office has one room per project**: each room is labeled with how many are waiting for you, how many are to review, and how many are working. Past 16 sessions the desks automatically become compact. Your desk and the queue stay fixed at the top, the queue takes at most two rows, those that do not fit raise a red flag at their own desks, and the end of the queue shows how many more there are.
 
 Three things were done for performance: the live updates sent to the browser now carry only the sessions that changed; the page redraws only the cards whose content changed; and the PRs of one repository are queried together, with git subprocesses limited in concurrency.

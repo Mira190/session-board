@@ -1261,6 +1261,18 @@ function diffView(diff) {
   return el('pre', { className: 'diff' }, diff.split('\n').map((l) => el('span', { className: cls(l), textContent: l || ' ' })));
 }
 
+// Its subagents one by one: which is still running and on what, and what
+// the finished ones said, instead of a count alone.
+function helpersPanel(s) {
+  const running = s.helpers.filter((h) => !h.ended);
+  const list = [...running, ...s.helpers.filter((h) => h.ended).reverse()];
+  return el('details', { className: 'helpers', open: running.length > 0, dataset: { fold: 'helpers' } },
+    el('summary', { textContent: running.length ? t('Subagents: {n} running', { n: running.length }) : t('Subagents ({n})', { n: s.helpers.length }) }),
+    el('ul', { className: 'timeline' }, list.map((h) => el('li', { dataset: { state: h.ended ? 'done' : 'running' } },
+      el('time', { textContent: h.ended ? t('finished') : t('running {age}', { age: age(h.since) }) }),
+      el('span', { textContent: [h.type || t('subagent'), !h.ended && h.tool, h.ended && h.message].filter(Boolean).join(' · ') })))));
+}
+
 function replyBox(s) {
   if (!s.reply) {
     if (s.managed && s.state === 'working') return el('p', { className: 'note reply-part', textContent: t('Codex is running in the original worktree') });
@@ -1567,6 +1579,7 @@ function nowBlock(s, d, history) {
   }
   if (MODES[s.permission_mode]?.[1] === 'risky') kids.push(el('div', { className: 'warn', textContent: t('It runs in “{mode}” mode: it can run commands without asking, so nothing reaches this board to approve.', { mode: s.permission_mode }) }));
   if (s.helpers_pending) kids.push(el('div', { className: 'note', textContent: t('Its turn ended, but {n} subagents are still running: it counts as done when they finish.', { n: s.subagents }) }));
+  if (s.helpers?.length) kids.push(helpersPanel(s));
   if (s.snoozed) actions.append(el('button', { className: 'primary', textContent: t('Handle now'), onclick: () => call(`/api/sessions/${encodeURIComponent(s.key)}/unsnooze`, {}).catch((e) => say(s.key, e.message)) }));
   if (s.trust === 'unconfirmed') kids.push(el('div', { className: 'note unsure', textContent: t('The board cannot see what it is doing right now. If it is waiting for you, the prompt is in its own terminal: look there. This clears by itself with its next hook.') }));
   if (s.requests.length > 1) kids.push(el('div', { className: 'note', textContent: t('{n} more requests are queued behind this one.', { n: s.requests.length - 1 }) }));
@@ -2023,6 +2036,32 @@ function paintSummary() {
   $('#learn').textContent = snap.suggestions ? t('Learned {n}', { n: snap.suggestions }) : t('Learned');
   $('#learn').classList.toggle('fresh', !!snap.suggestions);
   document.title = `${count.attention ? `(${count.attention}) ` : ''}Session Board`;
+  showBadge(count.attention);
+}
+
+// Presenting (P): commands, prompts, replies, paths and diffs are blurred, so
+// the board can be shown on a shared screen. Kept for this browser only, and
+// browser notifications then carry no text either.
+const presenting = () => document.body.classList.contains('presenting');
+function setPresenting(on) {
+  document.body.classList.toggle('presenting', on);
+  prefs.set('presenting', on ? '1' : '');
+  toast(on ? t('Presenting: text is hidden. Press P to show it again.') : t('Text shown again.'));
+}
+if (prefs.get('presenting') === '1') document.body.classList.add('presenting');
+
+// The count of what waits on you outside the page too: on the tab's icon,
+// and on the app icon where the board is installed as an app.
+const ICON = "<rect x='2' y='4' width='28' height='24' rx='5' fill='%232f6feb'/><rect x='7' y='10' width='8' height='12' rx='2' fill='white'/><rect x='17' y='10' width='8' height='7' rx='2' fill='white'/>";
+let badgeShown = -1;
+function showBadge(n) {
+  if (n === badgeShown) return;
+  badgeShown = n;
+  const label = n > 99 ? '99+' : String(n);
+  const dot = n ? `<circle cx='24' cy='9' r='9' fill='%23d1242f'/><text x='24' y='13' font-family='sans-serif' font-size='${label.length > 2 ? 8 : 12}' font-weight='bold' text-anchor='middle' fill='white'>${label}</text>` : '';
+  const link = document.querySelector('link[rel="icon"]');
+  if (link) link.href = `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E${ICON}${dot}%3C/svg%3E`.replace(/</g, '%3C').replace(/>/g, '%3E');
+  try { n ? navigator.setAppBadge?.(n)?.catch?.(() => {}) : navigator.clearAppBadge?.()?.catch?.(() => {}); } catch { /* not supported */ }
 }
 
 // ---------------------------------------------------------- notifications --
@@ -2039,7 +2078,7 @@ function alertNew(sessions) {
     const d = describe(s);
     if (prefs.get('sound') === '1') beep();
     if (prefs.get('notify') === '1' && document.hidden && Notification.permission === 'granted') {
-      const n = new Notification(`${s.title || s.session_id}`, { body: `${d.what}${d.detail ? '\n' + d.detail : ''}`, tag: s.key });
+      const n = new Notification(presenting() ? agentName(s) : `${s.title || s.session_id}`, { body: presenting() ? d.what : `${d.what}${d.detail ? '\n' + d.detail : ''}`, tag: s.key });
       n.onclick = () => { window.focus(); select(s.key, true); };
     }
   }
@@ -2177,6 +2216,7 @@ document.addEventListener('keydown', (e) => {
   const s = byKey(selected);
   const k = e.key.toLowerCase();
   if (k === '/') { e.preventDefault(); return $('#filter').focus(); }
+  if (k === 'p') return setPresenting(!presenting());
   if (k === 'z' && toastUndo) { e.preventDefault(); return toastUndo(); }
   if ($('#app').dataset.view === 'delivery') return;
   if (k === 'n') {
@@ -2194,6 +2234,41 @@ document.addEventListener('keydown', (e) => {
 });
 
 $('#filter').oninput = (e) => { filter = e.target.value.trim().toLowerCase(); render(); };
+// Enter in the filter looks further: every conversation the board has seen,
+// archived ones included, not only the sessions on the board now.
+$('#filter').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || e.isComposing) return;
+  const q = e.target.value.trim();
+  if (q.length < 2) return;
+  e.preventDefault();
+  searchHistory(q);
+});
+async function searchHistory(q) {
+  const dialog = $('#search-dialog');
+  const body = $('article', dialog);
+  const close = el('div', { className: 'actions' }, el('button', { textContent: t('Close'), onclick: () => dialog.close() }));
+  body.replaceChildren(el('h3', { id: 'search-title', textContent: t('Searching for “{q}”…', { q }) }), close);
+  if (!dialog.open) dialog.showModal();
+  let out;
+  try { out = await call(`/api/search?q=${encodeURIComponent(q)}`); } catch (err) {
+    body.replaceChildren(el('h3', { id: 'search-title', textContent: t('Search') }), el('p', { className: 'note', textContent: err.message }), close);
+    return;
+  }
+  const open = async (h) => {
+    if (h.archived) await call(`/api/sessions/${encodeURIComponent(h.key)}/unarchive`, {}).catch((err) => toast(err.message));
+    dialog.close();
+    if (all.has(h.key) || h.archived) { wanted = h.key; render(); }
+  };
+  body.replaceChildren(
+    el('h3', { id: 'search-title', textContent: out.hits.length ? t('{n} sessions mention “{q}”', { n: out.hits.length, q }) : t('No conversation mentions “{q}”', { q }) }),
+    el('p', { className: 'note', textContent: t('Prompts, replies and requests the board has seen, newest first. All the words must be in one message.') }),
+    out.hits.length > 0 && el('ul', { className: 'search-hits' }, out.hits.map((h) => el('li', {},
+      el('button', { className: 'mini', textContent: h.archived ? t('Restore and open') : t('Open'), onclick: () => open(h) }),
+      el('b', { textContent: h.title || h.key }),
+      el('small', { textContent: [h.repo, h.branch, t('{age} ago', { age: age(h.ts) }), h.archived && t('archived')].filter(Boolean).join(' · ') }),
+      el('div', { className: 'peek', textContent: h.snippet })))),
+    close);
+}
 
 // Standing rules: commands that are approved automatically in every session.
 $('#rules').onclick = async () => {

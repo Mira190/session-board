@@ -7,6 +7,14 @@ result closed several ways around the board's own promises.
 
 ### Added
 
+- Search history: Enter in the filter searches every conversation the board
+  has seen, archived sessions included (`GET /api/search`).
+- Subagents one by one in the drawer and in MCP `get_session`: which are still
+  running and on what, and what the finished ones said.
+- The waiting count on the tab icon and the installed app's badge, and
+  `session-board status --short` for status bars.
+- Presenting mode (`P`): private text blurred for a shared screen.
+
 - Learned suggestions: standing rules for what you always approve, deny-list
   entries for what you always refuse, and mutes for projects you keep
   putting off; plus the last week's numbers.
@@ -134,6 +142,9 @@ result closed several ways around the board's own promises.
   answered at once instead of being held for minutes where nobody could see it.
 
 ### Fixed
+
+- The working-tree snapshot could miss a same-size edit made in the tick the
+  index was written: the snapshot's copy of the index now keeps its times.
 
 - Delivery no longer reports "Tests passed" for a project whose tests are not
   `node:test` (Jest, Mocha, Vitest): the board's `node --test` found only

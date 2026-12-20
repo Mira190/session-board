@@ -150,6 +150,7 @@ export function createMcp({ call, post = null, triage = false }) {
         last_message: s.last_message,
         open_requests: s.requests.map((r) => ({ kind: r.kind, tool: r.tool, detail: r.detail })),
         files_edited: s.files,
+        subagents: (s.helpers || []).map((h) => ({ type: h.type, running: !h.ended, doing: h.ended ? null : h.tool, said: h.ended ? h.message : null })),
         usage: s.usage,
         recent_events: events.slice(-30).map((e) => ({ at: new Date(e.ts).toISOString(), type: e.type, tool: e.data?.tool })),
       };

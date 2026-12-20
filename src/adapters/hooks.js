@@ -41,6 +41,8 @@ export function fromHook(agent, p, { host, runtime, now = Date.now(), seq = null
   // Which tool call a request or a result belongs to: two calls of the same
   // tool can run side by side, and only this tells them apart.
   const use = typeof p.tool_use_id === 'string' && p.tool_use_id ? { use: p.tool_use_id.slice(0, 120) } : {};
+  // A subagent's own hooks name it (Claude Code sends agent_id inside one).
+  const helper = typeof p.agent_id === 'string' && p.agent_id ? { helper: p.agent_id.slice(0, 80) } : {};
 
   switch (p.hook_event_name) {
     case 'SessionStart':
@@ -48,7 +50,7 @@ export function fromHook(agent, p, { host, runtime, now = Date.now(), seq = null
     case 'UserPromptSubmit':
       return ev('prompt.submitted', { prompt: text(p.prompt) });
     case 'PreToolUse':
-      return ev('tool.started', { tool: p.tool_name, input: p.tool_input, ...use });
+      return ev('tool.started', { tool: p.tool_name, input: p.tool_input, ...use, ...helper });
     case 'PostToolUse':
     case 'PostToolUseFailure':
       // A command that exits non-zero arrives as PostToolUseFailure (verified
@@ -88,9 +90,9 @@ export function fromHook(agent, p, { host, runtime, now = Date.now(), seq = null
     case 'Interrupt':
       return ev('turn.interrupted', {});
     case 'SubagentStart':
-      return ev('subagent.started', { agent_type: p.agent_type });
+      return ev('subagent.started', { agent_type: p.agent_type, ...helper });
     case 'SubagentStop':
-      return ev('subagent.stopped', { agent_type: p.agent_type });
+      return ev('subagent.stopped', { agent_type: p.agent_type, ...helper, message: text(p.last_assistant_message) });
     case 'SessionEnd':
       return ev('session.ended', { reason: p.reason });
     default:
