@@ -475,3 +475,13 @@ ul.health .is-fail .mark, ul.health .is-fail > div > span:first-child { color: v
 .insights dt { opacity: .75; }
 .insights dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
 #bench:focus { outline: none; }
+
+/* Presenting (P): what could be private is blurred on a shared screen. */
+body.presenting :is(.peek, .code, pre, .prose, .cmds, .timeline span, .search-hits .peek, .card .status .what + *, .where, .reply textarea, .card .meta .where, .facts, #bench h2, .card b) {
+  filter: blur(6px);
+  user-select: none;
+}
+body.presenting::after {
+  content: "P"; position: fixed; right: 8px; bottom: 8px; padding: 2px 6px; border-radius: 4px;
+  background: #d1242f; color: #fff; font: bold 11px/1.4 sans-serif; opacity: 0.8; pointer-events: none;
+}

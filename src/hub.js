@@ -1719,6 +1719,16 @@ export function createHub({
       }
     }
     if (path === '/api/sessions' && req.method === 'GET') return json(res, 200, snapshot());
+    // Words anywhere in the conversations the board saw, archived ones too.
+    if (path === '/api/search' && req.method === 'GET') {
+      const q = (url.searchParams.get('q') || '').trim().slice(0, 200);
+      if (q.length < 2) return json(res, 400, { error: 'search needs at least 2 characters' });
+      const hits = store.search(q).map((h) => {
+        const s = store.get(h.key);
+        return s ? { ...h, title: s.title || s.session_id, agent: s.agent, repo: s.repo, branch: s.branch, archived: !!s.archived, state: s.state } : null;
+      }).filter(Boolean);
+      return json(res, 200, { q, hits });
+    }
     if (path === '/api/stream' && req.method === 'GET') {
       res.writeHead(200, {
         'content-type': 'text/event-stream',

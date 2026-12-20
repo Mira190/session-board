@@ -253,6 +253,36 @@ export class Store {
       .reverse();
   }
 
+  // Words anywhere in what the board saw of the conversations: prompts, the
+  // agents' replies, the commands and questions they asked about, the human's
+  // replies. Newest first, one hit per session. Read on request from the log,
+  // so nothing extra is kept or indexed.
+  search(q, { limit = 30, scan = 20000 } = {}) {
+    const words = String(q).toLowerCase().split(/\s+/).filter(Boolean).slice(0, 5);
+    if (!words.length) return [];
+    const like = (w) => `%${w.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    const rows = this.db.prepare(`SELECT id, ts, key, type, body FROM events
+      WHERE type IN ('prompt.submitted','turn.completed','turn.failed','permission.requested','question.asked','reply.sent','session.imported')
+      ${words.map(() => "AND body LIKE ? ESCAPE '\\'").join(' ')}
+      ORDER BY id DESC LIMIT ?`).all(...words.map(like), scan);
+    const out = [];
+    const seen = new Set();
+    for (const r of rows) {
+      if (seen.has(r.key)) continue;
+      const d = JSON.parse(r.body).data || {};
+      const text = [d.prompt, d.message, d.error, d.text, d.title, d.last_prompt, d.last_message,
+        d.input && (d.input.command || d.input.file_path || JSON.stringify(d.input))].filter((x) => typeof x === 'string').join('\n');
+      const lower = text.toLowerCase();
+      if (!words.every((w) => lower.includes(w))) continue; // the match was in a field not shown
+      seen.add(r.key);
+      const at = lower.indexOf(words[0]);
+      const from = Math.max(0, at - 60);
+      out.push({ key: r.key, ts: r.ts, type: r.type, snippet: (from ? '…' : '') + text.slice(from, at + 140).replace(/\s+/g, ' ') + (at + 140 < text.length ? '…' : '') });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
   // Global rules: "this exact request is always fine, in any session".
   rules() {
     return this.db.prepare('SELECT tool, detail, mode, created FROM rules ORDER BY created').all();

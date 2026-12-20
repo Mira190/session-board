@@ -19,7 +19,7 @@
       <button id="view-board" aria-pressed="false" data-i18n="Board">Board</button>
       <button id="view-office" aria-pressed="false" data-i18n="Office">Office</button>
     </div>
-    <input id="filter" type="search" placeholder="Filter sessions… (/)" data-i18n-placeholder="Filter sessions… (/)" aria-label="Filter sessions" data-i18n-aria-label="Filter sessions">
+    <input id="filter" type="search" placeholder="Filter sessions… (/) · Enter searches history" data-i18n-placeholder="Filter sessions… (/) · Enter searches history" aria-label="Filter sessions" data-i18n-aria-label="Filter sessions">
     <button id="rules" title="Commands that are auto-allowed in every session" data-i18n-title="Commands that are auto-allowed in every session">Auto rules 0</button>
     <button id="learn" title="Suggestions learned from what you decide, and last week's numbers" data-i18n-title="Suggestions learned from what you decide, and last week's numbers" data-i18n="Learned">Learned</button>
     <label><input type="checkbox" id="notify"> <span data-i18n="Desktop notifications">Desktop notifications</span></label>
@@ -49,9 +49,10 @@
 <dialog id="connections-dialog" aria-labelledby="connections-title"></dialog>
 <div id="toast" role="status" hidden></div>
 <dialog id="rules-dialog" aria-labelledby="rules-title"><article></article></dialog>
+<dialog id="search-dialog" aria-labelledby="search-title"><article></article></dialog>
 <dialog id="learn-dialog" aria-labelledby="learn-title"><article></article></dialog>
 <dialog id="settings-dialog" aria-labelledby="settings-title"><article></article></dialog>
-<footer><kbd>N</kbd> <span data-i18n="Next waiting">Next waiting</span> <kbd>A</kbd> <span data-i18n="Allow">Allow</span> <kbd>D</kbd> <span data-i18n="Deny">Deny</span> <kbd>E</kbd> <span data-i18n="Accepted">Accepted</span> <kbd>R</kbd> <span data-i18n="Reply">Reply</span> <kbd>/</kbd> <span data-i18n="Filter">Filter</span> <span id="legend" class="legend-tones" aria-label="What the colours mean" data-i18n-aria-label="What the colours mean"></span></footer>
+<footer><kbd>N</kbd> <span data-i18n="Next waiting">Next waiting</span> <kbd>A</kbd> <span data-i18n="Allow">Allow</span> <kbd>D</kbd> <span data-i18n="Deny">Deny</span> <kbd>E</kbd> <span data-i18n="Accepted">Accepted</span> <kbd>R</kbd> <span data-i18n="Reply">Reply</span> <kbd>/</kbd> <span data-i18n="Filter">Filter</span> <kbd>P</kbd> <span data-i18n="Presenting">Presenting</span> <span id="legend" class="legend-tones" aria-label="What the colours mean" data-i18n-aria-label="What the colours mean"></span></footer>
 <script type="module" src="/app.js"></script>
 </body>
 </html>
