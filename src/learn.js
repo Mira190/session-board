@@ -75,6 +75,9 @@ export function decisions(events) {
         if (d.all) { open.set(k, []); break; }
         const i = d.id ? list(k).findIndex((r) => r.id === d.id) : -1;
         if (i < 0) break;
+        // Declined because the human stopped the whole session: not a verdict on
+        // this command, so it must not count toward a deny rule.
+        if (d.by === 'stop') { list(k).splice(i, 1); break; }
         const via = d.by === 'human' ? 'board' : 'rule';
         settle(k, i, d.decision === 'deny' ? 'deny' : d.decision === 'answer' ? 'answer' : 'allow', via, ev.ts);
         break;

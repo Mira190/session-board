@@ -270,7 +270,7 @@ test('the command line says what is wrong: unknown commands, no hub, an agent th
     assert.doesNotMatch(r.err, /fetch failed/);
   }
   const help = cli(['--help']).out;
-  for (const word of ['unwatch', '--drop-port', '--http-only', '--interval', '--local', 'uninstall <claude|codex>  remove them again (add --statusline', 'demo --clear', '--version']) assert.ok(help.includes(word), word);
+  for (const word of ['unwatch', '--drop-port', '--http-only', '--interval', '--local', 'uninstall <claude|codex>  remove them again (with --statusline', 'demo --clear', '--version']) assert.ok(help.includes(word), word);
 });
 
 // --- configs ----------------------------------------------------------------------

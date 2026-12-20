@@ -138,8 +138,10 @@ export function createMcp({ call, post = null, triage = false }) {
     },
     async get_session({ session }) {
       const snap = await call('/api/sessions');
-      const s = find(snap, session);
-      if (!s) throw new Error(`no session matches "${session}"`);
+      const row = find(snap, session);
+      if (!row) throw new Error(`no session matches "${session}"`);
+      // The board's rows are clipped and carry no file list: the session itself does.
+      const s = { ...row, ...(await call(`/api/sessions/${encodeURIComponent(row.key)}/state`)) };
       const events = await call(`/api/sessions/${encodeURIComponent(s.key)}/events`);
       return {
         ...withAge(snap, s),
@@ -155,12 +157,19 @@ export function createMcp({ call, post = null, triage = false }) {
     async wait_for_session({ session, until, timeout_seconds = 60 }) {
       const want = until?.length ? until : ['needs_input', 'review', 'idle', 'failed', 'unknown', 'ended'];
       const deadline = Date.now() + waitSeconds(timeout_seconds) * 1000;
+      // Found once on the board, then that one session is polled: the whole
+      // board each second costs the hub dearly once it holds many sessions.
+      const snap = await call('/api/sessions');
+      const row = find(snap, session);
+      if (!row) throw new Error(`no session matches "${session}"`);
+      const at = `/api/sessions/${encodeURIComponent(row.key)}/state`;
       for (;;) {
-        const snap = await call('/api/sessions');
-        const s = find(snap, session);
-        if (!s) throw new Error(`no session matches "${session}"`);
-        if (want.includes(s.state)) return { reached: true, ...withAge(snap, s), last_message: s.last_message };
-        if (Date.now() >= deadline) return { reached: false, ...withAge(snap, s) };
+        const now = await call(at);
+        if (!now?.state) throw new Error(`session "${session}" is no longer on the board`);
+        const s = { ...row, ...now };
+        const view = withAge({ now: Date.now() }, s);
+        if (want.includes(s.state)) return { reached: true, ...view, last_message: s.last_message };
+        if (Date.now() >= deadline) return { reached: false, ...view };
         await new Promise((r) => setTimeout(r, 1000));
       }
     },

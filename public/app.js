@@ -343,7 +343,12 @@ const ack = (s) => file(s, 'ack', 'unack', s.state === 'review' ? t('Accepted.')
 const archive = (s) => file(s, 'archive', 'unarchive', t('Archived.'));
 const tomorrow = () => { const d = new Date(Date.now() + skew); d.setDate(d.getDate() + 1); d.setHours(9, 0, 0, 0); return d.getTime(); };
 const snooze = (s, body, label) => file(s, 'snooze', 'unsnooze', t('Snoozed until {label}. It comes back early if something new happens.', { label }), body);
-const markUnread = (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/unseen`, {}).then(() => { reading = null; advance(s.key); }).catch((e) => say(s.key, e.message));
+// Kept unread until the human opens it again: when it stays in the drawer
+// (nothing else is waiting), it must not mark itself read a moment later.
+let keptUnread = null;
+const markUnread = (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/unseen`, {}).then(() => {
+  clearTimeout(reading?.timer); reading = null; keptUnread = s.key; advance(s.key);
+}).catch((e) => say(s.key, e.message));
 
 const sending = new Map();
 function dispatchStatus(d) {
@@ -586,7 +591,9 @@ function batches(sessions) {
   const groups = new Map();
   for (const s of sessions) {
     const w = s.waiting;
-    if (s.state !== 'needs_input' || w?.kind !== 'permission' || !w.decidable || w.risky || w.clipped || !w.tool || !w.detail) continue;
+    // A command over several lines (a heredoc) is never batched: the card has room
+    // for one line, and Allow all would approve the lines it does not show.
+    if (s.state !== 'needs_input' || w?.kind !== 'permission' || !w.decidable || w.risky || w.clipped || !w.tool || !w.detail || w.detail.includes('\n')) continue;
     const k = `${w.tool}\n${w.detail}`;
     (groups.get(k) || groups.set(k, []).get(k)).push(s);
   }
@@ -597,7 +604,7 @@ function batches(sessions) {
   const kinds = new Map();
   for (const s of sessions) {
     const w = s.waiting;
-    if (taken.has(s.key) || s.state !== 'needs_input' || w?.kind !== 'permission' || !w.decidable || w.risky || !w.stem) continue;
+    if (taken.has(s.key) || s.state !== 'needs_input' || w?.kind !== 'permission' || !w.decidable || w.risky || w.clipped || !w.stem || w.detail?.includes('\n')) continue;
     const k = `${w.tool}\n${w.stem}`;
     (kinds.get(k) || kinds.set(k, []).get(k)).push(s);
   }
@@ -633,8 +640,13 @@ function limitCard(group, hold = null) {
     el('div', { className: 'actions' },
       can.length > 0 && el('button', { className: 'primary', textContent: t('Tell {n} to continue', { n: can.length }), title: t('Sends “continue” to the ones the board can reach. Use it once the limit has reset.'),
         onclick: async () => {
-          const out = await each(can, (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/message`, { text: t('Continue where you left off.'), command_id: newId(), expected:targetOf(s) }));
-          toast(t('Sent to {n} session(s).', { n: out.filter((r) => r.status === 'fulfilled').length }));
+          // Each session as it is now, not as it was when the card was drawn:
+          // its target has moved on since, and the hub refuses a stale one.
+          const now = can.map((s) => byKey(s.key)).filter((s) => s?.reply);
+          const out = await each(now, (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/message`, { text: t('Continue where you left off.'), command_id: newId(), expected:targetOf(s) }));
+          const sent = out.filter((r) => r.status === 'fulfilled').length;
+          const why = out.find((r) => r.status === 'rejected')?.reason?.message;
+          toast(t('Sent to {n} session(s).', { n: sent }) + (why ? ` ${t('Not sent to {n}: {why}', { n: now.length - sent, why })}` : ''));
         } }),
       stopped.length > 0 && el('button', { textContent: t('Acknowledge all ({n})', { n: stopped.length }), onclick: async () => {
         await each(stopped, (s) => call(`/api/sessions/${encodeURIComponent(s.key)}/ack`, {}));
@@ -679,7 +691,16 @@ function takeHeld(groups) {
   return holds;
 }
 
-async function decideBatch(group, decision, remember = false) {
+// Like `once` for one request: a double click on Allow all sends one batch,
+// and its "Handled 0." does not replace the toast that holds the rule's Undo.
+const decideBatch = (group, decision, remember = false) =>
+  group.some((s) => deciding.has(s.waiting.id)) ? undefined
+    : once(group.map((s) => s.waiting.id).join(' '), () => {
+      const ids = group.map((s) => s.waiting.id);
+      for (const id of ids) deciding.add(id);
+      return sendBatch(group, decision, remember).finally(() => { for (const id of ids) deciding.delete(id); });
+    });
+async function sendBatch(group, decision, remember) {
   try {
     const out = await call('/api/requests/batch', { ids: group.map((s) => s.waiting.id), decision, remember });
     pinned = false;
@@ -1033,7 +1054,7 @@ function branchBlock(s, detail) {
     s.branch && s.branch === s.base_branch && el('div', { className: 'note', textContent: t('Its branch is the repository’s default branch, so there is nothing to compare it against.') }),
     s.base_conflicts?.length > 0 && el('div', { className: 'warn', textContent: t('Would conflict when merged into {base}: {files}', { base: s.base_branch, files: s.base_conflicts.join(', ') }) }),
     s.base_conflicts?.length === 0 && s.behind > 0 && el('div', { className: 'note', textContent: t('Merges cleanly into {base} as things stand.', { base: s.base_branch }) }),
-    commits.length > 0 && el('details', { open: commits.length <= 6 },
+    commits.length > 0 && el('details', { open: commits.length <= 6, dataset: { fold: 'commits' } },
       el('summary', { textContent: openedAt.get(s.key) && fresh ? t('Commits ({n}, {f} since you last looked)', { n: commits.length, f: fresh }) : t('Commits ({n})', { n: commits.length }) }),
       el('ul', { className: 'timeline' }, commits.map((c) => el('li', {}, el('time', { textContent: t('{age} ago', { age: age(c.ts) }) }), el('span', { textContent: c.subject }))))));
 }
@@ -1051,7 +1072,12 @@ function conflictBlock(s, conflicts, coverage) {
 function reviewPanel(s, diff, scope) {
   if (!diff?.available) return null;
   const mark = (f, on) => call(`/api/sessions/${encodeURIComponent(s.key)}/viewed`, { path: f.path, hash: on ? f.hash : null })
-    .then(() => { reviewTick += 1; render(); }).catch((e) => say(s.key, e.message));
+    .then(() => {
+      // Shown at once, not after the diff is fetched again: until then the old
+      // diff would draw the box unticked and the file open.
+      f.viewed = on; f.changed_since_viewed = false;
+      reviewTick += 1; render();
+    }).catch((e) => say(s.key, e.message));
   const files = diff.files || [];
   const done = files.filter((f) => f.viewed).length;
   // Split the unified diff into one block per file.
@@ -1081,7 +1107,7 @@ function reviewPanel(s, diff, scope) {
       files.length > 0 && el('span', { className: 'note', textContent: t('{done} of {n} files reviewed', { done, n: files.length }) })),
     pendingReview(s, files),
     !files.length && el('p', { className: 'note', textContent: t('No changes.') }),
-    files.map((f) => el('details', { className: 'file', open: !f.viewed && files.length <= 12 },
+    files.map((f) => el('details', { className: 'file', open: !f.viewed && files.length <= 12, dataset: { fold: `file:${f.path}` } },
       el('summary', {},
         el('input', { type: 'checkbox', checked: f.viewed, title: t('Mark as reviewed'), onclick: (e) => { e.stopPropagation(); mark(f, e.target.checked); } }),
         el('code', { textContent: f.path }),
@@ -1317,7 +1343,7 @@ async function ackTask(s, adopt) {
 function compareGrid(group) {
   const done = group.filter((m) => m.state === 'review' || m.state === 'idle' || m.state === 'ended');
   if (done.length < 2) return null;
-  return el('details', { className: 'compare', open: done.length <= 3 },
+  return el('details', { className: 'compare', open: done.length <= 3, dataset: { fold: 'compare' } },
     el('summary', { textContent: t('Compare the {n} finished versions', { n: done.length }) }),
     el('div', { className: 'cols' }, done.slice(0, 4).map((m) => el('div', { className: 'col', dataset: { current: String(m.key === selected) } },
       el('div', { className: 'meta' }, el('span', { className: `badge ${m.agent}`, textContent: agentName(m) }), el('span', { textContent: m.branch || '' })),
@@ -1444,7 +1470,7 @@ function nowBlock(s, d, history) {
   const kids = [
     el('div', { className: 'status' },
       el('span', { className: 'what', textContent: d.what }),
-      el('span', { className: 'age', textContent: ageText(d.verb, s.since) })),
+      ageSpan(s, d)),
     !form && d.detail && el('div', { className: `box${d.code ? ' code' : ' prose'}`, textContent: d.detail }),
     form && questionForm(s),
     s.triage && el('div', { className: `triage big ${s.triage.suggestion}` },
@@ -1557,7 +1583,7 @@ function nowBlock(s, d, history) {
       title:t('Remove from delivery checks only. This does not confirm execution or dismiss the request.'),
       onclick:() => act(s, () => call(`/api/sessions/${encodeURIComponent(s.key)}/checked`, { id:receipt.id, ts:receipt.ts }), { thenNext:false }) }),
     receipt.text && !receipt.truncated && el('button', { className: 'mini', textContent: t('Copy'), onclick: e => copy(receipt.text, e.currentTarget) }),
-    history?.length > 0 && el('details', {}, el('summary', {}, t('Previous submissions ({n})', { n:history.length })),
+    history?.length > 0 && el('details', { dataset: { fold: 'submissions' } }, el('summary', {}, t('Previous submissions ({n})', { n:history.length })),
       ...history.slice().reverse().map(r => el('section', {},
         el('small', {}, new Date(r.ts).toLocaleString(), ' · ', t(`via ${r.via}`), ' · ', dispatchStatus(r)),
         el('div', {}, r.text, r.truncated ? '…' : ''))))));
@@ -1568,6 +1594,9 @@ function nowBlock(s, d, history) {
 // wait a moment after that: a second A pressed while the first one's answer
 // was coming back would otherwise approve the next request, unread.
 let shownSince = -Infinity;
+// The drawer is hidden in Board view and in the phone's list: a key must not
+// decide a request that is not on the screen.
+const benchInView = () => $('#app').dataset.view !== 'board' && $('#app').dataset.phone !== 'list' && !!$('#bench')?.getClientRects().length;
 const SETTLE_MS = 700;
 // Mid-composition in an input method (pinyin, kana), rebuilding the drawer
 // would end the composition and drop what was being typed: the drawer waits
@@ -1578,13 +1607,19 @@ document.addEventListener('compositionstart', () => { composing = true; }, true)
 const composed = () => { composing = false; if (benchOwed) { benchOwed = false; render(); } };
 document.addEventListener('compositionend', composed, true);
 document.addEventListener('focusout', () => composing && composed(), true);
+// Writing anything in the drawer (a line comment, an answer of one's own)
+// holds it on this session: a new request elsewhere must not take it away.
+for (const type of ['input', 'change']) document.addEventListener(type, (e) => { if ($('#bench')?.contains(e.target)) pinned = true; }, true);
 function renderBench() {
   const bench = $('#bench');
   if (composing && bench.contains(document.activeElement)) { benchOwed = true; return; }
   let s = byKey(selected);
-  const before = bench.dataset.key || '';
-  if ((s?.key || '') !== before) shownSince = performance.now();
-  bench.dataset.key = s?.key || '';
+  // What the drawer stands for: the session, and the request or state in it.
+  // A second request in the same session is a different decision too.
+  const before = bench.dataset.shown || '';
+  const shown = s ? JSON.stringify([s.key, s.waiting?.id || '', s.state]) : '';
+  if (shown !== before) shownSince = performance.now();
+  bench.dataset.shown = shown;
   if (!s) {
     bench.replaceChildren(el('div', { className: 'blank' },
       el('b', { textContent: snap.sessions.length ? t('Nobody is waiting for you') : t('No sessions yet') }),
@@ -1604,9 +1639,14 @@ function renderBench() {
   const active = document.activeElement;
   const typing = active?.id && active.matches('input[type="text"], textarea')
     ? { id: active.id, start: active.selectionStart, end: active.selectionEnd } : null;
-  const pressing = !typing && active && active !== bench && bench.contains(active) && active.matches('button, a, summary, select, input') ? { ...focusMark(bench, active), key: before } : null;
-  // <details> the reader opened stay open when the drawer is drawn again.
-  const opened = new Set([...bench.querySelectorAll('details[open] > summary')].map((x) => x.textContent));
+  const pressing = !typing && active && active !== bench && bench.contains(active) && active.matches('button, a, summary, select, input') ? { ...focusMark(bench, active), shown: before } : null;
+  // A fold the reader opened or closed stays that way when the drawer is drawn
+  // again for the same session. Folds are known by a stable name (a count in
+  // the summary changes as it grows), and the reader's choice wins only while
+  // the drawer's own default for it is unchanged (a file marked reviewed folds).
+  const foldId = (d) => d.dataset.fold || d.querySelector(':scope > summary')?.textContent || '';
+  const sameSession = before && JSON.parse(before)[0] === s.key;
+  const folds = new Map(sameSession ? [...bench.querySelectorAll('details')].map((d) => [foldId(d), { open: d.open, dflt: d.dataset.dflt }]) : []);
   const scope = scopeOf(s);
 
   const diff = more.diff;
@@ -1654,17 +1694,22 @@ function renderBench() {
         onclick: () => call(`/api/sessions/${encodeURIComponent(s.key)}/rule`, { tool, allow: false }).catch((e) => say(s.key, e.message)),
       })))),
 
-    more.events && el('details', {},
+    more.events && el('details', { dataset: { fold: 'events' } },
       el('summary', { textContent: t('Event log (latest {n})', { n: more.events.length }) }),
       el('ul', { className: 'timeline' }, more.events.filter((e) => e.type !== 'meta.updated').map((e) => {
         const x = e.data || {};
         return el('li', {}, el('time', { textContent: new Date(e.ts).toLocaleTimeString() }),
-          el('span', { textContent: [e.type, x.tool, x.kind, x.decision, x.by, x.source, x.reason, x.error, e.late && t('(late, not used)')].filter(Boolean).join(' · ') }));
+          el('span', { textContent: [t(e.type), x.tool, x.kind && t(x.kind), x.decision && t(x.decision), x.by && t(x.by), x.source, x.reason, x.error, e.late && t('(late, not used)')].filter(Boolean).join(' · ') }));
       }))),
   ].filter(Boolean));
   if (narrow.matches && cardOpen) phoneCard(bench, s);
 
-  for (const x of bench.querySelectorAll('details > summary')) if (opened.has(x.textContent)) x.parentElement.open = true;
+  for (const d of bench.querySelectorAll('details')) {
+    const dflt = String(d.open);
+    const was = folds.get(foldId(d));
+    if (was && was.dflt === dflt) d.open = was.open;
+    d.dataset.dflt = dflt;
+  }
   if (typing) {
     const field = document.getElementById(typing.id);
     if (field) { field.focus(); field.setSelectionRange(typing.start, typing.end); }
@@ -1672,7 +1717,7 @@ function renderBench() {
     // reply box). Keys still being typed must not land on the page, where a,
     // d and e answer that request: park the focus on the drawer instead.
     else { bench.focus({ preventScroll: true }); lastTyping = performance.now(); }
-  } else if (pressing && pressing.key === s.key) {
+  } else if (pressing && pressing.shown === shown) {
     // Only back to the same session's control: after moving on to the next
     // session, the same-looking button there is a different decision.
     focusBack(bench, pressing);
@@ -1761,7 +1806,9 @@ let reviewTick = 0; // bumped when a file is marked reviewed, to refetch the dif
 let reading = null;
 function noteReading() {
   const s = byKey(selected);
-  const want = s?.unseen && !document.hidden && !['board','delivery'].includes($('#app').dataset.view) ? s.key : null;
+  if (keptUnread && keptUnread !== selected) keptUnread = null;
+  // Read means shown: not the head of a list on a phone, nor a drawer hidden in Board view.
+  const want = s?.unseen && s.key !== keptUnread && !document.hidden && !['board','delivery'].includes($('#app').dataset.view) && benchInView() ? s.key : null;
   if (reading?.key === want) return;
   clearTimeout(reading?.timer);
   reading = want && { key: want, timer: setTimeout(() => {
@@ -1774,6 +1821,7 @@ function select(key, byHuman) {
   selected = key;
   if (byHuman) {
     pinned = true;
+    if (keptUnread === key) keptUnread = null;
     if (['board', 'delivery'].includes($('#app').dataset.view)) setView('inbox');
     openCard();
   }
@@ -2137,7 +2185,7 @@ document.addEventListener('keydown', (e) => {
     select(snap.queue[(i + 1) % snap.queue.length], true);
   } else if (!s) {
     return;
-  } else if (['a', 'd', 'e'].includes(k) && (deciding.size || performance.now() - shownSince < SETTLE_MS)) {
+  } else if (['a', 'd', 'e'].includes(k) && (deciding.size || performance.now() - shownSince < SETTLE_MS || !benchInView())) {
     return;
   } else if (k === 'a' && s.waiting?.decidable) decide(s, 'allow');
   else if (k === 'd' && s.waiting?.decidable) decide(s, 'deny');
