@@ -307,9 +307,13 @@ async function main() {
     // Keep installed hooks current: follow the hub if it moved, and add events
     // that a newer version of session-board listens for.
     const claude = status('claude');
-    if (claude.installed && (claude.url !== url || claude.missing.length)) {
-      install('claude', { url, host: opt.host, token });
-      console.log(claude.url !== url ? `updated Claude Code hooks: ${claude.url} -> ${url}` : `added new Claude Code hook events: ${claude.missing.join(', ')}`);
+    const tokenChanged = claude.auth != null && claude.auth !== !!token;
+    if (claude.installed && (claude.url !== url || claude.missing.length || tokenChanged)) {
+      // As it was installed: an --http-only install stays without the command bridge.
+      install('claude', { url, host: opt.host, token, httpOnly: claude.httpOnly, pin: claude.pinned });
+      console.log(claude.url !== url ? `updated Claude Code hooks: ${claude.url} -> ${url}`
+        : tokenChanged ? (token ? 'Claude Code hooks now send SESSION_BOARD_TOKEN (set it in the environment Claude Code starts in)' : 'Claude Code hooks no longer send a token')
+          : `added new Claude Code hook events: ${claude.missing.join(', ')}`);
     }
     const codex = status('codex');
     if (codex.installed && codex.missing.length) {

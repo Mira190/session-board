@@ -107,8 +107,18 @@ export function status(agent, path = configPath(agent)) {
   // Events a newer version wants that this install does not have yet.
   const wanted = agent === 'claude' ? CLAUDE_EVENTS : CODEX_EVENTS;
   const have = new Set(Object.entries(config.hooks || {}).filter(([, groups]) => groups.some((g) => (g.hooks || []).some(isOurs))).map(([event]) => event));
-  const missing = ours.length ? wanted.filter((e) => !have.has(e)) : [];
-  return { path, installed: ours.length > 0, url: http ? http.url.split('/ingest/')[0] : null, missing };
+  // Installed with --http-only: the command bridge was left out on purpose,
+  // so the one event that needs it is not missing.
+  const bridge = ours.filter((h) => h.command);
+  const httpOnly = agent === 'claude' && ours.length > 0 && !bridge.length;
+  const missing = ours.length ? wanted.filter((e) => !have.has(e) && !(httpOnly && e === 'SessionStart')) : [];
+  return {
+    path, installed: ours.length > 0, url: http ? http.url.split('/ingest/')[0] : null, missing,
+    httpOnly, pinned: bridge.some((h) => / --url /.test(h.command)),
+    // Whether the HTTP hooks send the hub's token. Installed before the hub
+    // had one, every report they send is refused once it has.
+    auth: http ? !!http.headers?.Authorization : null,
+  };
 }
 
 const statuslineOurs = (c) => typeof c?.command === 'string' && c.command.includes(MARK) && c.command.includes(' statusline');

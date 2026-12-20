@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { Store } from './store.js';
 import { promptHash } from './reduce.js';
 import { deliveryCenter } from './delivery.js';
-import { connections, agentEnv } from './connections.js';
+import { connections, agentEnv, resolveBin } from './connections.js';
 import { capacity } from './quota.js';
 import { fromHook } from './adapters/hooks.js';
 import { attentionQueue, prAlertKey, trustOf, SILENT_MS, turnBase, summarizeToolInput, isRisky, sessionKey } from './reduce.js';
@@ -136,6 +136,13 @@ const run = async (cmd, args, { okCodes = [], ...opts } = {}) => {
     });
   });
 };
+// The agent CLI as a reply may start it: never through a shell, since the
+// reply's text is among its arguments. Not found -> a sentence saying so.
+function agentBin(name) {
+  const found = resolveBin(name);
+  if (!found) throw Object.assign(new Error(`${name} was not found on PATH (an .exe, or an npm .cmd shim); the reply was not sent`), { status: 409, notSent: true });
+  return found;
+}
 const git = async (cwd, args) => (await run('git', ['-C', cwd, ...args]))?.trim() || null;
 // A snapshot of the working tree (tracked files, as `git stash create` takes
 // it) written as a commit on HEAD. `git stash create` refreshes the real index
@@ -199,9 +206,10 @@ export function createHub({
   versions = null, // async () => installed agent CLI versions (versions.js detectVersions); off by default
   accounts = createAccounts(), // which subscription account each session runs under
   launch = (cmd, args, cwd) => {
-    // An agent CLI that cannot be started (not on PATH; on Windows, an npm
-    // .cmd shim) must not take the hub down with it.
-    const child = spawn(cmd, args, { cwd, env:agentEnv(cmd), detached: true, stdio: 'ignore', windowsHide: true });
+    // An agent CLI that cannot be started (not on PATH) must not take the hub
+    // down with it. On Windows an npm .cmd shim is run through its script.
+    const [bin, lead] = agentBin(cmd);
+    const child = spawn(bin, [...lead, ...args], { cwd, env:agentEnv(cmd), detached: true, stdio: 'ignore', windowsHide: true });
     return new Promise((resolve, reject) => {
       child.once('error', reject);
       child.once('spawn', () => { child.unref(); resolve(); });
@@ -956,14 +964,16 @@ export function createHub({
       return done({ via: 'hook' });
     }
     if (route === 'cloud') {
-      const out = await new Promise((resolve) => cloudClaude('claude', ['-p', '--cloud', `https://claude.ai/code/session_${s.cloud_id}`, '--', text],
+      const [bin, lead] = agentBin('claude');
+      const out = await new Promise((resolve) => cloudClaude(bin, [...lead, '-p', '--cloud', `https://claude.ai/code/session_${s.cloud_id}`, '--', text],
         { timeout: 60_000, windowsHide: true, env:agentEnv('claude') }, (err, stdout, stderr) => resolve({ err, text: `${stdout || ''}${stderr || ''}`.trim() })));
       if (out.err) throw Object.assign(new Error(`Claude Cloud: ${out.text.split('\n').pop() || out.err.code || 'CLI error'}`), { status: 502, uncertain: !!out.err.killed });
       return done({ via: 'cloud' });
     }
     if (route === 'queue') {
       if (!s.cwd || !existsSync(s.cwd)) throw Object.assign(new Error('Original Codex directory unavailable'), { status: 409, notSent: true });
-      const out = await new Promise((resolve) => queueCodex('codex', ['queue', '--thread', s.session_id, '--message', text, '--resume'],
+      const [bin, lead] = agentBin('codex');
+      const out = await new Promise((resolve) => queueCodex(bin, [...lead, 'queue', '--thread', s.session_id, '--message', text, '--resume'],
         { cwd: s.cwd, env:agentEnv('codex'), timeout: 20_000 }, (err, stdout, stderr) => resolve({ err, text: `${stdout || ''}${stderr || ''}`.trim() })));
       if (out.err) throw Object.assign(new Error(`codex queue failed: ${out.text.split('\n').pop() || out.err.code || 'CLI error'}`), { status: 502, uncertain: !!out.err.killed });
       // Queued, but no Codex server has the session open to run it (no
@@ -1470,7 +1480,8 @@ export function createHub({
   // Backfill: sessions found in the agents' history files that the hub has
   // never seen (they predate the hooks). Imported as history, never as live.
   async function backfill({ days = 7 } = {}) {
-    const found = await history({ days, now: now() });
+    // A session already on the board is not read again: its file can be large.
+    const found = await history({ days, now: now(), known: (agent, id) => !!store.get(`${agent}:${id}`) });
     let imported = 0;
     for (const f of found) {
       const id = { agent: f.agent, session_id: String(f.summary.session_id) };

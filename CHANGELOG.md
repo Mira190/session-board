@@ -30,6 +30,14 @@ result closed several ways around the board's own promises.
 
 ### Security
 
+- Delivery's local test runs copy the tree into `~/.session-board/tmp` (0700),
+  not the shared temp folder: under `/tmp`, Node looked for packages up to
+  `/tmp/node_modules`, which any user of the machine can create, so a test run
+  could load another user's code or be made to pass.
+- On Windows, replies that start Codex or Claude (`codex queue`, cloud, resume)
+  run the agent's `.exe`, or the script its npm shim starts, with this Node;
+  never through `cmd.exe`, which would read the reply's text as its own.
+
 - `session-board remote` refuses to run without `SESSION_BOARD_TOKEN`. Its SSH
   tunnel puts the hub on the other machine's localhost, where without a token
   every user and program there could read the board and approve requests.
@@ -126,6 +134,25 @@ result closed several ways around the board's own promises.
   answered at once instead of being held for minutes where nobody could see it.
 
 ### Fixed
+
+- Delivery no longer reports "Tests passed" for a project whose tests are not
+  `node:test` (Jest, Mocha, Vitest): the board's `node --test` found only
+  helper files there. Such a tree now gets "unsupported", not a pass.
+- Replies on Windows through `codex queue`, Claude cloud sessions and resuming
+  a finished session work: those routes could not start an npm-installed CLI.
+- Importing history reads each session file line by line: a 220 MB transcript
+  took 721 MB of memory and now takes 34 MB, and files past about 512 MB were
+  skipped. Sessions already on the board are not read again.
+- Claude Code hooks installed before the hub had a token are rewritten to send
+  it when the hub starts (they were silently refused), and an `--http-only`
+  install is kept that way instead of gaining the command bridge.
+- What a delivery agent leaves running in the background (a dev server, a
+  watcher) is stopped when the agent finishes, instead of changing the
+  worktree after its result was taken.
+- The publication view hashes new files in one git call (a few thousand took
+  minutes), allows 64 MB of diff, and past 5,000 new files says to add them to
+  .gitignore instead of failing on a buffer limit.
+- `doctor` says when another app answers on the hub's port, instead of crashing.
 
 - A quick second A no longer approves the next request in the same session:
   the pause after the drawer changes also covers a new request in one session.

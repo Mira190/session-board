@@ -22,6 +22,7 @@ export const setLangPref = (v) => store.set(LANGS.includes(v) ? v : 'auto');
 export const lang = () => (langPref() === 'auto' ? systemLang() : langPref());
 
 const ZH = {
+  'The changes in this worktree are too large to review here (over 64 MB of diff). Review and commit them in Git.': '这个工作区的改动太大（差异超过 64 MB），没法在这里审阅。请在 Git 里审阅并提交。',
   'The session ended before the reply was handed over': '回复还没交给它，会话就结束了',
   'Not sent to {n}: {why}': '{n} 个没发出：{why}',
   'fail': '不通过',
