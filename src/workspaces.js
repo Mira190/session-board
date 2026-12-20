@@ -7,6 +7,13 @@ import { lstat, readlink, realpath, mkdtemp, unlink, rmdir, readFile, readdir, r
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { agy, agentEnv, deliveryEnv, viaShell } from './connections.js';
+import { home, privateDir } from './endpoint.js';
+
+// Where test copies and temporary indexes go: a folder of this user's own.
+// Under the shared /tmp, Node looked for packages up to /tmp/node_modules,
+// which any user of the machine can create, so a test run could load (and
+// run) another user's code, or be made to pass.
+export const scratch = () => privateDir(join(home(), 'tmp'));
 
 const exec = promisify(execFile);
 const env = { ...agentEnv('git'), GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0',
@@ -16,6 +23,35 @@ const SAFE = ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : 
 const gitWith = async (extra, cwd, ...args) => (await exec('git', [...SAFE, ...args],
   { cwd, env: { ...env, ...extra }, windowsHide: true, timeout: 30000, maxBuffer: 2 << 20 })).stdout.trimEnd();
 const git = (cwd, ...args) => gitWith({}, cwd, ...args);
+// For output that can be large (a review of many files): more room, and a
+// sentence instead of Node's "maxBuffer length exceeded".
+const BIG = 64 << 20;
+const gitBig = async (extra, cwd, ...args) => {
+  try {
+    return (await exec('git', [...SAFE, ...args], { cwd, env: { ...env, ...extra }, windowsHide: true, timeout: 120000, maxBuffer: BIG })).stdout.trimEnd();
+  } catch (err) {
+    if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new Error('The changes in this worktree are too large to review here (over 64 MB of diff). Review and commit them in Git.');
+    throw err;
+  }
+};
+// Content hashes of many files in one git process (one per file took minutes
+// for a few thousand). -> hashes in the order given.
+function hashFiles(extra, cwd, files) {
+  if (!files.length) return Promise.resolve([]);
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', [...SAFE, 'hash-object', '--no-filters', '--stdin-paths'], { cwd, env: { ...env, ...extra }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.setEncoding('utf8').on('data', (d) => { out += d; });
+    child.stderr.setEncoding('utf8').on('data', (d) => { err = (err + d).slice(-2000); });
+    child.on('error', reject);
+    child.on('close', (code) => code === 0 ? resolve(out.trim().split('\n')) : reject(new Error(err.trim() || 'git hash-object failed')));
+    child.stdin.on('error', () => {});
+    child.stdin.end(files.join('\n') + '\n');
+  });
+}
+// Past this many new files, a review here would be unreadable anyway.
+export const UNTRACKED_MAX = 5000;
 
 // The git directory a run's worktree really belongs to, found from the
 // repository it was made from and never from the worktree itself. An agent
@@ -141,11 +177,10 @@ function grouped(cmd, args, { cwd, env: childEnv, timeout, signal, cap = 4 << 20
     child.on('error', err => { out.stderr += '\n' + err.message; });
     child.on('close', (code, sig) => {
       clearTimeout(timer);
-      if (force && force !== true) {
-        clearTimeout(force);
-        // The leader is gone; whatever it started may not be.
-        try { process.kill(-child.pid, 'SIGKILL'); } catch {}
-      }
+      if (force && force !== true) clearTimeout(force);
+      // The leader is gone; whatever it started in the background may not be,
+      // and it must not go on changing files after the result is in.
+      if (process.platform !== 'win32') { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }
       signal?.removeEventListener('abort', kill);
       ok({ ...out, code, signal: sig, aborted: !!signal?.aborted });
     });
@@ -170,8 +205,24 @@ function streamed(cmd, args, { cwd, env: childEnv, timeout }) {
   return { child, done };
 }
 
+// The board runs `node --test` and nothing else. In a project whose tests use
+// Jest, Mocha or Vitest, that run finds no real test (or only a helper under
+// test/ that loads and exits), and "# pass 1" was taken for passing tests.
+// -> null when the tree is a node:test project, or why it is not.
+export async function notNodeTest(cwd, tree, pin = {}) {
+  let script = null;
+  try { script = JSON.parse(await gitWith(pin, cwd, 'show', `${tree}:package.json`))?.scripts?.test ?? null; } catch { /* no package.json */ }
+  if (typeof script === 'string' && script.trim() && !/(^|[\s;&|])node\b[^;&|]*--test\b/.test(script))
+    return `This project runs its tests with "${script.slice(0, 200)}". The board can only run node:test suites, so there is no test evidence here; run them yourself.`;
+  const uses = await gitWith(pin, cwd, 'grep', '-l', '-I', '-E', `from ['"]node:test['"]|require\\(['"]node:test['"]\\)`, tree, '--').catch(() => '');
+  if (!uses.trim()) return 'No file in this tree uses node:test, so the board has no tests to run here.';
+  return null;
+}
+
 // Stream a Git export into an ephemeral container. No host mount, credentials or dependency downloads.
 export async function testTree({ cwd, tree, pin = {}, signal }) {
+  const why = await notNodeTest(cwd, tree, pin);
+  if (why) return { status: 'unsupported', output: why, tree };
   const { docker, imageId } = await dockerRuntime();
   const timeout = 125000;
   const name = 'session-board-test-' + randomUUID().slice(0, 12);
@@ -245,7 +296,7 @@ export async function dropWorkspace(path, { folder, name, sha }) {
 export async function candidate(run, includeDiff = false) {
   const wt = await worktreeGit(run);
   const head = await wt.git('rev-parse', '--verify', 'HEAD');
-  const dir = await mkdtemp(join(tmpdir(), 'sb-index-'));
+  const dir = await mkdtemp(join(scratch(), 'sb-index-'));
   const index = join(dir, 'index');
   const isolated = async args => (await gitWith({ ...wt.pin, GIT_INDEX_FILE:index }, wt.folder, ...args)).trim();
   try {
@@ -272,7 +323,9 @@ export async function candidate(run, includeDiff = false) {
 // exception: the worktree's node_modules is linked in when the tree has none.
 export async function localTests(run, tree, signal) {
   const wt = await worktreeGit(run);
-  const dir = await mkdtemp(join(tmpdir(), 'sb-test-'));
+  const why = await notNodeTest(wt.folder, tree, wt.pin);
+  if (why) return { status: 'unsupported', output: why };
+  const dir = await mkdtemp(join(scratch(), 'sb-test-'));
   const root = join(dir, 'repo');
   const pin = { ...wt.pin, GIT_INDEX_FILE: join(dir, 'index') };
   try {
@@ -295,7 +348,9 @@ export async function localTests(run, tree, signal) {
 
 // Copies left by a board that was killed while testing. Only old ones: another
 // board on this machine may be using a fresh one.
-export async function sweepTemp(age = 3600000, dir = tmpdir()) {
+export async function sweepTemp(age = 3600000, dir = null) {
+  // Both places: copies from before they moved out of the shared temp folder too.
+  if (dir == null) { await sweepTemp(age, scratch()); return sweepTemp(age, tmpdir()); }
   for (const name of await readdir(dir).catch(() => [])) {
     if (!/^sb-(test|index)-/.test(name)) continue;
     const path = join(dir, name);
@@ -331,20 +386,28 @@ export async function publication(run, request) {
   const cwd = wt.folder;
   const current = run.name;
   const head = await wt.git('rev-parse', '--verify', 'HEAD');
-  const status = await wt.git('status', '--porcelain', '--untracked-files=all');
+  const untracked = (await gitBig(wt.pin, cwd, 'ls-files', '--others', '--exclude-standard', '-z')).split('\0').filter(Boolean);
+  if (untracked.length > UNTRACKED_MAX) throw new Error(`This worktree has ${untracked.length} new files that Git does not ignore. Add the generated ones to .gitignore, or remove them, then review again.`);
+  const status = await gitBig(wt.pin, cwd, 'status', '--porcelain', '--untracked-files=all');
   const dirty = !!status;
-  const untracked = (await wt.git('ls-files', '--others', '--exclude-standard', '-z')).split('\0').filter(Boolean);
-  const diff = await wt.git('diff', '--no-ext-diff', '--no-textconv', '--cached', '--binary', 'HEAD', '--');
-  const unstaged = await wt.git('diff', '--no-ext-diff', '--no-textconv', '--binary', '--');
+  const diff = await gitBig(wt.pin, cwd, 'diff', '--no-ext-diff', '--no-textconv', '--cached', '--binary', 'HEAD', '--');
+  const unstaged = await gitBig(wt.pin, cwd, 'diff', '--no-ext-diff', '--no-textconv', '--binary', '--');
   const remote = await wt.git('remote', 'get-url', '--push', '--all', 'origin').catch(() => '');
   const repo = /^(?:https:\/\/github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?$/.exec(remote)?.[1];
   const content = [];
+  const plain = [];
   for (const file of untracked) {
     const path = join(cwd, file);
     const stat = await lstat(path);
     if (!stat.isFile() && !stat.isSymbolicLink()) throw new Error('Review nested repositories or special files in Git first');
-    content.push([file, stat.mode, stat.isSymbolicLink() ? await readlink(path) : await wt.git('hash-object', '--no-filters', '--', file)]);
+    const row = [file, stat.mode, stat.isSymbolicLink() ? await readlink(path) : null];
+    // A name with a line break cannot go through --stdin-paths: on its own.
+    if (row[2] == null && /[\r\n]/.test(file)) row[2] = await wt.git('hash-object', '--no-filters', '--', file);
+    else if (row[2] == null) plain.push(row);
+    content.push(row);
   }
+  const hashes = await hashFiles(wt.pin, cwd, plain.map((r) => r[0]));
+  plain.forEach((r, i) => { r[2] = hashes[i]; });
   const revision = createHash('sha256').update(JSON.stringify([head, status, diff, unstaged, remote, content])).digest('hex');
   const changes = await wt.git('diff', '--no-ext-diff', '--no-textconv', '--stat', run.sha, head, '--');
   if (!request.operation) return { revision, head, status, diff, unstaged, changes, repo, dirty, untracked };
@@ -452,9 +515,18 @@ export function startAgent(agent, prompt, cwd, finished, { model, review, thread
   // it started in the background can hold it for ever: once the agent itself
   // has exited, give that a few seconds, then stop listening.
   let closed = false;
-  child.once('exit', () => setTimeout(() => {
-    if (!closed) { child.stdout?.destroy(); child.stderr?.destroy(); }
-  }, 5000).unref());
+  child.once('exit', () => {
+    // The run is over when the agent is: a server or watcher it left running
+    // would go on changing the worktree after its result was taken. Asked to
+    // stop first, then made to.
+    if (process.platform !== 'win32' && child.pid) {
+      try { process.kill(-child.pid, 'SIGTERM'); } catch { /* nothing left */ }
+      setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } }, 2000).unref();
+    }
+    setTimeout(() => {
+      if (!closed) { child.stdout?.destroy(); child.stderr?.destroy(); }
+    }, 5000).unref();
+  });
   child.once('close', () => { closed = true; });
   child.once('close', (code,signal) => finished(code === 0 && success && (!(auto || agent==='claude') || !!reply.trim()),
     code === 0 && success && reply ? reply : failure || (signal && agent + ' stopped: ' + signal) ||

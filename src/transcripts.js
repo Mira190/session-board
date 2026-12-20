@@ -6,28 +6,25 @@
 // Claude Code's format was checked against real files (v2.1.330). The Codex
 // rollout format is implemented from memory of its layout and is unverified.
 import { open, readdir, stat } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { createInterface } from 'node:readline';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 
-async function readLines(path) {
-  const fh = await open(path, 'r');
+// Each line of a session file, parsed, one at a time: a long session's file
+// can be hundreds of megabytes, and read whole it took several times that in
+// memory (and past about 512 MB could not be read at all).
+async function eachLine(path, fn) {
+  const input = createReadStream(path, { encoding: 'utf8' });
   try {
-    const { size } = await fh.stat();
-    const buf = Buffer.alloc(size);
-    await fh.read(buf, 0, buf.length, 0);
-    const lines = buf.toString('utf8').split('\n');
-    const out = [];
-    for (const line of lines) {
+    for await (const line of createInterface({ input, crlfDelay: Infinity })) {
       if (!line) continue;
-      try {
-        out.push(JSON.parse(line));
-      } catch {
-        /* torn write */
-      }
+      let l;
+      try { l = JSON.parse(line); } catch { continue; /* torn write */ }
+      fn(l);
     }
-    return out;
   } finally {
-    await fh.close();
+    input.destroy();
   }
 }
 
@@ -221,46 +218,52 @@ const textOf = (content) => {
 // Slash-command echoes and injected reminders are not what the human asked.
 const real = (t) => t && !/^\s*<(command-|local-command|system-reminder|task-notification)/.test(t);
 
-export function summarizeClaude(lines) {
+function claudeSummaryFold() {
   const s = { session_id: null, cwd: null, branch: null, title: null, last_prompt: null, last_message: null, turns: 0 };
-  for (const l of lines) {
-    if (l.isSidechain) continue;
-    s.session_id ||= l.sessionId || null;
-    s.cwd ||= l.cwd || null;
-    if (l.gitBranch) s.branch = l.gitBranch;
-    if (l.type === 'user') {
-      const t = textOf(l.message?.content);
-      if (real(t)) {
-        s.turns += 1;
-        s.title ||= t.split('\n')[0];
-        s.last_prompt = t;
+  return {
+    add(l) {
+      if (l.isSidechain) return;
+      s.session_id ||= l.sessionId || null;
+      s.cwd ||= l.cwd || null;
+      if (l.gitBranch) s.branch = l.gitBranch;
+      if (l.type === 'user') {
+        const t = textOf(l.message?.content);
+        if (real(t)) {
+          s.turns += 1;
+          s.title ||= t.split('\n')[0];
+          s.last_prompt = t;
+        }
+      } else if (l.type === 'assistant') {
+        const t = textOf(l.message?.content);
+        if (t) s.last_message = t;
       }
-    } else if (l.type === 'assistant') {
-      const t = textOf(l.message?.content);
-      if (t) s.last_message = t;
-    }
-  }
-  return s.session_id && s.turns ? s : null;
+    },
+    result: () => (s.session_id && s.turns ? s : null),
+  };
 }
+export const summarizeClaude = (lines) => foldAll(claudeSummaryFold(), lines);
 
-export function summarizeCodex(lines) {
+function codexSummaryFold() {
   const s = { session_id: null, cwd: null, branch: null, title: null, last_prompt: null, last_message: null, turns: 0 };
-  for (const l of lines) {
-    const p = l.payload || {};
-    if (l.type === 'session_meta') {
-      s.session_id ||= p.id || null;
-      s.cwd ||= p.cwd || null;
-      s.branch ||= p.git?.branch || null;
-    } else if (p.type === 'user_message' && typeof p.message === 'string') {
-      s.turns += 1;
-      s.title ||= p.message.split('\n')[0];
-      s.last_prompt = p.message;
-    } else if (p.type === 'agent_message' && typeof p.message === 'string') {
-      s.last_message = p.message;
-    }
-  }
-  return s.session_id && s.turns ? s : null;
+  return {
+    add(l) {
+      const p = l.payload || {};
+      if (l.type === 'session_meta') {
+        s.session_id ||= p.id || null;
+        s.cwd ||= p.cwd || null;
+        s.branch ||= p.git?.branch || null;
+      } else if (p.type === 'user_message' && typeof p.message === 'string') {
+        s.turns += 1;
+        s.title ||= p.message.split('\n')[0];
+        s.last_prompt = p.message;
+      } else if (p.type === 'agent_message' && typeof p.message === 'string') {
+        s.last_message = p.message;
+      }
+    },
+    result: () => (s.session_id && s.turns ? s : null),
+  };
 }
+export const summarizeCodex = (lines) => foldAll(codexSummaryFold(), lines);
 
 async function walk(dir, match, depth, out = []) {
   let entries;
@@ -282,8 +285,18 @@ export const roots = () => ({
   codex: join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'sessions'),
 });
 
+// The session id a file is named after, when its name says it: Claude Code's
+// <id>.jsonl, Codex's rollout-<date>-<id>.jsonl. Lets a caller skip a session
+// it already has without reading the file.
+export function idFromName(agent, path) {
+  const name = basename(path, '.jsonl');
+  if (agent === 'claude') return /^[0-9a-f-]{8,}$/i.test(name) ? name : null;
+  return /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(name)?.[1] ?? null;
+}
+
 // -> [{ agent, path, mtime, summary, usage }] for sessions touched in the last `days`.
-export async function scanHistory({ days = 7, now = Date.now(), dirs = roots() } = {}) {
+// `known(agent, id)` true for a session already on the board: its file is not read.
+export async function scanHistory({ days = 7, now = Date.now(), dirs = roots(), known = () => false } = {}) {
   const since = now - days * 86_400_000;
   const files = [
     // <projects>/<project>/<session>.jsonl — depth 1 skips nested subagent logs
@@ -296,10 +309,14 @@ export async function scanHistory({ days = 7, now = Date.now(), dirs = roots() }
     try {
       const st = await stat(f.path);
       if (st.mtimeMs < since) continue;
-      const lines = await readLines(f.path);
-      const summary = f.agent === 'claude' ? summarizeClaude(lines) : summarizeCodex(lines);
+      const named = idFromName(f.agent, f.path);
+      if (named && known(f.agent, named)) continue;
+      const sum = f.agent === 'claude' ? claudeSummaryFold() : codexSummaryFold();
+      const use = f.agent === 'claude' ? claudeUsageFold() : codexUsageFold();
+      await eachLine(f.path, (l) => { sum.add(l); use.add(l); });
+      const summary = sum.result();
       if (!summary) continue;
-      const usage = f.agent === 'claude' ? claudeUsage(lines) : codexUsage(lines);
+      const usage = use.result();
       found.push({ ...f, mtime: Math.round(st.mtimeMs), summary: { ...summary, repo: summary.cwd ? basename(summary.cwd) : null }, usage });
     } catch {
       /* unreadable file: skip */

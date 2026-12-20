@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { join, win32 } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { claudeWindows } from './quota.js';
 import { promisify, stripVTControlCharacters } from 'node:util';
@@ -20,6 +20,31 @@ const exec = promisify(execFile);
 // start through a shell. Every argument passed to them is fixed or checked
 // first, so that is safe.
 export const viaShell = (bin, platform = process.platform) => platform === 'win32' && (bin === 'codex' || bin === 'claude');
+
+// For a call whose arguments carry someone's text (a reply), a shell is out of
+// the question: cmd.exe would read characters in it as its own. So on Windows
+// the agent is found the way cmd.exe would find it, without one: an .exe on
+// PATH runs as it is, and an npm .cmd shim is read for the script it starts,
+// which then runs with this Node. -> [command, leading args], or null when
+// neither is there (the caller says so instead of guessing).
+const SHIM_SCRIPT = /"%~?dp0%?\\([^"%]+?\.[cm]?js)"/i;
+export function resolveBin(bin, { platform = process.platform, env = process.env, exists = existsSync, read = (f) => readFileSync(f, 'utf8'), node = process.execPath } = {}) {
+  if (platform !== 'win32') return [bin, []];
+  const path = env.PATH ?? env.Path ?? '';
+  for (const dir of path.split(';').filter(Boolean)) {
+    const exe = win32.join(dir, `${bin}.exe`);
+    if (exists(exe)) return [exe, []];
+    const cmd = win32.join(dir, `${bin}.cmd`);
+    if (!exists(cmd)) continue;
+    let text = '';
+    try { text = read(cmd); } catch { continue; }
+    const m = SHIM_SCRIPT.exec(text);
+    if (!m) continue;
+    const script = win32.join(dir, m[1]);
+    if (exists(script)) return [node, [script]];
+  }
+  return null;
+}
 const opts = { timeout: 12000, windowsHide: true, maxBuffer: 128 * 1024 };
 const reject = (message, status = 409) => { throw Object.assign(new Error(message), { status }); };
 

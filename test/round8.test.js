@@ -56,7 +56,7 @@ test('local tests run on the checked tree, not on ignored files the agent left i
 });
 
 test('a container test streams the whole tree, even past 64 MB', { skip: process.platform === 'win32' }, async t => {
-  const { cwd, git } = repo({ 'big.bin': Buffer.alloc(70 << 20), 'a.txt': 'a\n' });
+  const { cwd, git } = repo({ 'big.bin': Buffer.alloc(70 << 20), 'a.txt': 'a\n', 'test/a.test.js': "import test from 'node:test';\n" });
   const bin = tmp();
   writeFileSync(join(bin, 'docker'), `#!/bin/sh
 case "$*" in
@@ -280,7 +280,7 @@ test('old test copies left by a killed board are swept, fresh ones are not', asy
 });
 
 test('a container that fails is reported, not the broken pipe it leaves', { skip: process.platform === 'win32' }, async (t) => {
-  const { cwd, git } = repo({ 'big.bin': Buffer.alloc(8 << 20), 'a.txt': 'a\n' });
+  const { cwd, git } = repo({ 'big.bin': Buffer.alloc(8 << 20), 'a.txt': 'a\n', 'test/a.test.js': "import test from 'node:test';\n" });
   const bin = tmp();
   writeFileSync(join(bin, 'docker'), `#!/bin/sh
 case "$*" in

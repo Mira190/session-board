@@ -213,6 +213,12 @@ export async function doctor({ url, token, env = process.env, log = console.log,
     log('\nThe remaining checks need the hub.');
     return { failed };
   }
+  // Something answers there, but not this board (another app on the port).
+  if (!Array.isArray(up.body?.sessions)) {
+    fail(`something else answers at ${url}, not a session-board hub`, 'start the hub on another port (session-board up --port 4591), or stop what is using this one');
+    log('\nThe remaining checks need the hub.');
+    return { failed };
+  }
   pass(`reachable at ${url}`, `${up.body.sessions.length} sessions, ${up.body.queue.length} waiting`);
   // Claude Code's HTTP hooks send $SESSION_BOARD_TOKEN from the environment
   // the agent starts in. The bridge and this check read the endpoint file, so
