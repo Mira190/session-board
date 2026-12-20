@@ -2,7 +2,7 @@
 // carries the human's decisions back to the agents.
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { existsSync, statSync, copyFileSync, rmSync } from 'node:fs';
+import { existsSync, statSync, copyFileSync, rmSync, utimesSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID, timingSafeEqual, createHash } from 'node:crypto';
 import { basename, extname, isAbsolute, join, normalize } from 'node:path';
@@ -161,7 +161,15 @@ async function snapshotTree(cwd, message) {
   if (!index || !head || !headTree) return null;
   const copy = `${index}.session-board-${process.pid}-${(indexCopies += 1)}`;
   try {
-    try { copyFileSync(index, copy); } catch { /* no index yet: built from nothing */ }
+    try {
+      copyFileSync(index, copy);
+      // With the index's own times: git trusts a file whose recorded size and
+      // time match unless it changed in the same tick the index was written
+      // ("racily clean"), and judges that by the index file's time. A copy
+      // dated now made a same-size edit from that tick look unchanged.
+      const st = statSync(index);
+      utimesSync(copy, st.atime, st.mtime);
+    } catch { /* no index yet: built from nothing */ }
     const env = { ...process.env, GIT_INDEX_FILE: copy };
     if ((await run('git', ['-C', cwd, 'add', '-u'], { env })) == null) return null;
     const tree = (await run('git', ['-C', cwd, 'write-tree'], { env }))?.trim();
