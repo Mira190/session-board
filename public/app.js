@@ -539,8 +539,9 @@ const roleTag = (m) => m.task?.role && el('span', { className: `role ${m.task.ro
 function checkLine(s) {
   const test = (s.checks || []).filter((c) => c.kind === 'test').at(-1);
   if (!test) return el('div', { className: 'peek', textContent: t('No test run seen') });
-  if (!test.ok) return el('div', { className: 'warn', textContent: t('Last test run failed') });
+  if (test.ok === false) return el('div', { className: 'warn', textContent: t('Last test run failed') });
   if (s.last_edit_ts > test.ts) return el('div', { className: 'warn', textContent: t('Edited after the last test run') });
+  if (test.ok !== true) return el('div', { className: 'warn', textContent: t('Tests ran · result not known') });
   return el('div', { className: 'peek', textContent: t('Previous test passed · current tree unverified') });
 }
 
@@ -1020,8 +1021,8 @@ function evidence(s) {
   const tests = s.checks?.filter((c) => c.kind === 'test') || [];
   const lastTest = tests.at(-1);
   return el('div', { className: 'evidence' },
-    (s.checks || []).map((c) => el('span', { className: `check ${c.ok ? 'none' : 'bad'}`, title: c.cmd },
-      [t(CHECK_NAME[c.kind]), c.ok ? t('Previously passed') : t('Previously failed'), t('{age} ago', { age: age(c.ts) }),
+    (s.checks || []).map((c) => el('span', { className: `check ${c.ok === false ? 'bad' : 'none'}`, title: c.ok === null ? `${c.cmd}\n${t('The command could end this way whether or not the check passed, or the agent did not report the result.')}` : c.cmd },
+      [t(CHECK_NAME[c.kind]), c.ok === null ? t('Result not known') : c.ok ? t('Previously passed') : t('Previously failed'), t('{age} ago', { age: age(c.ts) }),
         s.last_edit_ts > c.ts ? t('Stale') : t('Current tree unverified')].join(' · '))),
     !lastTest && el('span', { className: 'check none', textContent: t('No test run seen in this session') }),
     lastTest && s.last_edit_ts > lastTest.ts && el('span', { className: 'check bad', textContent: t('Edited again after the last test run') }));

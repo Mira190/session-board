@@ -143,6 +143,14 @@ result closed several ways around the board's own promises.
 
 ### Fixed
 
+- Test evidence no longer shows a pass the command does not prove.
+  `npm test | tail`, `npm test || true`, `npm test; echo done` and runs moved
+  to the background now say "result not known"; before, they showed as passed
+  even when tests failed. Commands that only mention a test tool
+  (`git commit -m "fix jest config"`) no longer count as a test run, and a
+  Codex test run says its result is not known instead of "No test run seen".
+  Sessions already on the board are worked out again at the next start.
+
 - The working-tree snapshot could miss a same-size edit made in the tick the
   index was written: the snapshot's copy of the index now keeps its times.
 

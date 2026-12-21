@@ -1,3 +1,4 @@
+import { checksIn } from './checks.js';
 import { createHash } from 'node:crypto';
 
 export const promptHash = text => createHash('sha256').update(text).digest('hex');
@@ -79,7 +80,7 @@ function blank(ev) {
     compactions: 0, // times the agent's context was compacted
     baseline: null, // commit-ish of the working tree when the session was first seen
     turn_trees: {}, // turn number -> { start, end }: working-tree snapshots { tree, untracked, ts } around the last two turns
-    checks: [], // recent test / lint / type / build runs: { kind, cmd, ok, ts }
+    checks: [], // recent test / lint / type / build runs: { kind, cmd, ok: true|false|null (not known), ts }
     last_edit_ts: 0, // last time an edit tool ran, to tell "tests passed" from "tests passed, then more edits"
     viewed: {}, // file -> content hash the human marked as reviewed
     pr: null, // { number, url, title, state: open|merged|closed, draft, checks, review, base, head_sha }
@@ -261,15 +262,6 @@ const RISKY = [
 ];
 export const isRisky = (detail) => typeof detail === 'string' && RISKY.some((re) => re.test(detail));
 
-// Commands that are evidence about the work: did it run the tests, did they pass.
-const CHECKS = [
-  ['test', /\b(pytest|jest|vitest|mocha|rspec|phpunit|playwright|cypress|go test|cargo test|dotnet test|ctest|(npm|pnpm|yarn|bun)( run)? test\w*|make (test|check)|tox|unittest)\b/],
-  ['types', /\b(tsc|mypy|pyright|typecheck|type-check|cargo check)\b/],
-  ['lint', /\b(eslint|ruff|flake8|pylint|rubocop|clippy|biome|golangci-lint|(npm|pnpm|yarn|bun)( run)? lint\w*|prettier --check)\b/],
-  ['build', /\b((npm|pnpm|yarn|bun)( run)? build\w*|cargo build|go build|make( all)?$|gradle build|mvn (package|verify)|vite build|next build)\b/],
-];
-export const checkKind = (command) => (typeof command === 'string' ? (CHECKS.find(([, re]) => re.test(command)) || [null])[0] : null);
-
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const MAX_FILES = 300;
 const MAX_HELPERS = 12;
@@ -429,11 +421,16 @@ export function reduce(prev, ev) {
         if (i >= 0) { s.requests.splice(i, 1); s.terminal_ts = ts; }
       }
       if (!s.open_tool || !d.tool || s.open_tool.tool === d.tool) s.open_tool = null;
-      // Keep the last few runs of anything that checks the work.
-      if (d.ok !== undefined) {
-        const cmd = typeof d.input?.command === 'string' ? d.input.command : Array.isArray(d.input?.command) ? d.input.command.join(' ') : null;
-        const kind = checkKind(cmd);
-        if (kind) s.checks = [...s.checks.filter((c) => c.kind !== kind || c.cmd !== clip(cmd, 160)), { kind, cmd: clip(cmd, 160), ok: !!d.ok, ts }].slice(-6);
+      // Keep the last few runs of anything that checks the work. ok is null when
+      // the result is not known: the agent did not say, it still runs in the
+      // background, or the command would have ended the same way regardless.
+      {
+        const command = d.input?.command;
+        const cmd = Array.isArray(command) ? command.join(' ') : typeof command === 'string' ? command : null;
+        const shown = clip(cmd, 160);
+        const found = cmd ? checksIn(command, d.input.run_in_background ? null : d.ok) : [];
+        for (const c of found) s.checks = [...s.checks.filter((x) => x.kind !== c.kind || x.cmd !== shown), { ...c, cmd: shown, ts }];
+        s.checks = s.checks.slice(-6);
       }
       working();
       break;

@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, realpathSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { createHub } from '../src/hub.js';
-import { checkKind } from '../src/reduce.js';
+import { checkKind } from '../src/checks.js';
 import { inQuietHours } from '../src/notify.js';
 
 const git = (cwd, ...a) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { encoding: 'utf8' }).trim();

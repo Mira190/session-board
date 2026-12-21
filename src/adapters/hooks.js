@@ -8,6 +8,8 @@
 // So there we only say so when the response carries an explicit exit status;
 // otherwise the answer is "unknown" and no evidence is recorded either way.
 function outcome(agent, p) {
+  // Moved to the background (asked to, or timed out into it): not finished yet.
+  if (p.tool_response?.backgroundTaskId) return undefined;
   if (agent === 'claude') return p.hook_event_name === 'PostToolUse' && !p.tool_response?.interrupted;
   const r = p.tool_response;
   const code = r?.exit_code ?? r?.exitCode ?? r?.metadata?.exit_code;
