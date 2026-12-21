@@ -32,7 +32,7 @@ const plainCall = (tool, input) => !(input && typeof input === 'object' && (inpu
 const DETAIL_TOOLS = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'NotebookRead', 'WebFetch', 'WebSearch', 'Glob', 'Grep', 'LS']);
 const ruleCall = (tool, input) => plainCall(tool, input) && (typeof input !== 'object' || input === null ||
   tool === 'Bash' || DETAIL_TOOLS.has(tool) || Object.keys(input).length <= 1);
-const DECISION_TYPE = /^(human\.|rule\.|request\.resolved$|reply\.|task\.assigned$|triage\.noted$)/;
+const DECISION_TYPE = /^(human\.|rule\.|request\.resolved$|reply\.|receipt\.|task\.assigned$|triage\.noted$)/;
 import { createNotifier, testPush } from './notify.js';
 import { createSettings } from './settings.js';
 import { localChecks } from './doctor.js';
@@ -41,6 +41,7 @@ import { rememberOriginal, forgetOriginal, originalCommand } from './statusline.
 import { diffPath } from '../public/review.js';
 import { createAccounts } from './accounts.js';
 import { groupTasks } from './tasks.js';
+import { createReceipts } from './receipt.js';
 import { learn, LEARN_TYPES, LEARN_READ, WINDOW_MS } from './learn.js';
 import { lsRemote, readRemote, branchFiles, branchConflicts, branchDiff, remoteOf } from './cloudgit.js';
 import { parseRemote } from './github.js';
@@ -206,6 +207,7 @@ export function createHub({
   notifier = null, // injectable; built from the environment by default
   settings = createSettings({ file: null }), // the board's own settings (config.json); in memory unless given a file
   hubUrl = null, // the address this machine's hooks should post to (offered fixes install hooks pointing here)
+  receiptTimeout, // how long one test run of a receipt may take (tests)
   health = {}, // overrides for the health checks (tests)
   fixes = null, // the one-click fixes the health panel offers; injectable for tests
   cli = 'session-board', // how the human runs this CLI here, for commands the page offers to copy
@@ -390,8 +392,11 @@ export function createHub({
   // the one session that is open. test/more.test.js holds this to a budget.
   const short = (t) => (typeof t === 'string' && t.length > ROW_TEXT ? `${t.slice(0, ROW_TEXT - 1)}…` : t);
   const view = (s) => {
-    const { files, transcript, auto_allow, acked, start_head, pr_alert, repo_id, viewed, baseline, first_prompt, commits, turn_trees, dispatchHistory, ...row } = full(s);
-    return { ...row, last_prompt: short(row.last_prompt), last_message: short(row.last_message), files_count: files.length, turn_diff: !!turnBase(s) };
+    const { files, transcript, auto_allow, acked, start_head, pr_alert, repo_id, viewed, baseline, first_prompt, commits, turn_trees, dispatchHistory, receipt, ...row } = full(s);
+    return { ...row, last_prompt: short(row.last_prompt), last_message: short(row.last_message), files_count: files.length, turn_diff: !!turnBase(s),
+      // Whether the agent has done anything since is part of what a receipt is worth.
+      ...(receipt ? { receipt: { verdict: receipt.verdict, at: receipt.at, flags: receipt.flags.length, stale: (s.last_work_ts || 0) > (receipt.work_ts || 0) } } : {}),
+      ...(receipts.running(s.key) ? { verifying: receipts.running(s.key).step } : {}) };
   };
   // Task membership depends on every session, so it is recomputed as a whole
   // and the sessions whose task changed are re-sent.
@@ -770,6 +775,10 @@ export function createHub({
     ]);
     return { tree, untracked: new Set((untracked || '').split('\0').filter(Boolean)) };
   }
+  const receipts = createReceipts({
+    get: (key) => store.get(key), list: () => store.list(), emit, changed: (key) => { if (!closing) broadcast({ key }); }, isLocal,
+    sharing: (s) => shared(s), now, timeout: receiptTimeout, onError: (err) => console.error('Receipt', err.message),
+  });
   const before = new Map(); // tool_use_id -> tree state when the command began
   async function noteShellStart(s, id) {
     if (!id || !shared(s)) return;
@@ -2036,7 +2045,7 @@ export function createHub({
         : json(res, 410, { error: 'this request is no longer waiting on the board' });
     }
 
-    const act = path.match(/^\/api\/sessions\/([^/]+)\/(ack|unack|archive|unarchive|seen|unseen|snooze|unsnooze|mute|unmute|events|message|checked|diff|rule|detail|state|task|rename|viewed|stop|terminal)$/);
+    const act = path.match(/^\/api\/sessions\/([^/]+)\/(ack|unack|archive|unarchive|seen|unseen|snooze|unsnooze|mute|unmute|events|message|checked|diff|rule|detail|state|task|rename|viewed|stop|terminal|receipt)$/);
     if (act) {
       const key = decodeURIComponent(act[1]);
       const s = store.get(key);
@@ -2052,6 +2061,7 @@ export function createHub({
           const coverage = { checked: [], unknown: [], skipped: [] };
           return json(res, 200, { ...full(s), brief: brief(s, since), coverage, conflicts: isLocal(s) ? await conflicts(s, coverage) : await branchClashes(s, coverage) });
         }
+        if (verb === 'receipt') return json(res, 200, await receipts.look(s));
         if (verb === 'diff') return json(res, 200, await workingTree(s, url.searchParams.get('scope') || 'all'));
       }
       if (req.method === 'POST') {
@@ -2076,6 +2086,14 @@ export function createHub({
           if (typeof tool !== 'string') return json(res, 400, { error: 'tool required' });
           emit(s, allow === false ? 'rule.removed' : 'rule.added', { tool });
           return json(res, 200, view(store.get(key)));
+        }
+        if (verb === 'receipt') {
+          // It runs a command of the sender's choosing: the board page or the token only.
+          if (!pageOrToken(req)) return json(res, 403, { error: 'forbidden' });
+          const { command, dir, stop } = await body();
+          if (stop) return json(res, 200, { stopped: receipts.stop(key) });
+          receipts.start(store.get(key), { command, dir });
+          return json(res, 202, { ok: true });
         }
         if (verb === 'stop') {
           emit(s, 'human.stop_requested');
@@ -2267,7 +2285,7 @@ export function createHub({
         clearInterval(tick);
         clearInterval(beat);
         clearInterval(deliveryTimer);
-        const deliveryStopped = delivery.close();
+        const deliveryStopped = Promise.all([delivery.close(), receipts.close()]);
         clearInterval(reconciler);
         clearInterval(cloudScanner);
         clearInterval(codexScanner);

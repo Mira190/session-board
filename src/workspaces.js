@@ -16,10 +16,11 @@ import { home, privateDir } from './endpoint.js';
 export const scratch = () => privateDir(join(home(), 'tmp'));
 
 const exec = promisify(execFile);
-const env = { ...agentEnv('git'), GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0',
+export const gitEnv = { ...agentEnv('git'), GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0',
   GIT_AUTHOR_NAME: 'Session Board', GIT_COMMITTER_NAME: 'Session Board',
   GIT_AUTHOR_EMAIL: 'preview@localhost', GIT_COMMITTER_EMAIL: 'preview@localhost' };
-const SAFE = ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), '-c', 'core.fsmonitor=false'];
+const env = gitEnv;
+export const SAFE = ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), '-c', 'core.fsmonitor=false'];
 const gitWith = async (extra, cwd, ...args) => (await exec('git', [...SAFE, ...args],
   { cwd, env: { ...env, ...extra }, windowsHide: true, timeout: 30000, maxBuffer: 2 << 20 })).stdout.trimEnd();
 const git = (cwd, ...args) => gitWith({}, cwd, ...args);
@@ -155,8 +156,8 @@ export async function dockerRuntime() {
 
 // Run a command in its own process group and stop the whole group, children
 // included, on timeout or when the signal fires. Output is capped, never fatal.
-function grouped(cmd, args, { cwd, env: childEnv, timeout, signal, cap = 4 << 20, input = false }) {
-  const child = spawn(cmd, args, { cwd, env: childEnv, windowsHide: true, detached: process.platform !== 'win32', stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+export function grouped(cmd, args, { cwd, env: childEnv, timeout, signal, cap = 4 << 20, input = false, shell = false }) {
+  const child = spawn(cmd, args, { cwd, env: childEnv, shell, windowsHide: true, detached: process.platform !== 'win32', stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
   const out = { stdout: '', stderr: '' };
   for (const key of ['stdout', 'stderr']) child[key].on('data', d => { out[key] = (out[key] + d).slice(-cap); });
   const alive = () => child.exitCode === null && child.signalCode === null;
@@ -362,7 +363,7 @@ export async function sweepTemp(age = 3600000, dir = null) {
 // Give the copy the worktree's installed dependencies, one link per package.
 // A package that is itself a folder of the worktree (an npm workspace, say)
 // points at that folder in the copy, so files Git ignores there stay out too.
-async function linkDeps(from, to, folder, root, depth = 0) {
+export async function linkDeps(from, to, folder, root, depth = 0) {
   if (!(await lstat(from).catch(() => null))?.isDirectory()) return;
   await mkdir(to, { recursive: true });
   for (const entry of await readdir(from, { withFileTypes: true })) {
@@ -371,7 +372,7 @@ async function linkDeps(from, to, folder, root, depth = 0) {
     const real = await realpath(source).catch(() => null);
     if (!real) continue;
     const inside = relative(folder, real);
-    const own = !inside.startsWith('..') && !isAbsolute(inside) && !inside.startsWith('node_modules' + sep) && inside !== 'node_modules';
+    const own = !inside.startsWith('..') && !isAbsolute(inside) && !inside.split(sep).includes('node_modules');
     const dest = own ? join(root, inside) : real;
     const info = await stat(dest).catch(() => null);
     if (!info) continue;

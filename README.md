@@ -235,7 +235,7 @@ The top pain in the research was that human review is the bottleneck. The review
 
 ![Review panel](docs/review.png)
 
-- **Evidence first**: whether it ran the tests and whether they passed is shown outright (`✓ tests · 2m ago`). If none ran it says so; if it edited code after a green run it says "Edited again after the last test run". Cards carry one line of this too. It comes from the commands' actual exit status, not from what the agent says.
+- **Evidence first**: whether it ran the tests and whether they passed is shown outright (`✓ tests · 2m ago`). If none ran it says so; if it edited code after a green run it says "Edited again after the last test run". Cards carry one line of this too. It comes from the commands' actual exit status, not from what the agent says. A pass is shown only when the command could not have succeeded otherwise: after `npm test | tail`, `npm test || true` or a run moved to the background it says the result is not known, and a command that only mentions a test tool (`git commit -m "fix jest"`) does not count.
 - **Shell-made changes are visible**: when a session first appears, the board takes a snapshot of the working tree (one git object; your files, index and branches are untouched). The "Since it started" view shows everything that changed after that, including what scripts and `sed` did. The other two views are "Its own edits" and "Whole workspace".
 - **Just the latest turn**: the board also snapshots the working tree when a prompt is submitted (the hook's answer waits for it, so the agent has not started yet) and when the turn ends. "Latest turn" shows only what changed since the latest prompt, and a session waiting for review opens on it. If the snapshot at the prompt could not be taken in time, the one from the end of the previous turn stands in; untracked files that were already there and are unchanged are left out.
 - **Mark files reviewed**: tick each file as you go, with progress at the top. If the file changes after you ticked it, the tick is removed and it says "changed since you reviewed it".
@@ -245,6 +245,22 @@ The top pain in the research was that human review is the bottleneck. The review
 - **Rename**: give a session a name you recognise; it is not overwritten afterwards.
 
 Limits: when several sessions share one folder, "Since it started" also contains the others' changes, so "Its own edits" is the default there. The snapshot does not include files that were untracked at the time.
+
+### Acceptance receipts: the board runs the tests itself
+
+An agent saying "all tests pass" is a claim. **Make a receipt** in the review area has the board check it: it copies exactly the files the session left (new files too, files Git ignores not) to a clean folder and runs the project's test command there, up to three times:
+
+1. **Now**: do the tests pass on these files?
+2. **Before**: did they pass when the session started? This tells "broke it" from "was already broken".
+3. **Old code, new tests**: the tests the session added or changed should fail without its change. If they pass anyway, they do not show that the change works.
+
+It also reads the diff for what makes a green run worth less: test files deleted, tests skipped or narrowed with `.only`, assertions removed, the test script or its config changed. These are found by pattern, so treat them as places to look, not as verdicts.
+
+A receipt is tied to the exact files (their Git tree hash). Change one and it says it no longer applies. "Copy as Markdown" puts it in a pull request; agents can read it through MCP (`get_session`) but cannot ask for one.
+
+- The command is suggested from the project (npm, pnpm, yarn, bun, pytest, cargo, go, make), shown before every run, and yours to edit. One that can succeed when tests fail (`npm test | tail`) is refused.
+- **It is not a sandbox.** The command runs project code on your computer with your rights, as it would in your terminal. Most environment variables, tokens included, are not passed on. Only the board page or a request with the token can start a run, with the same limit as everything else here: a program already running as you could imitate the page.
+- Limits: local Git sessions only; one receipt at a time; ten minutes per run. Installed packages (`node_modules`, `.venv`, `vendor`) are linked in, not copied, and every run uses the ones installed now. Files that were already untracked when the session started count as added by it. Python projects installed in their virtualenv in editable mode are refused, because the copy would test the original folder. If tests need something Git ignores, such as a build, put that step in the command: `npm run build && npm test`.
 
 ## When the usage limit hits
 
@@ -418,7 +434,7 @@ Verified with Codex 0.172.0 (`npm i -g @openai/codex`, linux x64), run for real 
 - **Approvals from the board**: while the PermissionRequest hook is waiting, the Codex terminal shows "Running hooks" and no prompt of its own, so the board only holds a request while a board page is open. Allow, deny with a reason (Codex shows "Blocked by hook" and the reason) and "answer in the terminal" (Codex then shows its own prompt) all work.
 - **Codex runs hooks in a shared background server.** The terminal UI starts it once and runs every later session in it, so every hook carries the environment of the first terminal (a session in tmux pane %2 reported pane %1). The board therefore ignores terminal information in Codex hooks and never types into a Codex session through tmux. Quitting the terminal UI does not end the session: it keeps running in that server, and no SessionEnd is sent.
 - **Replying**: `codex queue --thread <id> --message <text> --resume` delivers into an open session at once. When no background server is running it still queues but cannot start the session; Codex keeps the message and runs it when the session is next opened (`codex resume`), and the board says so instead of "sent".
-- **No "command failed" event**: a failed command arrives as an ordinary PostToolUse whose response is the plain output, with no exit status. So test evidence for Codex sessions stays "unknown"; a failure is never shown as a pass.
+- **No "command failed" event**: a failed command arrives as an ordinary PostToolUse whose response is the plain output, with no exit status. So a Codex session's test run is shown as "result not known"; a failure is never shown as a pass.
 - **Sessions read from Codex's own local server (on by default)**: the hub asks Codex every 15 seconds for **every** Codex session on this machine, whichever client started it, with "waiting on approval" and "waiting on user input", and for the account's usage windows. Only the background server knows which sessions are running: a separate `codex app-server` reads the same sessions from disk and reports all of them as not loaded. So the hub reads from the background server when one is running (through `codex app-server proxy`) and falls back to a separate `codex app-server` otherwise; it never starts the background server itself. Polling only calls read-only methods (list sessions, read usage, list hooks), so it never resumes a session or holds its writer lock, and it is just one more client next to the terminals. Usage windows answered "login required" here; with a login they are read but have not been seen. The protocol is marked experimental. Turn it off with `SESSION_BOARD_CODEX_APP=off`.
 - **Not verified**: anything that needs a logged-in account (usage numbers, token counts), the IDE extension and the desktop app as clients, multiple-choice questions, MCP, compaction and subagent hooks, history import, Windows and macOS.
 - **Codex cloud tasks (optional, off by default)**: with `SESSION_BOARD_CODEX_CLOUD=1` the hub lists cloud tasks every two minutes through the official `codex cloud list --json`. That is the sanctioned route; no private API. But the shape of that JSON is undocumented and could not be checked here without a login, so it is read tolerantly by common field names; run `node bin/session-board.js codex-cloud` first to see what it makes of your real data.

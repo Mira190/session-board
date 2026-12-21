@@ -8,12 +8,12 @@ import { createHash } from 'node:crypto';
 import { reduce, sessionKey } from './reduce.js';
 
 // A snapshot is only as good as the code that folded it. Its version is the
-// hash of the reducer and of this file, so any change to how events are folded
+// hash of the reducer, what it reads commands with, and this file, so any change to how events are folded
 // makes older snapshots unusable and the next start replays the whole log.
 const SNAPSHOT_FORMAT = 2; // 2: one row per session, only changed ones rewritten
 export const SNAPSHOT_VERSION = (() => {
   const h = createHash('sha256').update(String(SNAPSHOT_FORMAT));
-  for (const f of ['./reduce.js', './store.js']) h.update(readFileSync(new URL(f, import.meta.url)));
+  for (const f of ['./reduce.js', './checks.js', './store.js']) h.update(readFileSync(new URL(f, import.meta.url)));
   return h.digest('hex').slice(0, 16);
 })();
 // Write a snapshot after this many applied events, so a start (even after a

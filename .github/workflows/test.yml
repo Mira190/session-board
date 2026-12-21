@@ -50,7 +50,7 @@ jobs:
         with:
           package-manager-cache: false
           node-version: 'lts/*'
-      - run: node --test --test-timeout=120000 test/platform.test.js test/reduce.test.js test/rules.test.js test/tasks.test.js test/connections.test.js test/delivery.test.js test/quota.test.js test/workflow.test.js test/round8.test.js test/round9.test.js test/round10.test.js test/round11.test.js test/round12.test.js test/round13.test.js test/round14.test.js
+      - run: node --test --test-timeout=120000 test/platform.test.js test/reduce.test.js test/rules.test.js test/tasks.test.js test/connections.test.js test/delivery.test.js test/quota.test.js test/workflow.test.js test/round8.test.js test/round9.test.js test/round10.test.js test/round11.test.js test/round12.test.js test/round13.test.js test/checks.test.js test/receipt.test.js test/round14.test.js
 
   # On a Node without node:sqlite the command must stop with a clear message,
   # not an import error.

@@ -4,6 +4,7 @@
 // without leaving the page.
 import { t, lang, langPref, setLangPref, translatePage } from '/i18n.js';
 import { deliveryView, quotaDetails } from '/delivery.js';
+import { receiptLines, receiptMarkdown, VERDICT } from '/receipt.js';
 import { numberLines, anchorOf, quoteOf, reanchor, formatReview, loadPending, savePending, diffPath } from '/review.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -537,10 +538,14 @@ const roleTag = (m) => m.task?.role && el('span', { className: `role ${m.task.ro
 
 // On a finished session's card: was the work checked, in one glance.
 function checkLine(s) {
+  if (s.verifying) return el('div', { className: 'peek', textContent: t('The board is running the tests…') });
+  // The board's own run outranks what was seen of the agent's, until the agent does more.
+  if (s.receipt && !s.receipt.stale) return el('div', { className: VERDICT[s.receipt.verdict]?.tone === 'bad' ? 'warn' : 'peek', textContent: t('Receipt: {what}', { what: t(VERDICT[s.receipt.verdict]?.text || VERDICT.unknown.text) }) });
   const test = (s.checks || []).filter((c) => c.kind === 'test').at(-1);
   if (!test) return el('div', { className: 'peek', textContent: t('No test run seen') });
-  if (!test.ok) return el('div', { className: 'warn', textContent: t('Last test run failed') });
+  if (test.ok === false) return el('div', { className: 'warn', textContent: t('Last test run failed') });
   if (s.last_edit_ts > test.ts) return el('div', { className: 'warn', textContent: t('Edited after the last test run') });
+  if (test.ok !== true) return el('div', { className: 'warn', textContent: t('Tests ran · result not known') });
   return el('div', { className: 'peek', textContent: t('Previous test passed · current tree unverified') });
 }
 
@@ -549,7 +554,7 @@ const cardSig = (s) => JSON.stringify([
   s.waiting && [s.waiting.kind, s.waiting.tool, s.waiting.detail, s.waiting.risky, s.waiting.clipped],
   s.current_tool, s.background, s.trust, s.doubt, s.pr, s.error, s.exited, s.settled, s.imported, s.rate_limited,
   s.state === 'working' ? s.last_prompt?.slice(0, 90) : s.last_message?.slice(0, 90), s.key === selected,
-  s.unseen, s.snoozed && s.snoozed_until, column(s), s.triage, s.overlap, s.checks, s.last_edit_ts, s.activity, s.hooked, s.listed, s.base_conflicts?.length, s.ahead, s.behind, s.context_pct >= 85 && s.context_pct, s.task?.why, s.task?.role, multiAccount.has(s.agent) && accountName(s.account),
+  s.unseen, s.snoozed && s.snoozed_until, column(s), s.triage, s.overlap, s.checks, s.receipt, s.verifying, s.last_edit_ts, s.activity, s.hooked, s.listed, s.base_conflicts?.length, s.ahead, s.behind, s.context_pct >= 85 && s.context_pct, s.task?.why, s.task?.role, multiAccount.has(s.agent) && accountName(s.account),
   // Muting and the permission mode change what the card says too.
   s.muted, s.muted_by, s.permission_mode,
 ]);
@@ -1020,11 +1025,52 @@ function evidence(s) {
   const tests = s.checks?.filter((c) => c.kind === 'test') || [];
   const lastTest = tests.at(-1);
   return el('div', { className: 'evidence' },
-    (s.checks || []).map((c) => el('span', { className: `check ${c.ok ? 'none' : 'bad'}`, title: c.cmd },
-      [t(CHECK_NAME[c.kind]), c.ok ? t('Previously passed') : t('Previously failed'), t('{age} ago', { age: age(c.ts) }),
+    (s.checks || []).map((c) => el('span', { className: `check ${c.ok === false ? 'bad' : 'none'}`, title: c.ok === null ? `${c.cmd}\n${t('The command could end this way whether or not the check passed, or the agent did not report the result.')}` : c.cmd },
+      [t(CHECK_NAME[c.kind]), c.ok === null ? t('Result not known') : c.ok ? t('Previously passed') : t('Previously failed'), t('{age} ago', { age: age(c.ts) }),
         s.last_edit_ts > c.ts ? t('Stale') : t('Current tree unverified')].join(' · '))),
     !lastTest && el('span', { className: 'check none', textContent: t('No test run seen in this session') }),
     lastTest && s.last_edit_ts > lastTest.ts && el('span', { className: 'check bad', textContent: t('Edited again after the last test run') }));
+}
+
+// The board's own run of the tests: what it proves, and the form to ask for one.
+function receiptBlock(s, view) {
+  if (!view?.available) return null;
+  const at = `/api/sessions/${encodeURIComponent(s.key)}/receipt`;
+  const id = 'receipt:' + s.key;
+  const send = (body) => call(at, body).catch((e) => say(s.key, e.message));
+  const r = view.receipt;
+  const value = draft(id) || view.suggested.command;
+  const dir = view.suggested.dir;
+  const busy = !!s.verifying;
+  const begin = () => {
+    const command = ($('#receipt-command')?.value ?? value).trim();
+    // The command remembered for the project becomes the next suggestion.
+    send({ command, dir }).then((ok) => { if (ok) { draft(id, ''); if (notice?.key === s.key) { notice = null; render(); } } });
+  };
+  const lines = r ? receiptLines(r, t) : [];
+  const STEP = { after: t('Testing the files as they are now…'), before: t('Testing the files as they were before…'), proof: t('Testing the old code with the new tests…') };
+  const runs = r ? [[t('Now'), r.after], [t('Before'), r.before], [t('Old code, new tests'), r.proof]].filter(([, x]) => x?.output) : [];
+  const old = r && (view.current === false || s.receipt?.stale);
+  return el('div', { className: 'receipt', dataset: { tone: old ? 'none' : VERDICT[r?.verdict]?.tone || 'none' } },
+    el('div', { className: 'actions' },
+      el('b', { textContent: t('Acceptance receipt') }),
+      r && el('span', { className: `check ${old ? 'none' : VERDICT[r.verdict].tone}`, textContent: t(VERDICT[r.verdict].text) }),
+      r && el('span', { className: 'note', textContent: [t('{age} ago', { age: age(r.at) }), r.tree?.slice(0, 10)].filter(Boolean).join(' · ') }),
+      r?.tree && el('button', { className: 'mini', textContent: t('Copy as Markdown'), onclick: (e) => copy(receiptMarkdown(r, t, { stale: old }), e.target) })),
+    old && el('div', { className: 'warn', textContent: t('The files have changed since this receipt. It no longer speaks for them.') }),
+    !r && !busy && el('p', { className: 'note', textContent: t('The board runs the tests itself on a clean copy, before and after the change. It does not rely on what the agent says.') }),
+    r?.error && el('div', { className: 'warn', textContent: t(r.error) }),
+    lines.length > 0 && el('ul', { className: 'receipt-lines' }, lines.map((l) => el('li', { dataset: { tone: l.tone } }, l.text))),
+    runs.length > 0 && el('details', { dataset: { fold: 'receipt-output' } }, el('summary', { textContent: t('Test output') }),
+      runs.map(([name, x]) => [el('div', { className: 'note', textContent: name }), el('pre', { className: 'diff', textContent: x.output })])),
+    busy ? el('div', { className: 'actions' }, el('span', { textContent: STEP[s.verifying] }), el('button', { className: 'mini', textContent: t('Stop the tests'), onclick: () => send({ stop: true }) }))
+      : el('div', { className: 'actions' },
+        el('input', { id: 'receipt-command', type: 'text', value, spellcheck: false, ariaLabel: t('Test command'), placeholder: t('Test command, such as npm test'),
+          oninput: (e) => { pinned = true; draft(id, e.target.value); }, onkeydown: (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); begin(); } } }),
+        dir && el('span', { className: 'note', textContent: t('in {dir}', { dir }) }),
+        el('button', { textContent: r ? t('Run again') : t('Make a receipt'), disabled: ['working', 'needs_input'].includes(s.state), onclick: begin,
+          title: t('Runs this command on your computer with your rights, in a copy of the project. It is not a sandbox.') })),
+    !busy && el('p', { className: 'note', textContent: t('Runs this command on your computer with your rights, in a copy of the project. It is not a sandbox.') }));
 }
 
 function briefBlock(s, b) {
@@ -1096,6 +1142,7 @@ function reviewPanel(s, diff, scope) {
     el('h3', { textContent: t('Review') }),
     // Test runs are only visible for sessions whose own hooks report them.
     (s.runtime !== 'cloud' || s.hooked) && evidence(s),
+    receiptBlock(s, extra.get(s.key)?.receipt),
     diff.scope === 'branch' && el('p', { className: 'note', textContent: t('Everything on its branch since it left {base}, read from the remote.', { base: diff.base || t('the default branch') }) }),
     el('div', { className: 'actions', style: 'margin-top:8px' },
       diff.scope !== 'branch' && el('div', { className: 'seg' }, SCOPES.filter(([id]) => id !== 'turn' || diff.turn_available || scope === 'turn').map(([id, label, tip]) => el('button', {
@@ -1779,7 +1826,7 @@ const openedAt = new Map(); // key -> the seen mark when the session was opened,
 
 async function loadExtra(s) {
   const scope = scopeOf(s);
-  const sig = `${s.state}:${s.last_event_ts}:${s.tip}:${scope}:${reviewTick}`;
+  const sig = `${s.state}:${s.last_event_ts}:${s.tip}:${scope}:${reviewTick}:${s.verifying || ''}:${s.receipt?.at || ''}`;
   const have = extra.get(s.key);
   // A load that failed (the hub restarting, a dropped connection) is tried
   // again a few seconds later instead of standing for good.
@@ -1790,14 +1837,15 @@ async function loadExtra(s) {
   keepExtra(s.key, request);
   if (!openedAt.has(s.key)) openedAt.set(s.key, s.seen_ts || 0);
   const key = encodeURIComponent(s.key);
-  const [diff, events, full] = await Promise.all([
+  const [diff, events, full, receipt] = await Promise.all([
     call(`/api/sessions/${key}/diff?scope=${scope}`).catch(() => null),
     call(`/api/sessions/${key}/events`).catch(() => null),
     call(`/api/sessions/${key}/detail?since=${openedAt.get(s.key)}`).catch(() => null),
+    s.runtime === 'cloud' ? null : call(`/api/sessions/${key}/receipt`).catch(() => null),
   ]);
   if (extra.get(s.key) !== request || (diff?.tip && diff.tip !== byKey(s.key)?.tip)) return;
   const failed = !diff || !events || !full ? Date.now() : 0;
-  keepExtra(s.key, { sig, diff: diff ?? have?.diff ?? null, events: events ?? have?.events ?? null, full: full ?? have?.full ?? null, failed });
+  keepExtra(s.key, { sig, diff: diff ?? have?.diff ?? null, events: events ?? have?.events ?? null, full: full ?? have?.full ?? null, receipt: receipt ?? have?.receipt ?? null, failed });
   if (selected === s.key) render();
   if (failed && selected === s.key) setTimeout(() => selected === s.key && render(), 5200);
 }
