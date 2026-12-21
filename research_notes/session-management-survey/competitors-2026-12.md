@@ -10,6 +10,8 @@
 
 "不管在哪启动都能实时接管"仍然是我们独有的位置。
 
+> 2026-12-21 更正：只对 Orca 和 T3 Code 成立。Vibe Island、Open Island 和 claude-code-monitor 也能审批外部启动的会话，见 [路线判断](strategy-2026-12-21.md)。
+
 ## Orca（stablyai/orca）
 
 - **终端里的 agent 默认以 `--dangerously-skip-permissions` 运行**（"worktree 本身就是沙箱"）。权限卡片和提问卡片只在 Chat UI 里有。https://orca.dev/docs/agents/native-chat
