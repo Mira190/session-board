@@ -7,6 +7,11 @@ result closed several ways around the board's own promises.
 
 ### Added
 
+- Acceptance receipts: the board runs the project's tests itself on a clean
+  copy of the files a session left, on the files as they were before, and runs
+  the new tests against the old code. It also lists deleted, skipped or
+  weakened tests, and ties the result to the exact files. Any one-line test
+  command; copy as Markdown for a pull request.
 - Search history: Enter in the filter searches every conversation the board
   has seen, archived sessions included (`GET /api/search`).
 - Subagents one by one in the drawer and in MCP `get_session`: which are still

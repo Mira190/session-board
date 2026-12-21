@@ -301,7 +301,7 @@ export function reduce(prev, ev) {
   if (ev.runtime) s.runtime = ev.runtime;
   if (ev.permission_mode) s.permission_mode = ev.permission_mode;
   // Any sign of life un-archives a session, except the human's own actions.
-  if (!ev.type.startsWith('human.') && !['session.ended', 'session.lost', 'session.imported', 'session.settled', 'meta.updated', 'usage.updated', 'pr.updated', 'rule.added', 'rule.removed', 'request.resolved', 'reply.sent', 'task.assigned', 'triage.noted', 'cloud.snapshot', 'cloud.branch', 'cloud.branch.gone', 'codex.thread', 'files.attributed', 'context.compacted', 'base.checked'].includes(ev.type)) s.archived = false;
+  if (!ev.type.startsWith('human.') && !['session.ended', 'session.lost', 'session.imported', 'session.settled', 'meta.updated', 'usage.updated', 'pr.updated', 'rule.added', 'rule.removed', 'request.resolved', 'reply.sent', 'task.assigned', 'triage.noted', 'cloud.snapshot', 'cloud.branch', 'cloud.branch.gone', 'codex.thread', 'files.attributed', 'context.compacted', 'base.checked', 'receipt.filed'].includes(ev.type)) s.archived = false;
 
   const working = () => enter(s, 'working', ts);
   // The turn or the session ended: no helper of it runs on.
@@ -839,6 +839,11 @@ export function reduce(prev, ev) {
       break;
     }
 
+    case 'receipt.filed':
+      // Made by the board itself (receipt.js); only the latest one is kept here.
+      s.receipt = d;
+      break;
+
     case 'human.viewed':
       // hash null = "not reviewed after all"
       if (d.hash) s.viewed[d.path] = d.hash;
@@ -889,7 +894,7 @@ export function reduce(prev, ev) {
     default:
       break; // unknown event types are kept in the log but do not move state
   }
-  const passive = ['session.ended', 'session.lost', 'session.imported', 'session.settled', 'meta.updated', 'usage.updated', 'pr.updated', 'rule.added', 'rule.removed', 'request.resolved', 'reply.sent', 'task.assigned', 'triage.noted', 'context.compacted', 'files.attributed', 'cloud.snapshot', 'cloud.branch', 'cloud.branch.gone', 'reply.queued', 'reply.delivered', 'codex.thread', 'base.checked'];
+  const passive = ['session.ended', 'session.lost', 'session.imported', 'session.settled', 'meta.updated', 'usage.updated', 'pr.updated', 'rule.added', 'rule.removed', 'request.resolved', 'reply.sent', 'task.assigned', 'triage.noted', 'context.compacted', 'files.attributed', 'cloud.snapshot', 'cloud.branch', 'cloud.branch.gone', 'reply.queued', 'reply.delivered', 'codex.thread', 'base.checked', 'receipt.filed'];
   if (!passive.includes(ev.type) && !ev.type.startsWith('human.')) {
     s.last_work_ts = ts;
     if (ev.type !== 'heartbeat' && ev.type !== 'notification') s.hooked = true;

@@ -246,6 +246,22 @@ The top pain in the research was that human review is the bottleneck. The review
 
 Limits: when several sessions share one folder, "Since it started" also contains the others' changes, so "Its own edits" is the default there. The snapshot does not include files that were untracked at the time.
 
+### Acceptance receipts: the board runs the tests itself
+
+An agent saying "all tests pass" is a claim. **Make a receipt** in the review area has the board check it: it copies exactly the files the session left (new files too, files Git ignores not) to a clean folder and runs the project's test command there, up to three times:
+
+1. **Now**: do the tests pass on these files?
+2. **Before**: did they pass when the session started? This tells "broke it" from "was already broken".
+3. **Old code, new tests**: the tests the session added or changed should fail without its change. If they pass anyway, they do not show that the change works.
+
+It also reads the diff for what makes a green run worth less: test files deleted, tests skipped or narrowed with `.only`, assertions removed, the test script or its config changed. These are found by pattern, so treat them as places to look, not as verdicts.
+
+A receipt is tied to the exact files (their Git tree hash). Change one and it says it no longer applies. "Copy as Markdown" puts it in a pull request; agents can read it through MCP (`get_session`) but cannot ask for one.
+
+- The command is suggested from the project (npm, pnpm, yarn, bun, pytest, cargo, go, make), shown before every run, and yours to edit. One that can succeed when tests fail (`npm test | tail`) is refused.
+- **It is not a sandbox.** The command runs project code on your computer with your rights, as it would in your terminal. Most environment variables, tokens included, are not passed on. Only the board page or a request with the token can start a run, with the same limit as everything else here: a program already running as you could imitate the page.
+- Limits: local Git sessions only; one receipt at a time; ten minutes per run. Installed packages (`node_modules`, `.venv`, `vendor`) are linked in, not copied, and every run uses the ones installed now. Files that were already untracked when the session started count as added by it. Python projects installed in their virtualenv in editable mode are refused, because the copy would test the original folder. If tests need something Git ignores, such as a build, put that step in the command: `npm run build && npm test`.
+
 ## When the usage limit hits
 
 Several sessions stopping at the usage limit become one card, not a row of failures. Acknowledge them all at once, or, once the limit has reset, tell the ones the board can reach to continue.
