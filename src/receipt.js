@@ -83,7 +83,7 @@ export function isTestPath(path) {
 const CONFIG = /^((jest|vitest|vite|playwright|cypress|karma|ava|wdio)\.config\.\w+|\.mocharc.*|pytest\.ini|tox\.ini|noxfile\.py|phpunit\.xml(\.dist)?|\.rspec|conftest\.py)$/;
 const LOCK = /^(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|poetry\.lock|uv\.lock|requirements.*\.txt|Cargo\.lock|go\.sum|Gemfile\.lock|composer\.lock)$/;
 // At the start of a line, so that a string holding "it.skip(" is not one.
-const SKIP = /^\s*(await\s+)?(it|test|describe|context|suite)(\.\w+)*\.(skip|todo|fixme|failing)\b|^\s*(xit|xdescribe|xtest)\s*\(|@(pytest\.mark\.(skip|skipif|xfail)|unittest\.(skip|expectedFailure)|Disabled|Ignore)\b|\bpytest\.(skip|xfail)\(|\b[tb]\.Skip(Now|f)?\(|#\[ignore|\b(skip|todo):\s*(true\b|['"`])/;
+const SKIP = /^\s*(await\s+)?(it|test|describe|context|suite)(\.\w+)*\.(skip|todo|fixme|failing)\b|^\s*(xit|xdescribe|xtest)\s*\(|^\s*(@\w+\s+)*@(pytest\.mark\.(skip|skipif|xfail)|unittest\.(skip|expectedFailure)|Disabled|Ignore)\b|\bpytest\.(skip|xfail)\(|\b[tb]\.Skip(Now|f)?\(|^\s*#\[ignore|\b(skip|todo):\s*(true\b|['"`])/;
 const ONLY = /^\s*(await\s+)?(it|test|describe|context|suite)(\.\w+)*\.only\b|^\s*(fit|fdescribe)\s*\(|\bonly:\s*true\b/;
 const ASSERT = /\b(assert\w*|expect\w*|should|require|verify|XCTAssert\w*)\s*[.(!]|^\s*assert\s|\bt\.(Error|Fatal|Fail)\w*\(/;
 const COMMENT = /^\s*(\/\/|\*|\/\*|#(?!\[))/;
@@ -114,13 +114,17 @@ export function testFlags(diff) {
 const KEEP_ENV = /^(path|systemroot|windir|pathext|comspec|temp|tmp|tmpdir|home|userprofile|localappdata|appdata|programdata|programfiles.*|lang|lc_\w+|tz|user|username|logname|shell|java_home|gopath|goroot|gomodcache|cargo_home|rustup_home|nvm_dir|volta_home|pyenv_root|pnpm_home)$/i;
 // Exit 0 with nothing run is no evidence.
 const NOTHING_RAN = [/^(#|ℹ) tests 0\s*$/m, /^No tests? (files )?found/mi, /^no tests ran/mi, /^collected 0 items/m, /^Ran 0 tests/m];
+// Rust prints a count per target, and so a zero for each one without tests.
+const rustNone = (output) => { const n = [...output.matchAll(/^running (\d+) tests?\s*$/gm)]; return n.length > 0 && n.every((m) => m[1] === '0'); };
 export function outcomeOf({ code, signal, timedOut, output }) {
   if (timedOut) return 'timeout';
   if (code === 126 || code === 127 || code == null || signal) return 'error';
   // cmd.exe says so in words and exits 1.
   if (code !== 0 && /^'.+' is not recognized as an internal or external command/m.test(output)) return 'error';
+  // pytest exits 5 when it found nothing to run.
+  if (code === 5 && /no tests ran|^collected 0 items|\bdeselected\b/m.test(output)) return 'empty';
   if (code !== 0) return 'failed';
-  if (NOTHING_RAN.some((re) => re.test(output)) || (/\[no test files\]/.test(output) && !/^ok\s/m.test(output))) return 'empty';
+  if (NOTHING_RAN.some((re) => re.test(output)) || rustNone(output) || (/\[no test files\]/.test(output) && !/^ok\s/m.test(output))) return 'empty';
   return 'passed';
 }
 

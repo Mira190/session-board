@@ -51,6 +51,9 @@ try {
       'dry-run': { type: 'boolean', default: false },
       clear: { type: 'boolean', default: false },
       short: { type: 'boolean', default: false },
+      base: { type: 'string' },
+      json: { type: 'boolean', default: false },
+      markdown: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
       version: { type: 'boolean', short: 'v', default: false },
     },
@@ -98,6 +101,8 @@ const HELP = `session-board — one place for all your coding-agent sessions
   session-board status                    is the hub up, are the hooks in place
   session-board status --short            just how many wait on you (for a tmux or menu bar status line; - when the hub is down)
   session-board backfill [--days 7]       import sessions that predate the hooks
+  session-board verify ["npm test"] [--base main] [--markdown|--json]   run this project's tests on a clean copy, before and after
+                                          the change, and say what that proves (no hub needed; exit 0 pass, 1 fail, 2 no result, 3 pass with warnings)
   session-board mcp                       MCP server (stdio) so agents can read the board
   session-board triage [--once] [--model m] [--interval 20]   have an agent pre-read the queue and write a note on each item
   session-board demo [--sessions 150]     play scripted sessions into a running hub
@@ -178,7 +183,7 @@ async function hubUp(url) {
   return fetch(`${url}/`, { signal: AbortSignal.timeout(3000) }).then(() => true, () => false);
 }
 const COMMANDS = new Set(['up', 'serve', 'install', 'uninstall', 'remote', 'watch', 'unwatch', 'cloud-setup', 'cloud-reporter', 'codex-cloud',
-  'doctor', 'status', 'backfill', 'mcp', 'triage', 'demo', 'hook', 'statusline']);
+  'doctor', 'status', 'backfill', 'mcp', 'verify', 'triage', 'demo', 'hook', 'statusline']);
 
 async function main() {
   if (opt.version) {
@@ -199,6 +204,22 @@ async function main() {
   if (cmd === 'mcp') {
     const { serveMcp } = await import('../src/mcp.js');
     return serveMcp({ endpoint, triage: opt.triage });
+  }
+
+  if (cmd === 'verify') {
+    const { verify } = await import('../src/verify.js');
+    const stop = new AbortController();
+    // Ctrl-C stops the tests and removes the copy before leaving.
+    for (const s of ['SIGINT', 'SIGTERM']) process.once(s, () => stop.abort());
+    try {
+      const out = await verify({ cwd: process.cwd(), command: arg, base: opt.base, signal: stop.signal,
+        format: opt.json ? 'json' : opt.markdown ? 'markdown' : 'text', log: (l) => console.error(l), print: (l) => console.log(l) });
+      process.exitCode = out.exit;
+    } catch (err) {
+      console.error(stop.signal.aborted ? 'Stopped.' : err.message);
+      process.exitCode = stop.signal.aborted ? 130 : 2;
+    }
+    return;
   }
 
   // `up`: the one command for a fresh machine. Wires in whichever agents are

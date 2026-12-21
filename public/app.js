@@ -2220,6 +2220,9 @@ function connect() {
       delivery.refresh();
       all.clear();
       for (const s of msg.sessions) all.set(s.key, s);
+      // The way in for a board with nothing on it. Once there are sessions it
+      // would only cover them, and what may be waiting there.
+      if (!all.size && localBoard && !wanted && !prefs.get('connections-seen')) $('#connections').click();
     } else { // delta
       for (const s of msg.changed) all.set(s.key, s);
       for (const key of msg.removed) all.delete(key);
@@ -2757,7 +2760,6 @@ let wanted = hashKey();
 addEventListener('hashchange', () => { wanted = hashKey(); render(); });
 
 translatePage();
-if (localBoard && !wanted && !prefs.get('connections-seen')) $('#connections').click();
 loadHealth().catch(() => {}); // marks ⚙ when a check fails
 setView(['board', 'office', 'delivery'].includes(prefs.get('view')) ? prefs.get('view') : 'inbox');
 setInterval(tickAges, 5000); // waiting timers tick without re-rendering anything // keep timers ticking
