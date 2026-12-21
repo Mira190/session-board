@@ -6,28 +6,6 @@ One place to manage all your coding-agent sessions: Claude Code and Codex, local
 
 ![Workbench](docs/workbench.png)
 
-## Connections
-
-On first local visit, sign in through the official Codex, Claude Code, GitHub and Antigravity CLIs. The provider handles credentials. Review the command and events before approving Codex hooks. A separate local Codex client records only the reviewed hashes via config/batchWrite. Changed definitions need a new review.
-
-Install [Google agy](https://antigravity.google/docs/getting-started/?tab=cli) (tested CLI version 1.5.29). The board checks ~/.session-board/bin, the Windows installer location, then PATH. Check models and quota after login and select Antigravity under Delivery. Specify a Gemini model ID or leave blank for the account default. Google account and CLI settings determine billing. Only single-turn managed runs are supported.
-
-## Delivery center
-
-Use **Autonomous delivery** on a task with a trusted Git folder. Select at least two signed-in agents, quota reserve, call and repair limits, and a test runner. The board plans, implements, tests, repairs and requests independent review. Publishing stays manual. Local Node tests execute project code with your permissions. Agents get only the environment variables their own CLI needs (see `SESSION_BOARD_AGENT_ENV`). Cost estimates use your per-call inputs and cannot enforce vendor spending limits. [Workflow guide in Chinese](docs/autonomous-delivery.zh-CN.md)
-
-Choose **Track delivery** on a session to create or reopen its task. **Check delivery** collects failed, uncertain, held and overdue submissions. Checking one manually clears only its reminder. Drafts survive refresh in the same browser tab.
-
-Quick fixes leave a receipt beside the action. Check the original Claude Cloud session before retrying, especially after a timeout. Board-launched Codex jobs can resume in their original worktree and thread. External Codex threads use the native queue and may need to be opened to run a queued message.
-
-Run `node bin/session-board.js serve` from the checkout and open **Delivery → New task**. Add acceptance criteria, link existing sessions and select dependencies. The unblock count includes direct dependents with no other outstanding prerequisite. Resolving a task never starts another agent or grants permission.
-
-Choose a trusted local repository, base branch, provider and optional model. Each launch creates a sibling worktree and branch. Review mode uses Claude plan mode or the Codex read-only sandbox. Up to eight launches can run at once. Worktrees share Git configuration. Only use trusted projects. Handoff drafts can include a source session's latest context. Check each recipient and draft before sending. If a receipt is uncertain, inspect the original session before retrying.
-
-Expand a finished run to review, stage and commit changes. Push to a GitHub origin and open a draft PR with authenticated `gh` in separate confirmation steps. Worktrees are retained. Use Git 2.38+ to preview up to 31 local branches in order. Only committed versions are included. Preview writes unreferenced Git objects without changing the checkout. Check branch tips again before relying on historical evidence.
-
-Optional combination tests need local Docker and a preloaded `node:22-bookworm-slim` image. The container runs `node --test` for up to 90 seconds on a Git archive without host mounts, network access or dependency installation. Archive exclusions apply. Task decisions, output tails and the latest preview may contain sensitive data and persist in the local database. Use an offline or SQLite-consistent backup before upgrading.
-
 ## What problem it solves
 
 When you run several agents in parallel, the bottleneck is your own attention. Time is wasted on four things:
@@ -163,6 +141,28 @@ A few behaviors worth knowing:
 - **Mute a session, or a whole project.** A muted session still queues and keeps its unseen dot, but never pushes to your phone or beeps. Muting a project also covers sessions started in it later, and survives a hub restart. Unmuting does not replay what you missed; only something new notifies again.
 - **Permission mode on the card.** Claude Code's hooks report the mode each session runs in. Sessions that act without asking show a badge (`Auto-accepts edits`, `Auto mode`), and the ones that skip approval entirely (`Does not ask`, `Approves everything itself`) are marked in red, because nothing from them will ever reach the board to approve.
 - **Not "done" while its subagents still run.** If the main turn ends while subagents are still working, the session stays in Working and moves to To review only when the last one stops.
+
+## Connections
+
+On first local visit, sign in through the official Codex, Claude Code, GitHub and Antigravity CLIs. The provider handles credentials. Review the command and events before approving Codex hooks. A separate local Codex client records only the reviewed hashes via config/batchWrite. Changed definitions need a new review.
+
+Install [Google agy](https://antigravity.google/docs/getting-started/?tab=cli) (tested CLI version 1.5.29). The board checks ~/.session-board/bin, the Windows installer location, then PATH. Check models and quota after login and select Antigravity under Delivery. Specify a Gemini model ID or leave blank for the account default. Google account and CLI settings determine billing. Only single-turn managed runs are supported.
+
+## Delivery center
+
+Use **Autonomous delivery** on a task with a trusted Git folder. Select at least two signed-in agents, quota reserve, call and repair limits, and a test runner. The board plans, implements, tests, repairs and requests independent review. Publishing stays manual. Local Node tests execute project code with your permissions. Agents get only the environment variables their own CLI needs (see `SESSION_BOARD_AGENT_ENV`). Cost estimates use your per-call inputs and cannot enforce vendor spending limits. [Workflow guide in Chinese](docs/autonomous-delivery.zh-CN.md)
+
+Choose **Track delivery** on a session to create or reopen its task. **Check delivery** collects failed, uncertain, held and overdue submissions. Checking one manually clears only its reminder. Drafts survive refresh in the same browser tab.
+
+Quick fixes leave a receipt beside the action. Check the original Claude Cloud session before retrying, especially after a timeout. Board-launched Codex jobs can resume in their original worktree and thread. External Codex threads use the native queue and may need to be opened to run a queued message.
+
+Run `npx session-board serve` (or `node bin/session-board.js serve` from a clone) and open **Delivery → New task**. Add acceptance criteria, link existing sessions and select dependencies. The unblock count includes direct dependents with no other outstanding prerequisite. Resolving a task never starts another agent or grants permission.
+
+Choose a trusted local repository, base branch, provider and optional model. Each launch creates a sibling worktree and branch. Review mode uses Claude plan mode or the Codex read-only sandbox. Up to eight launches can run at once. Worktrees share Git configuration. Only use trusted projects. Handoff drafts can include a source session's latest context. Check each recipient and draft before sending. If a receipt is uncertain, inspect the original session before retrying.
+
+Expand a finished run to review, stage and commit changes. Push to a GitHub origin and open a draft PR with authenticated `gh` in separate confirmation steps. Worktrees are retained. Use Git 2.38+ to preview up to 31 local branches in order. Only committed versions are included. Preview writes unreferenced Git objects without changing the checkout. Check branch tips again before relying on historical evidence.
+
+Optional combination tests need local Docker and a preloaded `node:22-bookworm-slim` image. The container runs `node --test` for up to 90 seconds on a Git archive without host mounts, network access or dependency installation. Archive exclusions apply. Task decisions, output tails and the latest preview may contain sensitive data and persist in the local database. Use an offline or SQLite-consistent backup before upgrading.
 
 ## States, colours, and how sure the board is
 
