@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Session Board</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f7f6f3; --fg: #1d1c1a; --muted: #6b6862; --card: #fff; --line: #dedad3; --blue: #2f6feb; --red: #c2352b; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #171614; --fg: #ece9e3; --muted: #a29e96; --card: #22211e; --line: #3a3833; --red: #ef6b60; } }
+  body { margin: 0; font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+  main { max-width: 34rem; margin: 0 auto; padding: 1.2rem 1rem 2rem; }
+  h1 { font-size: 1.15rem; margin: 0 0 .2rem; overflow-wrap: anywhere; }
+  .where, .note { color: var(--muted); font-size: .9rem; margin: 0 0 .8rem; overflow-wrap: anywhere; }
+  .tool { font-weight: 600; margin: .4rem 0; }
+  pre { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: .7rem; white-space: pre-wrap; overflow-wrap: anywhere; font: 14px/1.4 ui-monospace, Menlo, Consolas, monospace; max-height: 50vh; overflow: auto; }
+  .risky { color: var(--red); font-weight: 600; }
+  .actions { display: flex; gap: .7rem; margin-top: 1rem; }
+  button { flex: 1; font: inherit; font-weight: 600; padding: .85rem; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--fg); }
+  button.allow { background: var(--blue); border-color: var(--blue); color: #fff; }
+  button:disabled { opacity: .5; }
+  #out { margin-top: 1rem; font-weight: 600; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <p id="out" role="status" aria-live="polite"></p>
+  <section id="ask" hidden>
+    <h1 id="title"></h1>
+    <p class="where" id="where"></p>
+    <p class="tool" id="tool"></p>
+    <pre id="detail"></pre>
+    <p class="risky" id="risky" hidden></p>
+    <p class="note" id="expires"></p>
+    <div class="actions">
+      <button type="button" id="deny"></button>
+      <button type="button" class="allow" id="allow"></button>
+    </div>
+  </section>
+</main>
+<script type="module" src="/approve.js"></script>
+</body>
+</html>
