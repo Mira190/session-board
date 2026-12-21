@@ -117,6 +117,8 @@ const NOTHING_RAN = [/^(#|ℹ) tests 0\s*$/m, /^No tests? (files )?found/mi, /^n
 export function outcomeOf({ code, signal, timedOut, output }) {
   if (timedOut) return 'timeout';
   if (code === 126 || code === 127 || code == null || signal) return 'error';
+  // cmd.exe says so in words and exits 1.
+  if (code !== 0 && /^'.+' is not recognized as an internal or external command/m.test(output)) return 'error';
   if (code !== 0) return 'failed';
   if (NOTHING_RAN.some((re) => re.test(output)) || (/\[no test files\]/.test(output) && !/^ok\s/m.test(output))) return 'empty';
   return 'passed';

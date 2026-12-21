@@ -29,6 +29,7 @@ function project() {
 }
 const FIX = 'export const add = (a, b) => Number(a) + Number(b);\n';
 const make = (p, opts) => makeReceipt({ cwd: p.dir, base: p.base, command: 'npm test', ...opts });
+const SLEEP = 'node -e "setTimeout(Object, 30000)"'; // cmd.exe has no sleep
 const kinds = (r) => r.flags.map((f) => f.kind);
 
 test('a real fix with a test for it: passes, and the test fails on the old code', async () => {
@@ -83,7 +84,7 @@ test('no result is not a pass: no tests, a missing command, a run that never end
   const p = project();
   assert.equal((await make(p, { command: 'node --test nothing-here/*.none' })).verdict === 'passed', false);
   assert.equal((await make(p, { command: 'no-such-runner-xyz' })).after.result, 'error');
-  const slow = await make(p, { command: 'sleep 30', timeout: 300 });
+  const slow = await make(p, { command: SLEEP, timeout: 300 });
   assert.deepEqual([slow.verdict, slow.after.result], ['unknown', 'timeout']);
   assert.equal(outcomeOf({ code: 0, signal: null, output: '# tests 0\n# pass 0' }), 'empty');
   assert.equal(outcomeOf({ code: 0, signal: null, output: '?  \tx [no test files]' }), 'empty');
@@ -179,11 +180,11 @@ test('on the board: only the page may start one, it is filed, goes stale, and no
     assert.equal(row().receipt.stale, true);
     await hook('Stop', {});
 
-    assert.equal((await post(at, { command: 'sleep 30' }, page)).status, 202);
+    assert.equal((await post(at, { command: SLEEP }, page)).status, 202);
     await post(at, { stop: true }, page);
     await until(async () => !(await look()).running);
     assert.equal(hub.store.get('claude:r').receipt.command, 'npm test', 'a stopped run files nothing');
-    await post(at, { command: 'sleep 30' }, page);
+    await post(at, { command: SLEEP }, page);
   } finally {
     await hub.close(); // with one still running: stopped, and cleaned up
   }
