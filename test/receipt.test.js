@@ -9,6 +9,7 @@ process.env.SESSION_BOARD_HOME = mkdtempSync(join(tmpdir(), 'sb-receipt-home-'))
 const { makeReceipt, commandProblem, isTestPath, outcomeOf, suggest, testFlags } = await import('../src/receipt.js');
 const { receiptLines, receiptMarkdown } = await import('../public/receipt.js');
 const { createHub } = await import('../src/hub.js');
+const { reduce } = await import('../src/reduce.js');
 
 const git = (cwd, ...a) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { encoding: 'utf8' }).trim();
 const write = (dir, files) => { for (const [f, body] of Object.entries(files)) { mkdirSync(dirname(join(dir, f)), { recursive: true }); writeFileSync(join(dir, f), body); } };
@@ -122,6 +123,18 @@ test('the Markdown copy cannot be bent by file names or mention anyone', () => {
   const md = receiptMarkdown(r, t);
   assert.ok(!/[^\\]\]\(http/.test(md) && !/^#/m.test(md) && !/@someone/.test(md), md);
   assert.equal(receiptLines(r, t)[1].tone, 'bad');
+});
+
+test('the board\'s own snapshot after a turn is not work by the agent', () => {
+  let s;
+  const ev = (ts, type, data = {}) => { s = reduce(s, { agent: 'claude', session_id: 'x', ts, type, data }); };
+  ev(1, 'prompt.submitted', { prompt: 'go' });
+  ev(2, 'turn.completed', {});
+  ev(3, 'session.ended', {});
+  // On a slow machine it lands after the turn, even after the session, has ended.
+  ev(4, 'tree.snapshot', { at: 'end', turn: 1, tree: 'a'.repeat(40) });
+  assert.deepEqual([s.last_work_ts, s.exited], [2, true]);
+  assert.ok(s.turn_trees[1].end, 'and it is still kept');
 });
 
 test('on the board: only the page may start one, it is filed, goes stale, and nobody can forge one', async () => {
