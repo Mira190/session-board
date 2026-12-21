@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { existsSync, statSync, copyFileSync, rmSync, utimesSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
-import { randomUUID, timingSafeEqual, createHash } from 'node:crypto';
+import { randomUUID, randomBytes, timingSafeEqual, createHash } from 'node:crypto';
 import { basename, extname, isAbsolute, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.js';
@@ -64,6 +64,9 @@ export const SETTLE_MS = 2 * 60 * 1000;
 // before it is handed back to the agent's own prompt.
 export const HOLD_MS = 9 * 60 * 1000;
 const LOCAL_NAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
+// How long a link on a phone notification can answer its request, at most.
+export const APPROVE_MS = 15 * 60 * 1000;
+const LOOPBACK = /^(localhost|127(\.\d+){3}|\[::1\]|0\.0\.0\.0|\[::\])$/i;
 // "cse_01ABC…" and "session_01ABC…" name the same cloud session.
 export const cloudSuffix = (id) => {
   const m = /^(?:cse|session)_([A-Za-z0-9]{8,})$/.exec(String(id || '').trim());
@@ -550,7 +553,43 @@ export function createHub({
   let mutedProjects = store.mutedProjects();
   const mutedBy = (s) => (s.muted ? 'session' : mutedProjects.has(projectOf(s)) ? 'project' : null);
   // Before anything is pushed it is checked against the session as stored now.
-  const push = notifier || createNotifier({ env: () => settings.env(), boardUrl, isPresent: present, held: (s) => heldByLimit(s) || !!mutedBy(s), current: (key) => store.get(key), clock: () => new Date(now()) });
+  // --- answering from the phone's notification (see notify.js) ---------------
+  // Each link holds a random secret, kept here only as its hash. It answers one
+  // held request, once, while that request is still open and for APPROVE_MS at
+  // most. No links when the board's address is this machine's own: a phone
+  // could not reach it, and the hub stays local by default.
+  const approvals = new Map(); // sha256(secret) -> { id, key, exp }
+  const capHash = (cap) => createHash('sha256').update(String(cap)).digest('hex');
+  const phoneBase = () => {
+    try {
+      const u = new URL(boardUrl);
+      return /^https?:$/.test(u.protocol) && !LOOPBACK.test(u.hostname) ? u.origin + u.pathname.replace(/\/+$/, '') : null;
+    } catch { return null; }
+  };
+  function approval(key, id, { detail = false } = {}) {
+    const h = held.get(id);
+    const base = phoneBase();
+    if (!h || h.key !== key || !base) return null;
+    const t = now();
+    for (const [k, a] of approvals) if (a.exp <= t || !held.has(a.id)) approvals.delete(k);
+    if (approvals.size >= 200) return null;
+    const cap = randomBytes(24).toString('base64url');
+    approvals.set(capHash(cap), { id, key, exp: t + APPROVE_MS });
+    const r = store.get(key)?.requests.find((x) => x.id === id);
+    const risky = isRisky(fullDetail(h.tool, h.input, r?.detail) || '');
+    const link = `${base}/approve/${cap}`;
+    // One tap on Allow only where the push itself shows what is allowed, and never for something drastic.
+    return { review: link, deny: `${link}/deny`, ...(detail && !risky ? { allow: `${link}/allow` } : {}) };
+  }
+  const openApproval = (cap) => {
+    const k = capHash(cap);
+    const a = approvals.get(k);
+    if (!a) return null;
+    const h = held.get(a.id);
+    if (a.exp <= now() || !h || h.key !== a.key) { approvals.delete(k); return null; }
+    return a;
+  };
+  const push = notifier || createNotifier({ env: () => settings.env(), boardUrl, approval, isPresent: present, held: (s) => heldByLimit(s) || !!mutedBy(s), current: (key) => store.get(key), clock: () => new Date(now()) });
   store.onChange((s) => push.consider(mutedBy(s) ? { ...s, muted: true } : s));
   // What the board has learned from how the human works (see learn.js).
   // Recomputed at most once a minute, or right after something it depends on changes.
@@ -871,7 +910,7 @@ export function createHub({
     if (!parallel && !clients.size) return json(res, 200, {});
     const timer = setTimeout(() => release(id), holdMs);
     timer.unref();
-    held.set(id, { res, key: s.key, tool: event.data.tool || null, input: input || {}, timer, parallel, drop });
+    held.set(id, { res, key: s.key, tool: event.data.tool || null, input: input || {}, timer, parallel, drop, until: now() + holdMs });
     // The agent gave up on the hook (answered in its own UI, interrupted, died).
     res.on('close', () => held.delete(id) && (clearTimeout(timer), broadcast({ key: s.key })));
     broadcast({ key: s.key });
@@ -1600,6 +1639,36 @@ export function createHub({
     const url = new URL(req.url, 'http://localhost');
     const path = url.pathname;
     const body = async () => JSON.parse((await readBody(req)) || '{}');
+
+    // A link from a phone notification: the secret in it is the permission,
+    // so it skips the board's own gate, and answers nothing else.
+    const phone = !viaDrop && path.match(/^\/approve\/([A-Za-z0-9_-]{32})(?:\/(info|allow|deny))?$/);
+    if (phone) {
+      res.setHeader('cache-control', 'no-store');
+      if (!phone[2] && req.method === 'GET') {
+        res.writeHead(200, { 'content-type': MIME['.html'], 'x-frame-options': 'DENY' });
+        return res.end(await readFile(join(PUBLIC, 'approve.html')));
+      }
+      const a = openApproval(phone[1]);
+      if (phone[2] === 'info' && req.method === 'GET') {
+        if (!a) return json(res, 410, { error: 'this link no longer works' });
+        const s = store.get(a.key);
+        const h = held.get(a.id);
+        const r = s?.requests.find((x) => x.id === a.id);
+        const detail = fullDetail(h.tool, h.input, r?.detail) || '';
+        return json(res, 200, {
+          title: s?.title || s?.session_id || '', agent: s?.agent || null, repo: s?.repo || null, branch: s?.branch || null, host: s?.host || null,
+          tool: r?.tool || h.tool || null, detail: detail.slice(0, 8000), clipped: detail.length > 8000, risky: isRisky(detail), expires: Math.min(a.exp, h.until ?? a.exp),
+        });
+      }
+      if (phone[2] && phone[2] !== 'info' && req.method === 'POST') {
+        if (!a) return json(res, 410, { error: 'this link no longer works' });
+        // Used once: every link for this request stops working.
+        for (const [k, x] of approvals) if (x.id === a.id) approvals.delete(k);
+        return decide(a.id, phone[2], { by: 'phone', message: phone[2] === 'deny' ? 'Denied from session-board on the phone.' : undefined }) ? json(res, 200, { ok: true, decision: phone[2] }) : json(res, 410, { error: 'this link no longer works' });
+      }
+      return json(res, 405, { error: 'method not allowed' });
+    }
 
     if (!admitted && (path.startsWith('/ingest/') || path.startsWith('/api/'))) {
       const denied = guard(req);

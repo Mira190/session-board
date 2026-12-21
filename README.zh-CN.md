@@ -452,6 +452,7 @@ SESSION_BOARD_NTFY=https://ntfy.sh/你的主题 node bin/session-board.js up
 - 同时来很多个会合并成一条。每条都先等一会儿（`SESSION_BOARD_NOTIFY_DELAY`，4 秒；权限请求用 `SESSION_BOARD_NOTIFY_DELAY_PERMISSION`，10 秒），发出前再按会话的当前状态核对一遍：这期间已经答复、恢复运行、稍后处理或归档的，都不推。
 - 你刚在某个会话自己的终端里操作过（输入了提示词、在那里答复了请求），两分钟内不为它推送，因为你多半还在它跟前；过了两分钟还没处理的，再推。
 - 通知里的链接指向看板上的那个会话。手机要能访问到看板才点得开，见[在手机上用看板](#在手机上用看板走你自己的网络)（或用 `SESSION_BOARD_PUBLIC_URL` 指定手机可达的地址）。
+- **在通知里直接允许或拒绝**（默认关闭；在 设置 → 手机通知 里打开，或设 `SESSION_BOARD_PHONE_APPROVE=1`）：要权限的推送会带一个 **查看** 按钮，打开看板上的一个页面，显示完整命令和“允许”“拒绝”；还有一个 **拒绝** 按钮，点了直接拒绝。只有推送本身已经显示命令（`SESSION_BOARD_NOTIFY_DETAIL=1`）、而且命令看起来没有风险时，推送上才有 **允许**。每个按钮带一个随机链接，只对那一个请求有效，只能用一次，请求还在等、且最多 15 分钟；在别处（看板、终端）答复后链接就失效，看板的事件记录会写“手机”。链接指向看板的地址，所以只有手机能通过你自己控制的网络连到看板时才能用（[见下文](#在手机上用看板走你自己的网络)）；看板只在本机时不会加按钮。这个页面不用登录看板，链接本身就是权限，所以能看到你的通知、又能连到看板的人也能用它：开这个功能时请用私密的 ntfy 主题（自建，或带密码的）。
 
 只用本地的模拟服务测过，没有真的推到 ntfy。
 
@@ -524,6 +525,7 @@ claude mcp add session-board -- node /path/to/session-board/bin/session-board.js
 | `SESSION_BOARD_DROP_TOKEN` | 投递口（`serve --drop-port`）要求的令牌，至少 16 个字符 |
 | `SESSION_BOARD_PUBLIC_URL` | 手机推送里看板的地址 |
 | `SESSION_BOARD_NTFY`、`SESSION_BOARD_WEBHOOK` | 手机推送发到哪里 |
+| `SESSION_BOARD_PHONE_APPROVE` | 设为 `1` 时，要权限的推送带“查看”“拒绝”（推送显示命令时还有“允许”）按钮 |
 | `SESSION_BOARD_NOTIFY_ON`、`SESSION_BOARD_NOTIFY_DETAIL`、`SESSION_BOARD_NOTIFY_DELAY`、`SESSION_BOARD_NOTIFY_DELAY_PERMISSION`、`SESSION_BOARD_QUIET` | 推送哪些类型、是否带命令原文、各等多久，以及免打扰时段 |
 | `SESSION_BOARD_LANG` | hub 自己写的文字用 `en` 还是 `zh` |
 | `SESSION_BOARD_AGENT_ENV` | 额外传给交付代理的变量名，用逗号分隔。默认只传系统变量（PATH、HOME、语言、代理）和该代理自己服务商的变量（`ANTHROPIC_*`/`CLAUDE_*`、`OPENAI_*`/`CODEX_*`、`GEMINI_*`/`GOOGLE_*`），`GH_TOKEN` 这类令牌不会交给代理读到的代码 |

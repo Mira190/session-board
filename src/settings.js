@@ -47,6 +47,14 @@ export const FIELDS = {
     fromEnv: (v) => v === '1', toEnv: (v) => (v ? '1' : '0'),
     check: (v) => (v === null || typeof v === 'boolean' ? v : undefined),
   },
+  // Allow and Deny on the notification itself. Off unless turned on: a push
+  // that can approve is only safe when the board is reachable from the phone
+  // over a network you control, and nowhere else (see notify.js).
+  phoneApprove: {
+    env: 'SESSION_BOARD_PHONE_APPROVE', default: false,
+    fromEnv: (v) => v === '1', toEnv: (v) => (v ? '1' : '0'),
+    check: (v) => (v === null || typeof v === 'boolean' ? v : undefined),
+  },
 };
 
 const setInEnv = (env, f) => env[f.env] != null && String(env[f.env]).trim() !== '';

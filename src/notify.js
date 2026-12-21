@@ -20,6 +20,17 @@
 // is held back until that has been quiet for a while: they are probably still
 // sitting in front of it.
 //
+// Answering from the notification (SESSION_BOARD_PHONE_APPROVE=1, off by
+// default): a permission request's push carries buttons. "Review" opens a page
+// on the hub that shows the whole command with Allow and Deny; "Deny" answers
+// at once. "Allow" is on the push itself only where the push already shows the
+// command (SESSION_BOARD_NOTIFY_DETAIL=1) and it does not look drastic. Each
+// button holds a random link that works for that one request, once, while it
+// is still open and for 15 minutes at most. The links point at the board's own
+// address (SESSION_BOARD_PUBLIC_URL), so they only work from a phone that can
+// reach the hub, e.g. over your tailnet; with the board on localhost the hub
+// adds no buttons at all. `approval(key, requestId)` makes the links.
+//
 // Every one of these can also be set from the board's Settings dialog (saved in
 // ~/.session-board/config.json, see settings.js); a variable that is set wins.
 // `env` may be a function returning the current values, so a change made there
@@ -44,6 +55,13 @@ const KIND = {
 };
 const WAITING = { en: (n) => `${n} sessions are waiting for you`, zh: (n) => `${n} 个会话在等你` };
 const SEP = { en: ': ', zh: '：' };
+const BUTTONS = { en: { review: 'Review', allow: 'Allow', deny: 'Deny' }, zh: { review: '查看', allow: '允许', deny: '拒绝' } };
+
+// ntfy's short form for buttons: "view, Label, url; http, Label, url, method=POST, clear=true".
+// The links are the hub's own and hold no comma or semicolon; a label never does either.
+export function ntfyActions(actions) {
+  return actions.map((a) => [a.action, a.label.replace(/[,;]/g, ' '), a.url, ...(a.action === 'http' ? [`method=${a.method || 'POST'}`, 'clear=true'] : [])].join(', ')).join('; ');
+}
 import { serverLang } from './lang.js';
 
 const DEFAULT_ON = 'permission,question,failed,unknown,pr';
@@ -76,7 +94,7 @@ export const attentionKind = (s) => {
 
 // `current(key)` returns the session as it is now, for the check before
 // sending; without it the last session seen by consider() is used.
-export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = '', isPresent = () => false, held = () => false, current = null, delayMs = null, terminalMs = TERMINAL_MS, clock = () => new Date() } = {}) {
+export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = '', approval = null, isPresent = () => false, held = () => false, current = null, delayMs = null, terminalMs = TERMINAL_MS, clock = () => new Date() } = {}) {
   const cfg = typeof env === 'function' ? env : () => env;
   // Read on use, so settings changed while the hub runs take effect.
   const opts = () => {
@@ -90,6 +108,7 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
       delay: delayMs ?? seconds(e.SESSION_BOARD_NOTIFY_DELAY, 4000),
       permissionDelay: delayMs ?? seconds(e.SESSION_BOARD_NOTIFY_DELAY_PERMISSION, 10_000),
       quiet: e.SESSION_BOARD_QUIET,
+      approve: e.SESSION_BOARD_PHONE_APPROVE === '1',
     };
   };
   const told = new Map(); // key -> signature already pushed
@@ -117,14 +136,14 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
     timer.unref?.();
   }
 
-  const post = ({ ntfy, webhook }, title, body, priority, click) => Promise.all([
+  const post = ({ ntfy, webhook }, title, body, priority, click, actions = []) => Promise.all([
     ntfy && send(fetcher, ntfy, {
-      headers: { Title: headerText(title), Priority: priority, ...(click ? { Click: click } : {}) },
+      headers: { Title: headerText(title), Priority: priority, ...(click ? { Click: click } : {}), ...(actions.length ? { Actions: headerText(ntfyActions(actions)) } : {}) },
       body,
     }, POST_TIMEOUT_MS),
     webhook && send(fetcher, webhook, {
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ title, body, priority, url: click || null }),
+      body: JSON.stringify({ title, body, priority, url: click || null, ...(actions.length ? { actions } : {}) }),
     }, POST_TIMEOUT_MS),
   ]).then((res) => {
     // Said once in the hub's output, so a push that never arrives is not a mystery.
@@ -156,7 +175,15 @@ export function createNotifier({ env = process.env, fetcher = fetch, boardUrl = 
       const high = ready.some((i) => i.priority === 'high');
       return post(o, WAITING[lang](ready.length), ready.slice(0, 8).map((i) => `${i.label}${SEP[lang]}${i.title}`).join('\n'), high ? 'high' : 'default', boardUrl || undefined);
     }
-    for (const i of ready) post(o, `${i.label}${SEP[lang]}${i.title}`, i.body, i.priority, boardUrl ? `${boardUrl}/#${encodeURIComponent(i.key)}` : undefined);
+    for (const i of ready) {
+      const links = o.approve && i.kind === 'permission' && i.wid != null && approval ? approval(i.key, i.wid, { detail: o.detail }) : null;
+      const actions = links ? [
+        { action: 'view', label: BUTTONS[lang].review, url: links.review },
+        ...(links.allow ? [{ action: 'http', label: BUTTONS[lang].allow, url: links.allow, method: 'POST' }] : []),
+        { action: 'http', label: BUTTONS[lang].deny, url: links.deny, method: 'POST' },
+      ] : [];
+      post(o, `${i.label}${SEP[lang]}${i.title}`, i.body, i.priority, links ? links.review : boardUrl ? `${boardUrl}/#${encodeURIComponent(i.key)}` : undefined, actions);
+    }
   }
 
   const forget = (key) => {

@@ -2399,6 +2399,7 @@ function notifySettings(view, rerender) {
   const delay = num('delay');
   const delayPermission = num('delayPermission');
   const detail = el('input', { type: 'checkbox', checked: !!f.detail.value, disabled: locked('detail') });
+  const phoneApprove = f.phoneApprove && el('input', { type: 'checkbox', checked: !!f.phoneApprove.value, disabled: locked('phoneApprove') });
 
   const collect = () => {
     const patch = {};
@@ -2407,6 +2408,7 @@ function notifySettings(view, rerender) {
     if (!locked('quiet')) patch.quiet = quietOn.checked ? `${quietFrom.value}-${quietTo.value}` : null;
     for (const [name, input] of [['delay', delay], ['delayPermission', delayPermission]]) if (!locked(name)) patch[name] = input.value === '' ? null : Number(input.value);
     if (!locked('detail')) patch.detail = detail.checked;
+    if (phoneApprove && !locked('phoneApprove')) patch.phoneApprove = phoneApprove.checked;
     // Only what was changed is saved, so an untouched value keeps following the default.
     for (const name of Object.keys(patch)) if (JSON.stringify(patch[name]) === JSON.stringify(f[name].value ?? null)) delete patch[name];
     return patch;
@@ -2426,6 +2428,8 @@ function notifySettings(view, rerender) {
     el('p', { className: 'note', textContent: t('The wait lets things you answer in the terminal right away go unpushed. Nothing is pushed during quiet hours; it is all still on the board.') }),
     el('div', { className: 'setting' }, el('label', { className: 'pick' }, detail, t('Include the command or question text')), envTag('detail')),
     el('p', { className: 'note', textContent: t('Off by default: that text can contain code or secrets, and the push service is someone else’s computer.') }),
+    phoneApprove && el('div', { className: 'setting' }, el('label', { className: 'pick' }, phoneApprove, t('Allow or deny from the notification')), envTag('phoneApprove')),
+    phoneApprove && el('p', { className: 'note', textContent: t('Permission pushes get Review and Deny buttons (Allow too when the command is shown in the push). Each link answers that one request, once, for 15 minutes at most. It only works when your phone can reach this board over a network you control, such as your tailnet; with the board on localhost no buttons are added. Anyone who can read your notifications and reach the board could use a link, so keep the ntfy topic private.') }),
     el('div', { className: 'actions' },
       el('button', { type: 'button', className: 'primary', textContent: t('Save'), onclick: () => save(collect()) }),
       el('button', { type: 'button', textContent: t('Send a test notification'), disabled: !configured, onclick: async (e) => {
