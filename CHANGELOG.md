@@ -7,6 +7,11 @@ result closed several ways around the board's own promises.
 
 ### Added
 
+- Allow or deny from the phone notification (off by default,
+  `SESSION_BOARD_PHONE_APPROVE=1` or Settings): permission pushes get Review
+  and Deny, and Allow where the push shows a harmless command. Each link
+  answers one request, once, for 15 minutes at most, and only from a phone
+  that can reach the board.
 - Search history: Enter in the filter searches every conversation the board
   has seen, archived sessions included (`GET /api/search`).
 - Subagents one by one in the drawer and in MCP `get_session`: which are still
