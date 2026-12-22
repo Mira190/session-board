@@ -21,15 +21,15 @@ export function receiptLines(r, t) {
     else add('none', t('No result for these files: {why}.', { why: why(r.after) }));
   }
   if (r.before) {
-    if (r.before.result === 'passed') add('none', t('They passed before this session changed anything.'));
-    else if (r.before.result === 'failed') add('none', r.after.result === 'passed' ? t('They failed before this session, and pass now.')
-      : t('They already failed before this session. If they pass in your own folder, the copy may lack something Git ignores (a build, a .env): add the build step to the command.'));
+    if (r.before.result === 'passed') add('none', t('They passed before the change.'));
+    else if (r.before.result === 'failed') add('none', r.after.result === 'passed' ? t('They failed before the change, and pass now.')
+      : t('They already failed before the change. If they pass in your own folder, the copy may lack something Git ignores (a build, a .env): add the build step to the command.'));
     else add('none', t('No result for the files before the change: {why}.', { why: why(r.before) }));
   }
   if (r.proof?.result === 'failed') add('ok', t('The new or changed tests fail on the old code, so they do test this change.'));
   const NOT = {
     no_base: t('There is no snapshot from when the session started, so nothing to compare with.'),
-    no_change: t('Nothing has changed since the session started.'),
+    no_change: t('Nothing has changed, so there is nothing to compare.'),
     no_tests: t('No test was added or changed.'),
     only_tests: t('Only tests were changed.'),
     before_not_passed: t('Whether the new tests cover this change is not known: the old version did not pass to begin with.'),

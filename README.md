@@ -258,9 +258,19 @@ It also reads the diff for what makes a green run worth less: test files deleted
 
 A receipt is tied to the exact files (their Git tree hash). Change one and it says it no longer applies. "Copy as Markdown" puts it in a pull request; agents can read it through MCP (`get_session`) but cannot ask for one.
 
+The same check from a terminal, a CI job or an agent about to hand over, with no hub and no hooks:
+
+```sh
+npx session-board verify                          # suggested command, compared with where the branch left the main one
+npx session-board verify "npm test" --base main   # your own command, run in the current folder
+npx session-board verify --markdown               # for a pull request; --json for a script
+```
+
+It exits 0 when the tests pass, 1 when they fail, 2 when there is no result, and 3 when they pass but something needs a look. In CI, check out the full history (`fetch-depth: 0`) and install dependencies first.
+
 - The command is suggested from the project (npm, pnpm, yarn, bun, pytest, cargo, go, make), shown before every run, and yours to edit. One that can succeed when tests fail (`npm test | tail`) is refused.
 - **It is not a sandbox.** The command runs project code on your computer with your rights, as it would in your terminal. Most environment variables, tokens included, are not passed on. Only the board page or a request with the token can start a run, with the same limit as everything else here: a program already running as you could imitate the page.
-- Limits: local Git sessions only; one receipt at a time; ten minutes per run. Installed packages (`node_modules`, `.venv`, `vendor`) are linked in, not copied, and every run uses the ones installed now. Files that were already untracked when the session started count as added by it. Python projects installed in their virtualenv in editable mode are refused, because the copy would test the original folder. If tests need something Git ignores, such as a build, put that step in the command: `npm run build && npm test`.
+- Limits: local Git folders only; the board makes one receipt at a time; ten minutes per run. Installed packages (`node_modules`, `.venv`, `vendor`) are linked in, not copied, and every run uses the ones installed now. Files that were already untracked when the session started count as added by it. Python projects installed in their virtualenv in editable mode are refused, because the copy would test the original folder. If tests need something Git ignores, such as a build, put that step in the command: `npm run build && npm test`.
 
 ## When the usage limit hits
 

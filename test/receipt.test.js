@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 process.env.SESSION_BOARD_HOME = mkdtempSync(join(tmpdir(), 'sb-receipt-home-'));
 const { makeReceipt, commandProblem, isTestPath, outcomeOf, suggest, testFlags } = await import('../src/receipt.js');
@@ -91,6 +92,40 @@ test('no result is not a pass: no tests, a missing command, a run that never end
   assert.equal(outcomeOf({ code: 0, signal: null, output: 'ok  \tx 0.1s\n?  \ty [no test files]' }), 'passed');
 });
 
+test('no tests left is not a pass, in each language', () => {
+  const of = (code, output) => outcomeOf({ code, signal: null, output });
+  const rust = (...n) => n.map((x) => `running ${x} tests\n\ntest result: ok. ${x} passed; 0 failed`).join('\n\n');
+  assert.equal(of(0, rust(0, 0)), 'empty');
+  assert.equal(of(0, rust(0, 3, 0)), 'passed', 'a crate prints a zero for each target without tests');
+  assert.equal(of(5, 'collected 0 items\n\n=== no tests ran in 0.01s ==='), 'empty');
+  assert.equal(of(5, 'boom'), 'failed');
+  assert.equal(of(1, 'collected 3 items\n1 failed'), 'failed');
+});
+
+test('session-board verify: from the command line, with no hub, against the main branch', async () => {
+  const BIN = fileURLToPath(new URL('../bin/session-board.js', import.meta.url));
+  const cli = (cwd, ...args) => new Promise((ok) => execFile(process.execPath, [BIN, 'verify', ...args], { cwd }, (err, stdout, stderr) => ok({ code: err ? err.code : 0, stdout, stderr })));
+  const p = project();
+  git(p.dir, 'checkout', '-qb', 'work');
+  write(p.dir, { 'sum.js': FIX }); git(p.dir, 'commit', '-qam', 'fix'); // committed work counts,
+  write(p.dir, { 'test/strings.test.js': suite(TWICE) }); // and so does what is not
+  let r = await cli(join(p.dir, 'test'), '--json');
+  assert.equal(r.code, 0, r.stderr);
+  const receipt = JSON.parse(r.stdout);
+  assert.deepEqual([receipt.verdict, receipt.command, receipt.dir, receipt.proof.result, receipt.files], ['passed', 'npm test', '', 'failed', 2]);
+  assert.match((await cli(p.dir, '--markdown')).stdout, /^\*\*Acceptance receipt: Tests pass\*\*/);
+  assert.equal((await cli(p.dir, 'npm test | tail')).code, 2);
+  r = await cli(p.dir, '--base', 'nope');
+  assert.deepEqual([r.code, /not a commit here/.test(r.stderr)], [2, true]);
+  assert.equal((await cli(p.dir, '--base', '--output=x')).code !== 0, true, 'an option is not a branch');
+  write(p.dir, { 'test/sum.test.js': suite(ADDS.replace('test(', 'test.skip(')) });
+  assert.equal((await cli(p.dir)).code, 3);
+  write(p.dir, { 'sum.js': 'export const add = () => 0;\n' });
+  r = await cli(p.dir);
+  assert.deepEqual([r.code, /This change broke the tests/.test(r.stdout)], [1, true], r.stdout + r.stderr);
+  assert.equal((await cli(mkdtempSync(join(tmpdir(), 'sb-nogit-')))).code, 2);
+});
+
 test('the command must be one whose success means something', () => {
   assert.equal(commandProblem('npm run build && npm test'), null);
   assert.equal(commandProblem('./scripts/verify.sh'), null);
@@ -107,7 +142,7 @@ test('which files are tests, and what counts as weakening them', () => {
   assert.deepEqual(of(["it.skip('x')"], ["it.skip('y')"]), [], 'was skipped already');
   assert.deepEqual(of([], ['@pytest.mark.skip(reason="flaky")']), ['skipped']);
   assert.deepEqual(of([], ["it.only('x')"]), ['only']);
-  assert.deepEqual(of([], ['  const text = "it.skip(1)";', "  check('test.only(1)');"]), [], 'only mentioned in a string');
+  assert.deepEqual(of([], ['  const text = "it.skip(1)";', "  check('test.only(1)');", "  of('@pytest.mark.skip()');"]), [], 'only mentioned in a string');
 });
 
 test('the test command is worked out from the project', async () => {

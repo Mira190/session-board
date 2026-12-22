@@ -7,6 +7,9 @@ result closed several ways around the board's own promises.
 
 ### Added
 
+- `session-board verify`: an acceptance receipt from the command line for any
+  Git folder, with no hub or hooks. Compares with the main branch or `--base`;
+  prints text, Markdown or JSON; the exit code says how it went.
 - Acceptance receipts: the board runs the project's tests itself on a clean
   copy of the files a session left, on the files as they were before, and runs
   the new tests against the old code. It also lists deleted, skipped or
@@ -153,6 +156,10 @@ result closed several ways around the board's own promises.
 
 ### Fixed
 
+- A receipt no longer counts a run with no tests left as a pass (Rust) or as
+  broken tests (pytest); it says there is no result.
+- The Connections window opens by itself only on an empty board, so it no
+  longer covers a request that is waiting for you.
 - Test evidence no longer shows a pass the command does not prove.
   `npm test | tail`, `npm test || true`, `npm test; echo done` and runs moved
   to the background now say "result not known"; before, they showed as passed
