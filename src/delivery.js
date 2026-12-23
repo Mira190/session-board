@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
-import { inspect, preview, fresh, newWorkspace, dropWorkspace, checkProvider, startAgent, testTree, publication, candidate, dockerRuntime, worktreeGit, sweepTemp } from './workspaces.js';
+import { resolve, sep } from 'node:path';
+import { inspect, preview, fresh, newWorkspace, dropWorkspace, checkProvider, startAgent, testTree, publication, candidate, dockerRuntime, worktreeGit, sweepTemp, leftovers, removeLeftover, keepReason } from './workspaces.js';
 import { agents, drive, rank } from './workflow.js';
 
 function requireThat(condition, message, status = 400) {
@@ -252,6 +252,43 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
     // A launch refused on the spot never reached the agent: do not report it sent.
     if (run.status === 'failed') throw Object.assign(new Error(run.output || 'Not sent'), { status: 409, notSent: true });
   }
+  // --- worktrees left behind by finished runs ----------------------------
+  // A folder is in use while a run of the board works in it, or a session on
+  // this machine that has not ended has its folder inside it.
+  const inside = (cwd, folder) => cwd === folder || cwd.startsWith(folder + sep);
+  const busy = (folder) => [...active.values()].some(c => c.run.folder === folder) ||
+    runs().some(r => r.folder === folder && ['starting','running','pausing','stopping'].includes(r.status)) ||
+    store.list().some(s => local(s) && s.state !== 'ended' && typeof s.cwd === 'string' && inside(s.cwd, folder));
+  const repos = () => [...new Set([...tasks().map(t => t.cwd), ...runs().map(r => r.repo)].filter(p => typeof p === 'string' && p))];
+  async function found() {
+    const all = new Map();
+    for (const repo of repos()) for (const w of await leftovers(repo).catch(() => [])) all.set(w.folder, w);
+    return [...all.values()];
+  }
+  async function leftoverList() {
+    const byFolder = new Map(runs().filter(r => r.folder).map(r => [r.folder, r]));
+    return { items: (await found()).map(w => {
+      const run = byFolder.get(w.folder);
+      const task = run && read(run.task);
+      return { ...w, keep: keepReason(w, busy), run: run ? { id: run.id, status: run.status, task: run.task, title: task?.title || null, at: run.at || null } : null };
+    }) };
+  }
+  // Only what the person ticked, each checked again just before it goes.
+  async function cleanup(body) {
+    requireThat(body.confirm === true, 'Confirm first');
+    const items = body.items;
+    requireThat(Array.isArray(items) && items.length >= 1 && items.length <= 100 &&
+      items.every(i => i && typeof i.folder === 'string' && typeof i.head === 'string' && /^[0-9a-f]{40,64}$/.test(i.head)), 'Invalid selection');
+    const where = new Map((await found()).map(w => [w.folder, w.repo]));
+    const results = [];
+    for (const item of items) {
+      const repo = where.get(item.folder);
+      results.push(repo ? await removeLeftover(repo, item, busy) : { folder: item.folder, result: 'gone' });
+    }
+    notify();
+    return { results };
+  }
+
   async function action(body) {
     if (body.action === 'edit') return edit(body);
     if (body.action === 'inspect') return inspect(body.cwd);
@@ -261,6 +298,8 @@ export function deliveryCenter(store, notify, local, now, providers = { checkPro
       if (codex && process.env.SESSION_BOARD_CODEX_MODEL) codex.model = process.env.SESSION_BOARD_CODEX_MODEL;
       return rows;
     }
+    if (body.action === 'leftovers') return leftoverList();
+    if (body.action === 'cleanup') return cleanup(body);
     const task = current(body);
     if (body.action === 'control') {
       const ctl = active.get(body.run);
