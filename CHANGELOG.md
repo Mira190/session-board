@@ -7,6 +7,9 @@ result closed several ways around the board's own promises.
 
 ### Added
 
+- Clean up worktrees (Delivery header): lists the worktrees the board made
+  for runs and removes only the ones you tick. Uncommitted changes and folders
+  still in use stay; a branch whose commits exist nowhere else is kept.
 - `session-board verify`: an acceptance receipt from the command line for any
   Git folder, with no hub or hooks. Compares with the main branch or `--base`;
   prints text, Markdown or JSON; the exit code says how it went.

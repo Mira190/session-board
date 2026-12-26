@@ -127,6 +127,43 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
         deps: deps.filter(d => d.field.checked).map(d => d.x.id) }), true));
   }
 
+  // Worktrees the board made for runs and left on disk. The list is the
+  // confirmation: only what is ticked goes, each checked again first.
+  const leftoverNote = w => {
+    if (w.keep === 'dirty') return t('{n} changes not committed: kept', { n: w.dirty });
+    if (w.keep === 'in-use') return t('A session or run is still working here: kept');
+    if (w.keep === 'locked') return t('Locked in Git: kept');
+    if (w.keep === 'unknown') return t('Could not be checked: kept');
+    if (!w.exists) return t('The folder is already gone: only Git’s note of it is removed');
+    if (w.only > 0) return t('{n} commits are only here: the folder goes, branch {name} stays', { n: w.only, name: w.name });
+    return t('Everything here is also on another branch: the folder and its branch go');
+  };
+  const leftoverResult = r => r.result === 'removed'
+    ? (r.branch === 'kept' ? t('Removed; branch {name} kept', { name: r.name }) : t('Removed, with its branch'))
+    : ({ dirty: t('Kept: changes not committed'), 'in-use': t('Kept: still in use'), locked: t('Kept: locked in Git'), changed: t('Kept: it changed since the list'),
+      gone: t('Already gone'), refused: t('Git refused: {error}', { error: r.error || '' }) }[r.result] || t('Kept: could not be checked'));
+  async function cleanup() {
+    const { items } = await post(null, 'leftovers');
+    if (!items.length) return modal(t('Clean up worktrees'), el('p', { textContent: t('No worktrees left behind by the board.') }));
+    const rows = items.map(w => ({ w, field: Object.assign(check(!w.keep), { disabled: !!w.keep }) }));
+    const go = btn(t('Remove ticked'), async () => {
+      const chosen = rows.filter(r => r.field.checked && !r.w.keep);
+      if (!chosen.length) return;
+      const { results } = await post(null, 'cleanup', { confirm: true, items: chosen.map(r => ({ folder: r.w.folder, head: r.w.head })) });
+      const byFolder = new Map(results.map(r => [r.folder, r]));
+      modal(t('Clean up worktrees'), el('ul', { className: 'dc-choices' }, chosen.map(r =>
+        el('li', {}, el('strong', { textContent: r.w.folder.split(/[\\/]/).pop() }), ' · ', leftoverResult(byFolder.get(r.w.folder) || { result: 'gone' })))));
+      await refresh();
+    }, true);
+    modal(t('Clean up worktrees'),
+      el('p', { textContent: t('Worktrees the board made for runs. Ticked ones are removed when you press Remove; nothing goes before that. Folders with uncommitted changes, or with a session or run still in them, stay. Files Git ignores there, such as node_modules, go with the folder.') }),
+      el('div', { className: 'dc-choices' }, rows.map(({ w, field }) => label(el('span', {},
+        el('strong', { textContent: w.folder.split(/[\\/]/).pop() }),
+        w.run?.title ? ' · ' + w.run.title : '', w.run?.at ? ' · ' + date(w.run.at) : '',
+        el('br'), small(leftoverNote(w))), field))),
+      go);
+  }
+
   function brief(task) {
     return [task.title, task.criteria, ...task.decisions.map(d => date(d.at) + ' · ' + d.note),
       ...task.deps.map(id => t('Depends on') + ' · ' + taskById(id).title),
@@ -589,7 +626,7 @@ export function deliveryView({ el, call, sessions, queue, byKey, open, describe,
     const waiting = tasks.filter(x => !x.done && x.waiting.length).length;
     root.replaceChildren(
       row(el('h2', {}, t('Delivery center')), small([t('Execution slots')+' '+(data.slots?.used ?? 0)+'/'+(data.slots?.total ?? 8),t('Scheduled')+' '+data.runs.filter(r=>r.schedule).length,t('Blocked') + ' ' + waiting, t('In queue') + ' ' + urgent.size].join('   /   ')),
-        btn(t('Refresh'), () => refresh()), btn('+ ' + t('New task'), () => edit(), true)),
+        btn(t('Refresh'), () => refresh()), btn(t('Clean up worktrees'), () => cleanup()), btn('+ ' + t('New task'), () => edit(), true)),
       error && el('p', { role: 'alert' }, t(error)),
       el('div', { className:'dc-row dc-lanes' },
         ...lanes.map(([id,label], i) => el('button', { ariaPressed:String(id === lane),

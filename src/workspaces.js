@@ -285,6 +285,84 @@ export async function newWorkspace(path, branch, expected, signal) {
   return { folder, name, sha, base: branch, repo: cwd };
 }
 
+// Worktrees the board made (newWorkspace) that are still on disk. Only those
+// whose branch is session-board/<id> and whose folder is <repo>-sb-<start of
+// id> beside the repository: anything else is the user's own. For each: has
+// it changes that are not committed (dirty), and how many of its commits are
+// on no other branch, remote branch or tag (only), so removing its branch
+// would lose them. Git runs in the repository, and in a worktree only with
+// its git directory taken from the repository, never from the worktree
+// itself (see worktreeGit).
+export async function leftovers(path) {
+  const cwd = await repository(path);
+  const common = await realpath(await git(cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  const blocks = (await git(cwd, 'worktree', 'list', '--porcelain')).split(/\n\n+/);
+  const found = [];
+  for (const block of blocks) {
+    const line = (k) => block.split('\n').find((l) => l === k || l.startsWith(k + ' '));
+    const at = line('worktree')?.slice(9);
+    const branch = /^branch refs\/heads\/(session-board\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}))$/.exec(line('branch') || '');
+    const head = line('HEAD')?.slice(5);
+    if (!at || !branch || !head) continue;
+    const listed = at.replace(/\//g, sep);
+    if (dirname(listed) !== dirname(cwd) || basename(listed) !== `${basename(cwd)}-sb-${branch[2].slice(0, 12)}`) continue;
+    const exists = !!(await lstat(listed).catch(() => null))?.isDirectory();
+    const folder = exists ? await realpath(listed) : listed;
+    let dirty = null;
+    if (exists) {
+      const dir = await adminDir(common, folder);
+      if (dir) {
+        const out = await gitWith({ GIT_DIR: dir, GIT_WORK_TREE: folder }, folder, 'status', '--porcelain', '--untracked-files=normal').catch(() => null);
+        if (out != null) dirty = out ? out.split('\n').length : 0;
+      }
+    } else dirty = 0;
+    const only = Number(await git(cwd, 'rev-list', '--count', head, '--not', '--exclude=session-board/*', '--branches', '--remotes', '--tags', 'HEAD').catch(() => NaN));
+    found.push({ repo: cwd, folder, name: branch[1], head, exists, locked: !!line('locked'), dirty, only: Number.isFinite(only) ? only : null });
+  }
+  return found;
+}
+
+async function adminDir(common, folder) {
+  const own = join(folder, '.git');
+  for (const id of await readdir(join(common, 'worktrees')).catch(() => [])) {
+    const dir = join(common, 'worktrees', id);
+    const back = (await readFile(join(dir, 'gitdir'), 'utf8').catch(() => '')).trim();
+    if (back && (back === own || (basename(back) === '.git' && await realpath(dirname(back)).catch(() => null) === folder))) return dir;
+  }
+  return null;
+}
+
+// Why a leftover stays: changes not committed, locked, a session or run still
+// in it, or not readable. null: it can go.
+export function keepReason(w, busy = () => false) {
+  if (w.locked) return 'locked';
+  if (w.dirty == null || w.only == null) return 'unknown';
+  if (w.dirty > 0) return 'dirty';
+  if (busy(w.folder)) return 'in-use';
+  return null;
+}
+
+// Remove one leftover, checked again now: it must still be listed with the
+// same commit the person saw. Its folder goes (git itself refuses if anything
+// changed meanwhile); its branch goes too only when every commit on it is also
+// somewhere else, otherwise the branch stays and nothing is lost.
+export async function removeLeftover(path, { folder, head }, busy = () => false) {
+  const w = (await leftovers(path)).find((x) => x.folder === folder);
+  if (!w) return { folder, result: 'gone' };
+  if (w.head !== head) return { folder, result: 'changed' };
+  const keep = keepReason(w, busy);
+  if (keep) return { folder, result: keep };
+  try {
+    if (w.exists) await git(w.repo, 'worktree', 'remove', folder);
+    else await git(w.repo, 'worktree', 'prune');
+  } catch (err) {
+    return { folder, result: 'refused', error: String(err.stderr || err.message || err).trim().slice(0, 300) };
+  }
+  if (w.only > 0) return { folder, result: 'removed', branch: 'kept', name: w.name, only: w.only };
+  const deleted = await git(w.repo, 'update-ref', '-d', 'refs/heads/' + w.name, head).then(() => true, () => false);
+  return { folder, result: 'removed', branch: deleted ? 'deleted' : 'kept', name: w.name };
+}
+
 // Undo a newWorkspace whose run never started. Git refuses if anything was written there.
 export async function dropWorkspace(path, { folder, name, sha }) {
   if (!name?.startsWith('session-board/')) return;
